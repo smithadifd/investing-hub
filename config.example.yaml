@@ -16,6 +16,14 @@ ic:
 
 # Optional. hub read write: the days ahead an event for a held symbol counts (0 to 365; the pack
 # lists fourteen), and how many firings of one alert in seven days make it noisy (at least 2).
+# hub read send: the sender it runs with --file <path> (HUB_READ_SEND_CMD overrides it; the
+# repository ships none, and unset means a refusal), the one address a read goes to
+# (HUB_READ_DESTINATION overrides it; required), and the subject's label and tag: the subject is
+# "<label> <tag> <date>" and nothing else. Quote the tag: YAML reads [x] as a list.
 # read:
 #   event_window_days: 7
 #   alert_noise_count: 3
+#   send_command: /path/to/your-mail-sender
+#   destination: you@example.com
+#   subject_label: Daily read
+#   subject_tag: "[hub-read]"

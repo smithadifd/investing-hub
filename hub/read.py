@@ -21,7 +21,8 @@ wait for pack 1.8; ``call_resolving`` is not built.
 
 A page is written when the read's coverage is incomplete or a thesis-change or calendar finding is
 eligible (``new`` or ``queued``); otherwise the day is quiet: no page, no model call, ``activity``
-``quiet``. Composing a page queues its findings; only delivery marks them read. The drafter (a
+``quiet``. Composing a page queues its findings and records the page's sha256 with the run;
+only a sent delivery (``hub read send``, :mod:`hub.read_send`) marks them read. The drafter (a
 Claude model named by ``--model``) writes two lines per qualifying finding, between deterministic
 lines, in a fixed grammar (:func:`parse_draft`).
 """
@@ -1098,6 +1099,23 @@ def _queue(conn: sqlite3.Connection, finding: ReadFinding, now: datetime | None)
     return True
 
 
+def page_record(plan: Plan, text: str | None) -> dict | None:
+    """What the run records about its page: the sha256 of its bytes and the findings on it,
+    each with the evidence identity it is queued with. None on a quiet day.
+
+    ``hub read send`` freezes a page only when its bytes have this sha256.
+    """
+    if text is None:
+        return None
+    return {
+        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "findings": [
+            {"kind": f.kind, "subject_key": f.subject_key, "evidence_identity": f.identity}
+            for f in plan.eligible
+        ],
+    }
+
+
 def write_read(
     conn: sqlite3.Connection,
     *,
@@ -1138,6 +1156,16 @@ def write_read(
     eligible = {f.key for f in plan.eligible}
     queued = 0
     historical = set()
+    # The page is fixed before the commit, so the run records the sha256 of exactly the bytes
+    # written after it.
+    text = None
+    if plan.writes_page:
+        if plan.drafted:
+            note = f"Model {model} drafted only the lines marked (drafted)."
+        else:
+            note = "No model call: no finding qualified for drafted lines."
+        text = render_page(plan, draft, model, header_note=note)
+    page = page_record(plan, text)
     conn.execute("BEGIN IMMEDIATE")
     try:
         if _run_stamp(conn, plan.run.name) != stamp:
@@ -1178,7 +1206,11 @@ def write_read(
             for finding in plan.eligible:
                 if finding.key not in historical:
                     queued += _queue(conn, finding, now)
-        inputs = {**plan.run.inputs, "read_findings": [asdict(f) for f in plan.findings]}
+        inputs = {
+            **plan.run.inputs,
+            "read_findings": [asdict(f) for f in plan.findings],
+            "page": page,
+        }
         conn.execute(
             "UPDATE sweep_runs SET read_inputs = ? WHERE name = ?",
             (_canon(inputs), plan.run.name),
@@ -1198,11 +1230,6 @@ def write_read(
             path.unlink()
             removed = path
         return Outcome(plan, plan.activity, None, None, draft, removed=removed)
-    if plan.drafted:
-        note = f"Model {model} drafted only the lines marked (drafted)."
-    else:
-        note = "No model call: no finding qualified for drafted lines."
-    text = render_page(plan, draft, model, header_note=note)
     try:
         letter.write_text_atomic(path, text)
     except OSError as exc:
