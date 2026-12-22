@@ -56,6 +56,7 @@ hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TO
 hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
 hub sweep [--date D] [--dry-run] [--titles]  # coverage first, then findings; out/sweep/<date>.md
+hub read write [--date D] --model M [--dry-run]  # at most one read a day from sweep-<date>; out/reads/<date>.md
 hub ic alert add|modify|remove ...            # IC alerts (thresholds, --inactive and remove need --yes)
 hub ic watchlist add-item|update-item|create ...  # watchlists and items
 hub ic event add|update|remove ...            # calendar events
@@ -206,11 +207,36 @@ whole-file copy number, not cursor position or inode; other producers use eviden
 its timestamp, source id and copy number. An undetected queue rewrite remains an under-read;
 replays add no evidence. The fallback writes only the run row and preserves prior reads.
 `--dry-run` merges stored rows with preview outcomes by the same tuple in memory and writes
-nothing: no consume, no finding, no run, no file.
+nothing: no consume, no finding, no run, no file. In the same transaction a real run stores
+what the daily read needs (migration 0012): the theme-axis state of each slug on the positions
+board, from the board's structured fields and never the truncated summary (`theme_axes` on
+the run, keyed by slug), and `read_inputs` on the run (the views, and the fresh pack's held
+symbols, events, firings and playbook triggers).
+
+`hub read write` (`--db PATH`, `--date D` default today, `--model M` required, `--dry-run`,
+`--out-dir DIR` default `out/reads`) composes at most one page a day from the named run
+`sweep-<date>`, never from newer files; a missing run refuses naming `hub sweep`. Design:
+`docs/design/daily-read.md`. Findings (source identity `read`, through `store.record_finding`):
+thesis changes `theme_vs_thesis` (a theme axis whose position rows changed, on a slug a view's
+`Beats:` names) and `status_change_on_thesis` (an alert with a symbol moving to `approaching` or
+`triggered_recently` on a symbol a view's `Watching:` names); calendar `event_window` (an event
+for a held symbol within `read.event_window_days`, default 7); dashboard upkeep `alert_noise`
+(at least `read.alert_noise_count`, default 3, firings of one alert in seven days, a lower
+bound) and `nothing_watching` (a playbook trigger `unwatched` or `disarmed`). A change nothing
+maps is no finding; trigger and zone changes wait for pack 1.8. The page: coverage first, the
+thesis changes (source, prior view, evidence, then two drafted lines), the calendar, upkeep,
+and "Would have asked about" (thesis changes only, listed, never sent). `--model` must name a
+Claude model (`claude-...`) before anything runs; the drafter is the `claude` command, called
+only for thesis-change and calendar findings, and its lines sit between deterministic ones (an
+empty or failed answer leaves `(not drafted)`). A quiet day with complete coverage writes no
+page, makes no model call and sets the run's `activity` to `quiet`; a page sets `active` and
+queues its findings (only delivery marks them read). A rerun rewrites the same page and queues
+nothing twice; a sweep rerun while composing makes it refuse. `--dry-run` writes nothing.
 
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
-`hub db migrate`, and `hub sweep` refuses one below 0010 (`--dry-run` reads either);
+`hub db migrate`, `hub sweep` refuses one below 0012 (`--dry-run` reads either) and
+`hub read write` refuses one below 0012;
 `hub producers list` and `hub session-open` still work on it. Below 0011 a pull still pulls but
 skips the IC write check with one line naming `hub db migrate`, and `hub ic writes settle` refuses.
 
@@ -228,6 +254,8 @@ hub/ic_visibility.py the check of recent IC writes against a later pack (visible
 hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
 hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
+hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
+docs/design/     design pages (the daily read)
 hub/restore.py   backup restore check (integrity, tables, row counts)
 hub/migrations/  numbered SQL migrations (NNNN_name.sql), shipped as package data
 hub/__main__.py  python -m hub

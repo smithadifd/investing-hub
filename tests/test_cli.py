@@ -36,6 +36,7 @@ SURFACE_COMMANDS = [
     "custodian list",
     "producers list",
     "pulse write",
+    "read write",
     "letter midweek",
     "session-open",
     "sweep",

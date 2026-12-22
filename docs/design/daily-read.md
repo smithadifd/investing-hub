@@ -1,0 +1,165 @@
+# Design: the daily read
+
+One short page a day at most, `out/reads/<date>.md`, that says what changed against a view the
+reader holds. A page that only repeats a producer's artifact or a price alert does not ship: the
+read earns attention by tying a change to a thesis view. Everything that decides what goes on the
+page is deterministic. A Claude model drafts two lines per finding that already qualified, and
+nothing else.
+
+## What a read is composed from
+
+A read is composed from one named sweep run, `sweep-<date>` (default today's), and never from
+files that changed later. The sweep stores what the read needs beside its run, inside the
+producers' consume transaction (its pre-commit hook), so the run, the theme state and the read's
+inputs commit together or not at all (migration 0012):
+
+- `sweep_runs.theme_axes`: the theme axes on the mv-analyst positions board in that run, keyed
+  by slug. The state is structured: the axis title and its position rows (guest, position,
+  since, episode), read from the board's fields, never rebuilt from the producer's truncated
+  summary. A slug that occurs twice on one board is left out. NULL when the run did not read
+  mv-analyst; a rerun for the same date replaces it.
+- `sweep_runs.read_inputs`: the thesis views the run read (id, title, weight, watching, beats,
+  claim) and, only when the run's pack was fresh, the pack rows the read uses: held symbols,
+  upcoming events, recent alert firings and playbook triggers.
+
+The read also uses the run's recorded pack generation and the one its baseline run (the newest
+earlier run) recorded, through the stored per-item observations. A missing run refuses with one
+line naming `hub sweep`; so does a run recorded before 0012 (it has no read inputs).
+
+Queued findings use evidence saved with the originating sweep run, not a later revision of the
+mutable finding row. Each composition saves its findings in `read_inputs.read_findings` in the
+same transaction as queueing. Carry-over selects only snapshots from runs on or before the named
+run's date; recomposing an earlier date neither imports later evidence nor rolls the current
+finding or its queued evidence identity back. Admission uses the run date, never the UTC date of
+`first_seen_at`. A same-date sweep rerun replaces that snapshot; remaining queued evidence can
+still be carried when its recorded `sweep_date` is on or before the named run. Legacy evidence
+without a run date or saved snapshot cannot be carried.
+
+## Finding kinds
+
+All five are computed without a model and written through `store.record_finding` with source
+identity `read`. Each kind has its own evidence shape; "the prior view" belongs to the first
+group only.
+
+| Group | Kind | When | Subject key | Evidence |
+|---|---|---|---|---|
+| Thesis changes | `theme_vs_thesis` | a theme axis's position rows differ from the slug's newest earlier stored state, and a view's `Beats:` names the slug | `<slug>\|<view id>\|<run date>\|<transition hash>` | `view_id`, `view` (the mapped view snapshot), `slug`, `axis`, `prior` and `new` (each the position rows and the run date), `source_path`, `as_of` |
+| Thesis changes | `status_change_on_thesis` | an alert with a symbol moves to `approaching` or `triggered_recently` between the baseline run's pack generation and this run's, and a view's `Watching:` names the symbol | `alert:<key scheme>:<key>\|<view id>\|<run date>\|<transition hash>` | `view_id`, `view` (the mapped view snapshot), `alert`, `symbol`, `prior` and `new` (state and generation) |
+| Calendar | `event_window` | an upcoming event for a held symbol, 0 to N days after the read's date (`read.event_window_days`, default 7) | `<symbol>\|<date>\|<title>` | `symbol`, `event`, `event_type`, `date`, `days_out`, `importance`, `pack_generated_at` |
+| Dashboard upkeep | `alert_noise` | one alert (name and symbol) listed M or more times in the pack's firings (`read.alert_noise_count`, default 3) | `<alert>\|<symbol>` | `alert`, `symbol`, `at_least`, `days` (7), `listed_firings`, `cap` (20) |
+| Dashboard upkeep | `nothing_watching` | a playbook trigger whose signal is `unwatched` or `disarmed` | `<trigger name>` | `trigger`, `signal`, `status`, `tier` |
+
+Rules that hold for every kind:
+
+- A change on a name or theme that no view maps is not a finding: the dashboard already says it.
+  A first sighting (a slug with no earlier state, an alert with no earlier observation) is a
+  baseline, never a change.
+- An ambiguous name, an unknown state (an alert whose `last_checked_at` is missing, more than 24
+  hours older than the pack or ahead of it) or a changed definition is never a change.
+- Thesis-change keys include the transition's run date and a hash of the prior and new states.
+  A separate occurrence of the same transition remains eligible after delivery; recomposing
+  the original run does not repeat its already-delivered transition.
+- Every finding records its originating `sweep_date`, excluded from evidence identity. The
+  identity also excludes `days_out` and `pack_generated_at` for an event, so a new pack does not
+  reopen an unchanged dismissed event.
+- Identical derived keys retain one deterministic finding. Conflicting evidence for one key
+  retains the canonical-first finding and marks its affected check `not-run`, with a reason.
+- `alert_noise` is a lower bound: the pack lists at most twenty firings across all alerts over
+  seven days, and the page says "at least N".
+
+What waits for pack 1.8: playbook triggers carry no symbol and no alert links, and zones carry
+no close time, so trigger and zone changes are counted but not tied to a thesis. `call_resolving`
+(a producer's dated call resolving soon on a mapped theme) is not built: nothing joins a call to
+a theme yet.
+
+## The read's own checks
+
+Four checks follow the sweep's coverage, each `ok`, `limited` or `not-run` with a reason:
+`themes` (not run when the run did not read mv-analyst cleanly, when no earlier run stored any
+theme state, or when there is no view), `status-changes` (limited to alerts; not run without a
+recorded generation for this run and its baseline), `calendar` (limited: fourteen days, thirty
+rows, positions IC's trade log shows) and `upkeep` (limited: firings are a lower bound). The
+read's coverage is `complete` only when the run's coverage is complete and no read check is
+`not-run`.
+
+An instance with no scheduled pull records no pack generation, so status changes are not
+checked and every read day is incomplete (a page with no model call when no finding qualifies).
+
+## When a page is written
+
+- A finding is on the page only while its status is `new` or `queued`. Queued thesis changes
+  remain historical evidence pending delivery or closure, even if today's view or state differs;
+  their prior view is always the stored view snapshot, never today's claim. Calendar carry-over
+  lasts only while the event date is on or after the named read date and inside its configured
+  window; `days_out` is recomputed for that date. Upkeep must qualify again in the named run's
+  fresh pack, so an old queued upkeep row alone is not carried. Omitting non-current evidence
+  leaves its lifecycle status unchanged.
+- A finding already read, raised or closed stays off the page; a separate thesis transition
+  has a different key, while dismissed events reopen only on changed non-provenance evidence.
+- A page is written when the read's coverage is incomplete, or when a thesis-change or calendar
+  finding is on it. Upkeep findings ride along on a page; on their own they do not make one.
+- Otherwise the day is quiet: no page, no model call, the run's `activity` becomes `quiet` (the
+  store refuses that beside incomplete coverage), and a page left for that date by an earlier
+  read is removed. A page sets `activity` to `active`.
+- An incomplete day with nothing qualifying still writes a page; it says what was not checked
+  and that it is not an all-clear.
+
+## Page layout
+
+1. `# Read <date>`, the run it was composed from, the pack generation, and the model (or "no
+   model call").
+2. `## Coverage`: the verdict first (`complete`, or `incomplete` with every check not run and
+   why), then the four read checks with their limits.
+3. `## Thesis changes`: per finding a heading (`F<n>`, kind, subject), then `source`, `prior
+   view` (the view's title and claim), `new evidence` (prior state, then new state), then the two
+   drafted lines, `what it may mean (drafted)` and `open question (drafted)`, then a closing
+   `evidence <identity>` line.
+4. `## Calendar`: the same shape without the prior view.
+5. `## Dashboard upkeep`: one deterministic line per finding, no drafted text.
+6. `## Would have asked about`: shadow asks, listed and never sent. Only thesis-change findings
+   can be here, each with the ask bar it meets (ROADMAP P4: a thesis or position invalidation
+   risk; a level on a thesis name firing or near). Calendar and upkeep findings never are.
+
+## The drafter's contract
+
+- `--model` is required and refused before anything runs unless it names a Claude model (an id
+  that starts with `claude-`). No model id is written in code.
+- The production drafter runs the `claude` command with `-p --model <id>` and the prompt on
+  stdin; no environment variable can swap the executable. Tests pass a drafter callable as a
+  function parameter.
+- It is called once per page, only when a thesis-change or calendar finding is on it. The prompt
+  carries each finding's number, kind and evidence.
+- Grammar of the answer: lines `F<n> meaning: <text>` and `F<n> question: <text>`, exactly (a
+  capital `F`, one space, no bullet, no indent, no fence, at most 300 characters of text). Blank
+  lines are ignored. Every other line is refused by name (`fence`, `bullet`, `case`, `spacing`,
+  `empty text`, `too long`, `unknown finding`, `repeated`, `not a draft line`) and counted on the
+  page. A refused or missing line leaves `(not drafted)` in its slot.
+- Drafted text sits between deterministic lines, so a model cannot drop or reorder them. A
+  drafter that fails, times out or returns nothing still leaves every deterministic line on the
+  page, with the reason.
+
+## Writes, failure paths and other writers
+
+1. Read the run and the store (no lock), work out the findings and their statuses.
+2. Call the drafter outside any transaction.
+3. One `BEGIN IMMEDIATE` transaction: refuse if the run row changed since step 1 (a sweep rerun),
+   record every current finding, queue the page's current evidence (a finding already queued
+   with that identity is not queued again), save the run's finding snapshots, set `activity`.
+   Historical evidence whose finding row now holds a later run's revision is rendered without
+   rewriting or requeueing that row.
+4. After the commit, write the page atomically (or remove a stale page on a quiet day).
+
+A stop before step 3 commits writes nothing. A stop after it leaves the findings queued and the
+activity set without the page; the rerun records the same evidence, queues nothing twice and
+writes the page. A sweep rerun while the read was composed makes the read refuse; run it again.
+A second read of the same date waits for the store's writer lock, then rewrites the same page.
+Only delivery (not built here) marks a finding `read`.
+
+`--dry-run` prints the page it would write (or says the day is quiet) and writes nothing: no
+finding, no queue, no activity, no file, no model call.
+
+## Settings
+
+A `read:` block in `config.yaml`, resolved the way `session_open` resolves its settings (an
+unusable value is a warning and the default): `event_window_days` (default 7, 0 to 365; the pack
+shows fourteen days) and `alert_noise_count` (default 3, at least 2).

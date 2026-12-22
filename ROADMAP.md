@@ -173,6 +173,10 @@ model, such as off-book assets and account metadata.
   moved, plus a "worth discussing" line). Written
   into the hub's own instance (`out/book/<date>.md`) so the morning brief job reads it if present
   and fresh without cross-repo writes.
+- **Daily read:** `hub read write` composes at most one page a day from the day's sweep run:
+  a change tied to a thesis view, an event near for a held name, dashboard upkeep, and the
+  asks it would have raised (shadow asks, never sent). Delivery comes later
+  (`docs/design/daily-read.md`).
 - **Midweek letter:** A short midweek letter as living-desk's replacement (carrying forward
   living-desk's merit gate, rotation and 52-week scans, and deterministic visual into the hub).
 - **Book-context export:** Producers can read a non-sensitive export from the hub (themes and
