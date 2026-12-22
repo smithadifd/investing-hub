@@ -242,11 +242,23 @@ def _briefs_section(conn: sqlite3.Connection) -> list[str]:
 
 
 def _status_note(row: sqlite3.Row, now: datetime) -> str:
-    if row["status"] == "applied":
-        return ""
-    then = _parse_time(row["at"])
-    age = f", {_age(then, now)} ago" if then else ""
-    return f" [{row['status']}{age}: check IC]" if row["status"] != "failed" else ""
+    """Pending and unknown writes say so until settled; applied ones show what the pack shows."""
+    if row["status"] in ("pending", "unknown"):
+        then = _parse_time(row["at"])
+        age = f", {_age(then, now)} ago" if then else ""
+        return (
+            f" [{row['status']}{age}: check IC, then"
+            f" `hub ic writes settle {row['id']} --applied|--not-applied`]"
+        )
+    notes = []
+    settled = ic_writes.settled_from(row)
+    if settled:
+        notes.append(f"settled by hand from {settled}")
+    if row["status"] == "applied" and "visibility" in row.keys():
+        state = row["visibility"] or "not checked"
+        detail = row["visibility_detail"] if row["visibility"] else None
+        notes.append(f"pack: {state}" + (f" ({detail})" if detail else ""))
+    return f" [{'; '.join(notes)}]" if notes else ""
 
 
 def _ic_writes_section(conn: sqlite3.Connection, now: datetime) -> list[str]:

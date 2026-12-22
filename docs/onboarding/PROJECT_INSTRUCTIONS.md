@@ -136,6 +136,14 @@ thesis changes. If holdings look stale (> 30 days since last update), prompt for
 - After significant trades are discussed, ask whether the docs need updating.
 - When a thesis evolves on new information, suggest the corresponding doc update.
 
+### Dashboard gaps (`ic-gaps`)
+When the dashboard (Investing Companion) could not give or do something this session needed (a
+field the pack lacks, an action no `hub ic` verb offers, a read the token is refused), add one
+dated line to the living `ic-gaps` document: `YYYY-MM-DD — what was needed — what was done
+instead`. Print it with `hub doc show ic-gaps`, add the line, and save the whole body with
+`hub doc revise ic-gaps --source-ref <session handle> --body-file <file>` (the first time, also
+pass `--kind ic-gaps`). The gaps document is how sessions feed the dashboard's backlog.
+
 ### Update format
 When updating a doc, `{{UPDATE_FORMAT}}` *(e.g., "regenerate the full file — easier to paste
 than diffs" — or "edit in place")*. Keep docs concise but complete; consistent formatting for

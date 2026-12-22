@@ -116,12 +116,15 @@ def test_migrations_apply_in_order_and_keep_existing_handoffs(tmp_path):
         "0008_findings_lifecycle.sql",
         "0009_pack_observations.sql",
         "0010_sweep_runs.sql",
+        "0011_ic_write_visibility.sql",
     ]
     assert conn.execute("SELECT body FROM handoffs").fetchall()[0]["body"] == "kept row"
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(ic_writes)")]
     assert columns == [
         "id", "at", "action", "target", "method", "path", "request", "before", "after",
         "ic_id", "receipt_id", "receipt_error", "source_ref", "reverted_by", "status", "error",
+        "visibility", "visibility_detail", "visibility_generated", "visibility_checked_at",
+        "settled_from", "settled_by", "settled_at",
     ]  # fmt: skip
     assert store.migrate(conn) == []
     conn.close()
@@ -166,3 +169,70 @@ def test_failed_writes_are_not_counted_as_recent(env, capsys):
     conn.close()
     out = _block(capsys)
     assert "recent IC writes (last 24h): 1" in out and "[unknown, " in out and "ZZZ" not in out
+
+
+def _set(env, sql, *params):
+    conn = sqlite3.connect(env / "data" / "hub.db")
+    conn.execute(sql, params)
+    conn.commit()
+    conn.close()
+
+
+def test_an_unknown_write_is_listed_until_settled_and_never_resent(env, capsys, monkeypatch):
+    sent = []
+    monkeypatch.setattr(ic, "_build_opener", lambda: sent.append("opened") or None)
+    _log(env, datetime.now(UTC) - timedelta(days=3), "MODIFY_ALERT", "ZZOLD")
+    _set(env, "UPDATE ic_writes SET status = 'unknown' WHERE id = 1")
+    for _ in range(2):  # every session open lists it again, however old
+        out = _block(capsys)
+        line = next(ln for ln in out.splitlines() if "ZZOLD" in ln)
+        assert "[unknown, 3d" in line
+        assert "check IC, then `hub ic writes settle 1 --applied|--not-applied`" in line
+    assert main(["ic", "writes", "settle", "1", "--applied", "--by", "tester"]) == 0
+    capsys.readouterr()
+    assert "ZZOLD" not in _block(capsys)
+    assert sent == []
+
+
+def test_a_pending_write_is_listed_until_settled(env, capsys):
+    _log(env, datetime.now(UTC) - timedelta(days=9), "ADD_ALERT", "ZZPEND")
+    _set(env, "UPDATE ic_writes SET status = 'pending' WHERE id = 1")
+    assert "ZZPEND" in _block(capsys)
+    assert main(["ic", "writes", "settle", "1", "--not-applied", "--by", "tester"]) == 0
+    capsys.readouterr()
+    assert "ZZPEND" not in _block(capsys)
+
+
+def test_session_open_shows_the_pack_state_beside_each_write(env, capsys):
+    now = datetime.now(UTC)
+    _log(env, now - timedelta(hours=1), "UPDATE_WATCHLIST_ITEM", "AAA (Theme One)")
+    _log(env, now - timedelta(hours=2), "MODIFY_ALERT", "BBB")
+    _log(env, now - timedelta(hours=3), "ADD_ALERT", "CCC")
+    _set(
+        env,
+        "UPDATE ic_writes SET visibility = 'mismatch', visibility_detail = 'differs on: thesis'"
+        " WHERE id = 1",
+    )
+    _set(env, "UPDATE ic_writes SET status = 'unknown' WHERE id = 3")
+    _set(env, "UPDATE ic_writes SET status = 'applied', settled_from = 'unknown' WHERE id = 3")
+    lines = _block(capsys).splitlines()
+    assert next(ln for ln in lines if "Theme One" in ln).endswith(
+        "[pack: mismatch (differs on: thesis)]"
+    )
+    assert next(ln for ln in lines if "BBB" in ln).endswith("[pack: not checked]")
+    assert next(ln for ln in lines if "CCC" in ln).endswith(
+        "[settled by hand from unknown; pack: not checked]"
+    )
+
+
+def test_session_open_on_a_store_below_0011_still_lists_writes(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TZ", "America/New_York")
+    monkeypatch.setattr(ic, "fetch_contract_docs", lambda *a, **k: [])
+    conn = store.connect(tmp_path / "data" / "hub.db")
+    store.migrate(conn, [m for m in store.load_migrations() if m.version <= 10])
+    conn.close()
+    _log(tmp_path, datetime.now(UTC), "MODIFY_ALERT", "BBB")
+    out = _block(capsys)
+    line = next(ln for ln in out.splitlines() if "BBB" in ln)
+    assert line.endswith("MODIFY_ALERT BBB") and "WARN ic_writes" not in out

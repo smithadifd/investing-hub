@@ -51,7 +51,7 @@ hub doc revise SLUG --source-ref HANDLE [--body-file F] [--kind K] [--title T]  
 hub custodian import FILE --custodian NAME --kind positions|transactions [--account L] [--as-of D] [--map H=F ...] [--apply]  # one CSV -> one custodian_snapshots row; dry run by default
 hub custodian list         # snapshots: custodian, account, kind, as_of, imported_at, row count
 hub producers list [--db PATH] [--mv-analyst-root R] [--week-ahead-root R] [--triage-queue-dir D]  # stage-0 candidates; a browse: writes nothing
-hub ic pull [--max-age H]  # fetch the context pack into data/ic/ (IC_API_TOKEN); no-op if the cache is younger than H hours
+hub ic pull [--max-age H] [--db PATH]  # fetch the context pack into data/ic/ (IC_API_TOKEN) and check recent IC writes against it; no-op if the cache is younger than H hours
 hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TOKEN only, refuses a write-capable token, records observations
 hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
@@ -62,7 +62,8 @@ hub ic event add|update|remove ...            # calendar events
 hub ic trade log SYMBOL --type T --quantity N --price P --yes  # log a trade (needs --yes)
 hub ic trigger add|update|retire ...          # trigger-playbook standing orders
 hub ic lesson add ... / hub ic ratio add ...  # lessons and ratios
-hub ic writes [--limit N]  # the ic_writes log, newest first
+hub ic writes [--limit N]  # the ic_writes log, newest first, with each applied write's pack state
+hub ic writes settle ID --applied|--not-applied [--by NAME]  # record by hand what a pending or unknown write did; sends nothing
 hub ic revert ID [--yes]   # undo one logged write (refuses if IC changed since)
 ```
 
@@ -210,7 +211,8 @@ nothing: no consume, no finding, no run, no file.
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
 `hub db migrate`, and `hub sweep` refuses one below 0010 (`--dry-run` reads either);
-`hub producers list` and `hub session-open` still work on it.
+`hub producers list` and `hub session-open` still work on it. Below 0011 a pull still pulls but
+skips the IC write check with one line naming `hub db migrate`, and `hub ic writes settle` refuses.
 
 ## Repo map
 
@@ -221,7 +223,8 @@ hub/custodian.py custodian CSV reader behind `hub custodian import` (synonym map
 hub/producers/   read-only producer adapters (mv-analyst index/analyses, week-ahead ledger/beats, triage queue) and `consume`, the stateful read
 hub/ic.py        IC adapter: pack read path, the scheduled token's scope check, and the write client (`IcClient.call`, name resolution)
 hub/observations.py per-item pack observations (`pack_generations`, `pack_observations`) and the change rules
-hub/ic_writes.py the advisor-action planners, the `ic_writes` log, receipts and revert
+hub/ic_writes.py the advisor-action planners, the `ic_writes` log, receipts, revert and settle
+hub/ic_visibility.py the check of recent IC writes against a later pack (visible, not yet, mismatch, not checkable)
 hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
 hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
@@ -253,6 +256,33 @@ row becomes `unknown` with a `WARN`: IC may have applied it, so check IC before 
 posts a receipt to IC (`POST /export/handoff-receipts`, `source: investing_hub`). A receipt
 failure never undoes the write; it is recorded in `receipt_error` and printed as a `WARN`.
 `hub ic writes` shows each row's status.
+
+A receipt records the request, not the result. The later check comes from the pack
+(`hub/ic_visibility.py`, migration 0011): after every pull that has a store (`hub ic pull` checks
+`--db`, default `data/hub.db`, when it exists at 0011 and otherwise says in one line why it
+skipped; `hub ic pull --scheduled` checks after committing its observations), each applied write
+from the last 7 days that no later write superseded and no revert undid is marked against the
+pack, with the pack generation and the time:
+- `visible`: a pack generated after the write shows, for every field the write set that the pack
+  carries, the value written. Nothing else marks a write visible.
+- `not-visible-yet`: the pack predates the write, or still shows the value from before it.
+- `mismatch`: a pack generated after the write shows a value that is neither.
+- `not-checkable`: outside what the pack shows: events, trades, lessons, ratios, watchlists,
+  deletes and retires, inactive alerts, fields the pack does not carry, a thing missing from the
+  pack (an absence never proves a removal), a key two pack rows share, an id that does not parse.
+Pack 1.7 is matched by name (alerts and triggers by name, watchlist items by watchlist and
+symbol, the keys `hub/observations.py` uses); a pack whose rows carry ids (1.8) is matched by id,
+with a watchlist item's logged id read as `watchlist_id:item_id`. Pack 1.7 leaves out watchlist
+items with no target or zones, so writes to them are not checkable there. A check against an
+older pack never replaces one made against a newer pack. `hub session-open` prints the state
+beside each recent write.
+
+A `pending` or `unknown` write is never retried by any command. It stays listed at session open,
+however old, until a person checks IC and settles it with `hub ic writes settle ID --applied`
+(the row becomes `applied`) or `--not-applied` (it becomes `failed`). Settling changes only the
+local log: it records the earlier status, who settled it (`--by`, default the login name) and
+when, sends nothing, and refuses any row that is not `pending` or `unknown`. A settled write has
+no recorded IC reply, so `hub ic revert` refuses it.
 
 This depends on IC PR #383 being deployed (with #381): it adds `GET /triggers` and
 `GET /triggers/{id}` to the advisor token and lets `PUT`/`DELETE /events/{uuid}` through. `--dry-run` prints the resolved

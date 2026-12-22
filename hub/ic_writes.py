@@ -15,6 +15,7 @@ See ``AGENTS.md``.
 
 from __future__ import annotations
 
+import getpass
 import json
 import re
 import sqlite3
@@ -206,6 +207,12 @@ def resource_of(path: str) -> str:
 READABLE = ("alert", "item", "trigger")  # resources the advisor token can GET one of
 
 
+def split_item_id(ic_id: str) -> tuple[str, str]:
+    """A watchlist item's logged IC id, ``watchlist_id:item_id``, as its two parts."""
+    watchlist_id, _, item_id = ic_id.partition(":")
+    return watchlist_id, item_id
+
+
 def read_state(client: ic.IcClient, resource: str, ic_id: str | None) -> dict | None:
     """The live resource, or None if it no longer exists. Only for ``READABLE`` resources."""
     if ic_id is None:
@@ -215,7 +222,7 @@ def read_state(client: ic.IcClient, resource: str, ic_id: str | None) -> dict | 
     if resource == "trigger":
         return client.trigger(ic_id)
     if resource == "item":
-        wid, _, iid = ic_id.partition(":")
+        wid, iid = split_item_id(ic_id)
         return next(
             (i for i in client.watchlist(wid).get("items") or [] if str(i.get("id")) == iid),
             None,
@@ -278,7 +285,7 @@ def recent_writes(conn: sqlite3.Connection, now: datetime) -> list[sqlite3.Row]:
     those mean "check IC" and must not age out of sight."""
     cutoff = iso_ms(now - timedelta(hours=RECENT_HOURS))
     return conn.execute(
-        "SELECT id, at, action, target, status FROM ic_writes"
+        "SELECT * FROM ic_writes"
         " WHERE (at >= ? AND status != 'failed') OR status IN ('pending', 'unknown')"
         " ORDER BY id",
         (cutoff,),
@@ -294,11 +301,97 @@ def format_write(row: sqlite3.Row) -> str:
         else "no receipt"
     )
     tail = f" (reverted by #{row['reverted_by']})" if row["reverted_by"] else ""
+    if settled_from(row):
+        tail += (
+            f" (settled by hand from {row['settled_from']} by {row['settled_by']}"
+            f" at {row['settled_at']})"
+        )
+    if row["status"] == "applied" and "visibility" in row.keys():
+        tail += f" pack: {row['visibility'] or 'not checked'}"
     ic_id = f" ic_id={row['ic_id']}" if row["ic_id"] else ""
     return (
         f"#{row['id']} {row['at']} {row['status'].upper()} {row['action']} {row['target']}"
         f"{ic_id} [{receipt}]{tail}"
     )
+
+
+def settled_from(row: sqlite3.Row) -> str | None:
+    """The status a write had before a person settled it; None if never settled (or pre-0011)."""
+    return row["settled_from"] if "settled_from" in row.keys() else None
+
+
+# --- settling by hand -----------------------------------------------------------------------
+
+SETTLE_SCHEMA = 11  # migration 0011 adds the settle columns
+SETTLEABLE = ("pending", "unknown")
+SETTLED_STATUS = {"applied": "applied", "not-applied": "failed"}
+
+
+def settle(
+    conn: sqlite3.Connection, write_id: int, outcome: str, by: str, now: datetime
+) -> sqlite3.Row:
+    """Record a person's finding that a pending or unknown write did or did not take effect.
+
+    Only the local log changes: the row becomes ``applied`` or ``failed`` and keeps the status
+    it had, who settled it and when. Nothing is sent to IC, so this is never a retry. Any other
+    status is refused. Returns the row as it was before.
+    """
+    if outcome not in SETTLED_STATUS:
+        raise WriteError(f"settle needs --applied or --not-applied (got {outcome!r})")
+    if not by.strip():
+        raise WriteError("settle needs a name: pass --by NAME")
+    if store.schema_version(conn) < SETTLE_SCHEMA:
+        raise WriteError(
+            f"the store is below migration {SETTLE_SCHEMA:04d}; run `hub db migrate` first"
+        )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT * FROM ic_writes WHERE id = ?", (write_id,)).fetchone()
+        if row is None:
+            raise WriteError(f"no ic_writes row #{write_id}")
+        if row["status"] not in SETTLEABLE:
+            raise WriteError(
+                f"write #{write_id} has status {row['status']!r}; only pending or unknown writes"
+                " can be settled"
+            )
+        conn.execute(
+            "UPDATE ic_writes SET status = ?, settled_from = ?, settled_by = ?, settled_at = ?"
+            " WHERE id = ? AND status IN ('pending', 'unknown')",
+            (SETTLED_STATUS[outcome], row["status"], by.strip(), iso_ms(now), write_id),
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return row
+
+
+def _login_name() -> str | None:
+    try:
+        return getpass.getuser() or None
+    except Exception:  # no login name in this environment: the caller asks for --by
+        return None
+
+
+def run_settle(args: Any) -> int:
+    name = "writes settle"
+    try:
+        by = args.by if args.by is not None else _login_name()
+        if by is None:
+            raise WriteError("no login name found; pass --by NAME")
+        conn = open_log(args.db)
+        try:
+            row = settle(conn, args.id, args.outcome, by, datetime.now(UTC))
+        finally:
+            conn.close()
+    except (WriteError, sqlite3.Error) as exc:
+        return _fail(name, str(exc))
+    print(
+        f"hub ic {name}: #{args.id} {row['action']} {row['target']} settled as {args.outcome}"
+        f" (was {row['status']}; now {SETTLED_STATUS[args.outcome]}); nothing was sent to IC"
+    )
+    return 0
 
 
 # --- applying -------------------------------------------------------------------------------
@@ -950,6 +1043,11 @@ def plan_revert(conn: sqlite3.Connection, client: ic.IcClient, write_id: int) ->
         )
     if row["reverted_by"]:
         raise WriteError(f"write #{write_id} was already reverted by #{row['reverted_by']}")
+    if settled_from(row):
+        raise WriteError(
+            f"write #{write_id} was settled by hand and has no recorded IC reply; correct it in"
+            " IC by hand"
+        )
     match = _SEG.match(row["path"])
     if match is None:
         raise WriteError(_irreversible(row))

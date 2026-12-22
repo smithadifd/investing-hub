@@ -7,10 +7,12 @@ import json
 import re
 import sqlite3
 import urllib.error
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
-from hub import ic, ic_writes, store
+from hub import ic, ic_visibility, ic_writes, store
 from hub.cli import main
 
 TOKEN = "ict_SYNTHETIC0test0token0value0000"
@@ -1179,3 +1181,450 @@ def test_revert_recreate_of_removed_alert_requires_yes(env, fake, capsys):
     _hub(capsys, "alert", "remove", "BBB", "--yes")
     code, _, err = _hub(capsys, "revert", "1")
     assert code == 1 and "sets or changes a level" in err
+
+
+# --- visibility: does a later pack show what was written? ------------------------------------
+# Packs are built from the hand-made 1.7 fixture; every name, symbol and number is synthetic.
+
+PACK_17 = Path(__file__).parent / "fixtures" / "pack" / "pack-1.7-synthetic.json"
+
+
+def _pack(minutes_from_now: float) -> dict:
+    pack = json.loads(PACK_17.read_text(encoding="utf-8"))
+    when = datetime.now(UTC) + timedelta(minutes=minutes_from_now)
+    pack["generated_at"] = when.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return pack
+
+
+def _target(pack: dict, symbol: str = "AAA", watchlist: str = "Theme One") -> dict:
+    return next(
+        r
+        for r in pack["watchlist_targets"]
+        if r["symbol"] == symbol and r["watchlist"] == watchlist
+    )
+
+
+def _check(env, pack):
+    conn = store.connect(env / "data" / "hub.db")
+    try:
+        return ic_visibility.check_pack(conn, pack)
+    finally:
+        conn.close()
+
+
+def _thesis(capsys, text="new thesis"):
+    code, _, err = _hub(
+        capsys, "watchlist", "update-item", "AAA", "--watchlist", "Theme One", "--thesis", text
+    )
+    assert code == 0, err
+
+
+def _states(env):
+    return [(r["visibility"], r["visibility_detail"]) for r in _rows(env)]
+
+
+def test_thesis_update_then_a_pack_that_carries_it_is_visible(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    _target(pack)["thesis"] = "new thesis"
+    summary = _check(env, pack)
+    (row,) = _rows(env)
+    assert (row["visibility"], row["visibility_detail"]) == ("visible", "shows thesis")
+    assert row["visibility_generated"] and row["visibility_checked_at"]
+    assert summary.counts["visible"] == 1
+    assert summary.line() == (
+        "IC writes checked against the pack: 1 visible, 0 not-visible-yet, 0 mismatch,"
+        " 0 not-checkable"
+    )
+
+
+def test_thesis_update_then_a_pack_without_it_is_not_visible_yet(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    assert _target(pack)["thesis"] == "old thesis"  # the value before the write
+    _check(env, pack)
+    assert _states(env) == [("not-visible-yet", "still shows the earlier value of: thesis")]
+
+
+def test_thesis_update_then_a_pack_with_different_text_is_a_mismatch(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    _target(pack)["thesis"] = "text nobody wrote"
+    _check(env, pack)
+    assert _states(env) == [("mismatch", "differs on: thesis")]
+
+
+def test_a_pack_generated_before_the_write_is_never_visible(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(-60)
+    _target(pack)["thesis"] = "new thesis"  # even a matching value proves nothing
+    _check(env, pack)
+    assert _states(env) == [("not-visible-yet", "the pack was generated before the write")]
+
+
+def test_an_absent_item_is_not_checkable_never_visible(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    pack["watchlist_targets"].remove(_target(pack))
+    _check(env, pack)
+    assert _states(env) == [("not-checkable", "not in the pack (an absence proves nothing)")]
+
+
+def test_two_pack_rows_with_one_key_are_not_checkable(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    _target(pack)["thesis"] = "new thesis"
+    pack["watchlist_targets"].append(dict(_target(pack)))
+    _check(env, pack)
+    assert _states(env) == [("not-checkable", "2 pack rows share its key")]
+
+
+def test_a_pack_without_generated_at_checks_nothing(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    _target(pack)["thesis"] = "new thesis"
+    for bad in (None, "", "not a time"):
+        pack["generated_at"] = bad
+        with pytest.raises(ic_visibility.VisibilityError, match="no usable generated_at"):
+            _check(env, pack)
+    assert _states(env) == [(None, None)]
+
+
+def test_writes_the_pack_cannot_show_are_not_checkable(env, fake, capsys):
+    steps = [
+        ("event", "add", "--title", "T", "--date", "2026-10-15"),
+        ("trade", "log", "AAA", "--type", "buy", "--quantity", "1", "--price", "2", "--yes"),
+        ("lesson", "add", "AAA", "--outcome", "wrong", "--lesson", "l"),
+        ("alert", "modify", "BBB below 5", "--inactive", "--yes"),
+        ("alert", "remove", "AAA below 10", "--yes"),
+        ("alert", "modify", "AAA above 20", "--cooldown", "15"),
+    ]
+    for step in steps:
+        assert _hub(capsys, *step)[0] == 0, step
+    _check(env, _pack(5))
+    assert _states(env) == [
+        ("not-checkable", "the pack does not show ADD_CALENDAR_EVENT"),
+        ("not-checkable", "the pack does not show LOG_TRADE"),
+        ("not-checkable", "the pack does not show ADD_LESSON"),
+        ("not-checkable", "the pack leaves out inactive alerts"),
+        ("not-checkable", "the pack does not show REMOVE_ALERT"),
+        ("not-checkable", "the write set no field the pack carries"),
+    ]
+
+
+def test_a_pack_row_carrying_none_of_the_written_fields_is_not_checkable(env, fake, capsys):
+    code, _, err = _hub(
+        capsys,
+        "watchlist",
+        "update-item",
+        "AAA",
+        "--watchlist",
+        "Theme One",
+        "--target-price",
+        "15",
+        "--yes",
+    )
+    assert code == 0, err
+    pack = _pack(5)
+    pack["watchlist_targets"] = [
+        {"symbol": "AAA", "watchlist": "Theme One", "thesis": "old thesis"}
+    ]
+    _check(env, pack)
+    assert _states(env) == [("not-checkable", "the pack row carries none of the written fields")]
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "state", "detail"),
+    [
+        ("8", "9", "visible", "shows entry_zones"),
+        ("10", "11", "mismatch", "differs on: entry_zones"),
+        ("6", "7", "not-visible-yet", "still shows the earlier value of: entry_zones"),
+    ],
+    ids=["same-zones", "different-zones", "before-zones"],
+)
+def test_entry_zone_write_is_checked_against_the_pack(env, fake, capsys, low, high, state, detail):
+    fake.watchlists[0]["items"][0]["entry_zones"] = [{"tier": "starter", "low": 6, "high": 7}]
+    code, _, err = _hub(
+        capsys,
+        "watchlist",
+        "update-item",
+        "AAA",
+        "--watchlist",
+        "Theme One",
+        "--entry-zone",
+        "starter:8:9",
+        "--yes",
+    )
+    assert code == 0, err
+    pack = _pack(5)
+    _target(pack)["entry_zones"] = [
+        {"tier": "starter", "low": low, "high": high, "status": "above", "distance_percent": None}
+    ]
+    _check(env, pack)
+    assert _states(env) == [(state, detail)]
+
+
+def test_alert_threshold_matches_by_name_and_numeric_value(env, fake, capsys):
+    assert _hub(capsys, "alert", "modify", "BBB below 5", "--threshold", "6", "--yes")[0] == 0
+    pack = _pack(5)
+    next(a for a in pack["active_alerts"] if a["name"] == "BBB below 5")["threshold_value"] = "6.00"
+    _check(env, pack)
+    assert _states(env) == [("visible", "shows threshold_value")]
+
+
+def test_trigger_matches_by_name(env, fake, capsys):
+    argv = ("trigger", "add", "Synthetic order", "--rule", "IF synthetic rung fills")
+    assert _hub(capsys, *argv, "--action", "trim a third")[0] == 0
+    pack = _pack(5)
+    _check(env, pack)
+    assert _states(env) == [("mismatch", "differs on: action")]
+    pack = _pack(6)
+    pack["triggers"][0]["action"] = "trim a third"
+    _check(env, pack)
+    assert _states(env) == [("visible", "shows action, name, rule")]  # logged keys sort
+
+
+def test_only_the_latest_write_to_a_thing_is_compared(env, fake, capsys):
+    _thesis(capsys, "first")
+    _thesis(capsys, "second")
+    pack = _pack(5)
+    _target(pack)["thesis"] = "second"
+    _check(env, pack)
+    assert _states(env) == [(None, None), ("visible", "shows thesis")]
+
+
+def test_a_later_unknown_write_supersedes_and_nothing_is_resent(env, fake, capsys, monkeypatch):
+    _thesis(capsys, "first")
+    real = fake._route
+
+    def route(method, path, body):
+        if method == "PUT":
+            fake._err(502, "bad gateway")
+        return real(method, path, body)
+
+    monkeypatch.setattr(fake, "_route", route)
+    code, _, err = _hub(
+        capsys, "watchlist", "update-item", "AAA", "--watchlist", "Theme One", "--thesis", "x"
+    )
+    assert code == 1 and "unknown" in err
+    sent = list(fake.calls)
+    pack = _pack(5)
+    _target(pack)["thesis"] = "first"
+    _check(env, pack)
+    assert _states(env) == [(None, None), (None, None)]
+    assert fake.calls == sent  # the check reads the pack and the log only
+
+
+def test_a_reverted_write_is_skipped_and_its_revert_is_compared(env, fake, capsys):
+    _thesis(capsys)
+    assert _hub(capsys, "revert", "1")[0] == 0
+    pack = _pack(5)  # shows "old thesis", which the revert restored
+    _check(env, pack)
+    assert _states(env) == [(None, None), ("visible", "shows thesis")]
+
+
+def test_pack_with_ids_matches_the_composite_item_id(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    for n, row in enumerate(pack["watchlist_targets"]):
+        row["id"] = 500 + n
+    _target(pack).update({"id": 11, "watchlist_id": 1, "thesis": "new thesis"})
+    _check(env, pack)
+    assert _states(env) == [("visible", "shows thesis")]
+    conn = sqlite3.connect(env / "data" / "hub.db")
+    conn.execute("UPDATE ic_writes SET ic_id = '11', visibility_generated = NULL")
+    conn.commit()
+    conn.close()
+    _check(env, pack)
+    assert _states(env) == [("not-checkable", "the write's IC id does not parse")]
+
+
+def test_pack_item_id_on_a_different_watchlist_is_not_checkable(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    for n, row in enumerate(pack["watchlist_targets"]):
+        row["id"] = 500 + n
+    _target(pack).update({"id": 11, "watchlist_id": 2, "thesis": "new thesis"})
+    _check(env, pack)
+    assert _states(env) == [("not-checkable", "not in the pack (an absence proves nothing)")]
+
+
+def test_an_older_pack_never_replaces_a_newer_check(env, fake, capsys):
+    _thesis(capsys)
+    newer = _pack(10)
+    _target(newer)["thesis"] = "new thesis"
+    _check(env, newer)
+    summary = _check(env, _pack(5))
+    assert _states(env) == [("visible", "shows thesis")]
+    assert summary.line() == (
+        "IC writes checked against the pack: 0 visible, 0 not-visible-yet, 0 mismatch,"
+        " 0 not-checkable, 1 kept from a newer pack"
+    )
+
+
+def test_check_refuses_a_store_below_0011(tmp_path):
+    conn = store.connect(tmp_path / "hub.db")
+    store.migrate(conn, [m for m in store.load_migrations() if m.version <= 10])
+    with pytest.raises(ic_visibility.VisibilityError, match="below migration 0011"):
+        ic_visibility.check_pack(conn, _pack(5))
+    conn.close()
+
+
+# --- the pull runs the check ------------------------------------------------------------------
+
+
+def _serve_pack(fake, monkeypatch, pack):
+    real = fake._route
+
+    def route(method, path, body):
+        if method == "GET" and path == ic.CONTEXT_PACK_PATH:
+            return _Resp(pack)
+        return real(method, path, body)
+
+    monkeypatch.setattr(fake, "_route", route)
+
+
+def test_pull_checks_recent_writes_and_sends_no_write(env, fake, capsys, monkeypatch):
+    _thesis(capsys)
+    pack = _pack(5)
+    _target(pack)["thesis"] = "new thesis"
+    _serve_pack(fake, monkeypatch, pack)
+    writes = fake.writes()
+    assert main(["ic", "pull"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[1] == (
+        "hub ic pull: IC writes checked against the pack: 1 visible, 0 not-visible-yet,"
+        " 0 mismatch, 0 not-checkable"
+    )
+    assert _states(env) == [("visible", "shows thesis")]
+    assert fake.writes() == writes
+
+
+def test_pull_on_a_store_below_0011_still_pulls_and_says_the_check_was_skipped(
+    env, fake, capsys, monkeypatch
+):
+    old = env / "old.db"
+    conn = store.connect(old)
+    store.migrate(conn, [m for m in store.load_migrations() if m.version <= 10])
+    conn.close()
+    _serve_pack(fake, monkeypatch, _pack(5))
+    assert main(["ic", "pull", "--db", str(old)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[1] == (
+        f"hub ic pull: IC write check skipped: the store at {old} is below migration 0011"
+        " (run `hub db migrate`)"
+    )
+    assert (env / "data" / "ic" / "pack-latest.json").is_file()
+
+
+def test_scheduled_pull_checks_after_recording_observations(env, fake, capsys, monkeypatch):
+    _thesis(capsys)
+    pack = _pack(5)
+    _target(pack)["thesis"] = "new thesis"
+    monkeypatch.delenv(ic.TOKEN_ENV)
+    monkeypatch.setenv(ic.PACK_TOKEN_ENV, "ict_SYNTHETIC0pack0token0value000")
+    monkeypatch.setattr(ic, "check_read_only_token", lambda *a, **k: None)
+    monkeypatch.setattr(ic, "fetch_context_pack", lambda *a, **k: pack)
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[1].startswith("hub ic pull: observations: ")
+    assert out[2].startswith("hub ic pull: IC writes checked against the pack: 1 visible")
+    assert _states(env) == [("visible", "shows thesis")]
+
+
+# --- settling a pending or unknown write by hand ----------------------------------------------
+
+
+def _unknown_write(capsys, monkeypatch, fake):
+    real = fake._route
+
+    def route(method, path, body):
+        if method == "PUT":
+            fake._err(502, "bad gateway")
+        return real(method, path, body)
+
+    monkeypatch.setattr(fake, "_route", route)
+    code, _, _ = _hub(capsys, "alert", "modify", "BBB below 5", "--notes", "n")
+    assert code == 1
+    monkeypatch.setattr(fake, "_route", real)
+
+
+def test_settle_unknown_as_applied_records_who_and_when_and_sends_nothing(
+    env, fake, capsys, monkeypatch
+):
+    _unknown_write(capsys, monkeypatch, fake)
+    sent = list(fake.calls)
+    code, out, err = _hub(capsys, "writes", "settle", "1", "--applied", "--by", "tester")
+    assert code == 0, err
+    assert "settled as applied (was unknown; now applied); nothing was sent to IC" in out
+    (row,) = _rows(env)
+    assert (row["status"], row["settled_from"], row["settled_by"]) == (
+        "applied",
+        "unknown",
+        "tester",
+    )
+    assert row["settled_at"]
+    assert fake.calls == sent
+    assert "settled by hand from unknown by tester" in _hub(capsys, "writes")[1]
+
+
+def test_settle_pending_as_not_applied_marks_it_failed(env, fake, capsys):
+    conn = sqlite3.connect(env / "data" / "hub.db")
+    conn.execute(
+        "INSERT INTO ic_writes (action, target, method, path, status)"
+        " VALUES ('ADD_ALERT', 'ZZZ', 'POST', '/api/v1/alerts', 'pending')"
+    )
+    conn.commit()
+    conn.close()
+    code, _, err = _hub(capsys, "writes", "settle", "1", "--not-applied", "--by", "tester")
+    assert code == 0, err
+    (row,) = _rows(env)
+    assert (row["status"], row["settled_from"]) == ("failed", "pending")
+    assert fake.calls == []
+
+
+def test_settle_refuses_any_status_but_pending_or_unknown(env, fake, capsys, monkeypatch):
+    assert _hub(capsys, "lesson", "add", "AAA", "--outcome", "wrong", "--lesson", "l")[0] == 0
+    _unknown_write(capsys, monkeypatch, fake)
+    assert _hub(capsys, "writes", "settle", "2", "--not-applied", "--by", "tester")[0] == 0
+    for write_id, status in (("1", "applied"), ("2", "failed")):
+        code, _, err = _hub(capsys, "writes", "settle", write_id, "--applied", "--by", "tester")
+        assert code == 1
+        assert err.strip() == (
+            f"hub ic writes settle: write #{write_id} has status '{status}'; only pending or"
+            " unknown writes can be settled"
+        )
+    assert [(r["status"], r["settled_from"]) for r in _rows(env)] == [
+        ("applied", None),
+        ("failed", "unknown"),
+    ]
+    code, _, err = _hub(capsys, "writes", "settle", "9", "--applied", "--by", "tester")
+    assert code == 1 and "no ic_writes row #9" in err
+
+
+def test_settle_needs_an_outcome(env, fake, capsys):
+    with pytest.raises(SystemExit):
+        main(["ic", "writes", "settle", "1"])
+    with pytest.raises(SystemExit):
+        main(["ic", "writes", "settle", "1", "--applied", "--not-applied"])
+
+
+def test_a_write_settled_as_applied_cannot_be_reverted(env, fake, capsys, monkeypatch):
+    _unknown_write(capsys, monkeypatch, fake)
+    assert _hub(capsys, "writes", "settle", "1", "--applied", "--by", "tester")[0] == 0
+    code, _, err = _hub(capsys, "revert", "1")
+    assert code == 1 and "settled by hand" in err
+    assert len(fake.writes()) == 1  # only the original, unanswered PUT
+
+
+def test_settle_on_a_store_below_0011_names_the_migration(tmp_path, fake, capsys):
+    old = tmp_path / "old.db"
+    conn = store.connect(old)
+    store.migrate(conn, [m for m in store.load_migrations() if m.version <= 10])
+    conn.execute(
+        "INSERT INTO ic_writes (action, target, method, path, status)"
+        " VALUES ('ADD_ALERT', 'ZZZ', 'POST', '/api/v1/alerts', 'unknown')"
+    )
+    conn.close()
+    code, _, err = _hub(capsys, "writes", "settle", "1", "--applied", "--by", "t", "--db", str(old))
+    assert code == 1 and "below migration 0011; run `hub db migrate` first" in err
