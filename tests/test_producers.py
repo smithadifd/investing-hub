@@ -10,12 +10,22 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from hub import producers, store
 from hub.cli import main
+from hub.producers import triage_queue
+from hub.producers.common import (
+    Candidate,
+    ProducerReport,
+    candidate_evidence,
+    candidate_evidence_identity,
+    keyed_candidates,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "producers"
 MV_TEMPLATE = FIXTURES / "mv-analyst"
@@ -98,6 +108,27 @@ def test_every_candidate_carries_provenance(copy_fixtures):
             assert candidate.as_of
             assert candidate.summary
             assert candidate.kind
+
+
+@pytest.mark.parametrize("field", ["deadline", "theme"])
+def test_candidate_empty_optional_field_is_evidence_and_changes_identity(field):
+    absent = Candidate(
+        producer="mv-analyst",
+        kind="open_call",
+        summary="Synthetic call",
+        source_path="/synthetic/calls.md",
+        as_of="2026-01-20T00:00:00Z",
+        source_id="synthetic-call",
+    )
+    empty = replace(absent, **{field: ""})
+    evidence = candidate_evidence(empty)
+    assert field in evidence, f"empty {field} missing from candidate evidence"
+    assert evidence[field] == ""
+    assert field not in candidate_evidence(absent)
+    assert candidate_evidence_identity(empty) != candidate_evidence_identity(absent)
+    absent_key = next(keyed_candidates([ProducerReport(absent.producer, [absent], "ok")]))[1]
+    empty_key = next(keyed_candidates([ProducerReport(empty.producer, [empty], "ok")]))[1]
+    assert empty_key != absent_key, f"empty {field} missing from sweep record identity"
 
 
 # --- mv-analyst -------------------------------------------------------------------------------
@@ -661,6 +692,47 @@ def test_triage_queue_reset_when_file_shrinks(copy_fixtures, fresh_db):
     path.write_text(new_text)
     second = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert [c.summary for c in second.candidates] == ["primary — Rollover record"]
+
+
+def test_triage_queue_truncated_during_prefix_scan_replays_before_deadline(
+    copy_fixtures, fresh_db, monkeypatch
+):
+    conn, _db_path = fresh_db
+    queue_dir = copy_fixtures["triage_queue_dir"]
+    path = queue_dir / "primary.jsonl"
+    first = _consume_tq(queue_dir, conn)
+    first_line = path.read_bytes().splitlines(keepends=True)[0]
+    saved_offset = conn.execute(
+        "SELECT last_read_size FROM producer_cursors WHERE source_path = ?", (str(path.resolve()),)
+    ).fetchone()[0]
+    assert saved_offset > len(first_line)
+    original_identity = triage_queue._file_identity
+
+    def truncate_after_stat(fh, stat):
+        # Keep the inode and first line; stat still describes the pre-truncation file.
+        path.write_bytes(first_line)
+        return original_identity(fh, stat)
+
+    monkeypatch.setattr(triage_queue, "_file_identity", truncate_after_stat)
+
+    def deadline_expired(_signum, _frame):
+        pytest.fail("queue prefix scan exceeded its deadline after truncation")
+
+    previous_handler = signal.signal(signal.SIGALRM, deadline_expired)
+    signal.setitimer(signal.ITIMER_REAL, 2)
+    try:
+        replay = _consume_tq(queue_dir, conn)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+    assert [c.summary for c in replay.candidates] == [first.candidates[0].summary]
+    assert replay.candidates[0].record_key == first.candidates[0].record_key
+    cursor = conn.execute(
+        "SELECT last_read_size FROM producer_cursors WHERE source_path = ?", (str(path.resolve()),)
+    ).fetchone()
+    assert cursor["last_read_size"] == len(first_line)
+    assert not conn.in_transaction
 
 
 # --- session-open integration ------------------------------------------------------------------

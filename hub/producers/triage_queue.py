@@ -116,7 +116,14 @@ def _read_one(path: Path, conn: sqlite3.Connection | None) -> tuple[list[Candida
         fh.seek(0)
         copies: Counter[bytes] = Counter()
         while fh.tell() < offset:
-            copies[fh.readline().removesuffix(b"\n")] += 1
+            raw = fh.readline()
+            if not raw:
+                # A writer truncated the file after stat: replay as a replacement.
+                fh.seek(0)
+                offset = 0
+                copies.clear()
+                break
+            copies[raw.removesuffix(b"\n")] += 1
         tail = fh.read()
     # Only complete lines count: a final line without its newline is a record
     # still being written, and it is read next time once it completes.
