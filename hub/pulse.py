@@ -41,13 +41,13 @@ from datetime import UTC, datetime
 from datetime import date as _date
 from pathlib import Path
 
-from hub import store
+from hub import model_call, store
 
 DEFAULT_ASK_THRESHOLD = 0.7
 DEFAULT_MIN_SCORE = 0.0
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_OUT_DIR = Path("out/book")
-DEFAULT_DRAFTER_CMD = "claude"
+DEFAULT_DRAFTER_CMD = model_call.COMMAND
 DEFAULT_DRAFTER_TIMEOUT_S = 30.0
 
 # Dated calls resolving today count as high-bar evidence by construction. Their
@@ -61,8 +61,8 @@ ITEM_KIND_CALL = "call"
 DAY_LENGTH = 10  # length of 'YYYY-MM-DD'
 
 # A drafter takes the prompt and the explicit model name and returns the drafted
-# text. The default implementation shells out to ``$HUB_PULSE_DRAFT_CMD -p
-# --model <model>``; tests inject a fake.
+# text. The default implementation runs ``$HUB_PULSE_DRAFT_CMD`` through
+# :func:`hub.model_call.call_model`; tests inject a fake.
 DrafterFn = Callable[[str, str], str]
 
 
@@ -232,7 +232,7 @@ def default_drafter(
     *,
     timeout: float = DEFAULT_DRAFTER_TIMEOUT_S,
 ) -> str:
-    """Default drafter: invoke ``$HUB_PULSE_DRAFT_CMD -p --model <model>`` with the prompt on stdin.
+    """Default drafter: run ``$HUB_PULSE_DRAFT_CMD`` through :func:`hub.model_call.call_model`.
 
     ``HUB_PULSE_DRAFT_CMD`` defaults to ``claude``. A non-zero exit code, a
     timeout or empty stdout all raise ``PulseError`` so the CLI can fail
@@ -240,12 +240,7 @@ def default_drafter(
     """
     binary = os.environ.get("HUB_PULSE_DRAFT_CMD", DEFAULT_DRAFTER_CMD)
     try:
-        proc = subprocess.run(
-            [binary, "-p", "--model", model],
-            input=prompt.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-        )
+        proc = model_call.call_model(prompt, model, timeout=timeout, command=binary)
     except subprocess.TimeoutExpired as exc:
         raise PulseError(f"drafter {binary!r} timed out after {timeout:.0f}s") from exc
     except FileNotFoundError as exc:
@@ -254,6 +249,7 @@ def default_drafter(
         stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
         raise PulseError(
             f"drafter {binary!r} exited {proc.returncode}: {stderr_text or '<no stderr>'}"
+            f"{model_call.refusal_hint(proc.stderr)}"
         )
     out = proc.stdout.decode("utf-8").strip()
     if not out:
