@@ -74,7 +74,7 @@ ASK_BAR = {
     STATUS_CHANGE_ON_THESIS: "a level on a thesis name firing or near",
 }
 # Evidence fields left out of the evidence identity: they move every day without new evidence.
-VOLATILE = {EVENT_WINDOW: ("days_out",)}
+VOLATILE = {EVENT_WINDOW: ("days_out", "pack_generated_at")}
 
 ALERT_STATES_OF_NOTE = ("approaching", "triggered_recently")
 UNWATCHED_SIGNALS = ("unwatched", "disarmed")
@@ -238,6 +238,12 @@ def _canon(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def _change_key(subject: str, prior: object, current: object) -> str:
+    """A thesis change is a transition, not the theme or alert's entire lifetime."""
+    transition = hashlib.sha256(_canon([prior, current]).encode("utf-8")).hexdigest()[:12]
+    return f"{subject}|{transition}"
+
+
 @dataclass(frozen=True)
 class ReadFinding:
     """One finding the read derived from its run."""
@@ -373,7 +379,7 @@ def derive_themes(
             found.append(
                 ReadFinding(
                     THEME_VS_THESIS,
-                    f"{slug}|{view['id']}",
+                    _change_key(f"{slug}|{view['id']}", then_state, now_state),
                     f"theme {slug} moved; view {view['id']} maps it",
                     evidence,
                     theme=theme,
@@ -468,7 +474,11 @@ def derive_status_changes(
             found.append(
                 ReadFinding(
                     STATUS_CHANGE_ON_THESIS,
-                    f"alert:{change.key_scheme}:{change.item_key}|{view['id']}",
+                    _change_key(
+                        f"alert:{change.key_scheme}:{change.item_key}|{view['id']}",
+                        change.before,
+                        change.after,
+                    ),
                     f"alert {label} on {symbol} is {change.after}; view {view['id']} watches it",
                     evidence,
                 )
@@ -718,10 +728,43 @@ def build_plan(conn: sqlite3.Connection, on: _date, settings: Settings) -> Plan:
         lambda: derive_upkeep(run, settings),
     ):
         check, found = derive()
+        unique: dict[tuple[str, str], ReadFinding] = {}
+        conflicts = set()
+        for finding in sorted(found, key=lambda f: _canon(f.evidence)):
+            prior = unique.setdefault(finding.key, finding)
+            if prior.identity != finding.identity:
+                conflicts.add(finding.key)
+        if conflicts:
+            check = _check(
+                check.name,
+                sweep.NOT_RUN,
+                f"{check.summary}; {len(conflicts)} conflicting duplicate finding key(s)",
+                check.lines,
+            )
         checks.append(check)
-        findings.extend(found)
-    keys = Counter(f.key for f in findings)
-    findings = sorted((f for f in findings if keys[f.key] == 1), key=_order)
+        findings.extend(unique.values())
+    # Pending delivery belongs on later reads even when today's inputs have no new change.
+    # Current evidence wins when the same key was derived again. Never backfill a later read
+    # into an earlier named run.
+    by_key = {finding.key: finding for finding in findings}
+    for row in conn.execute(
+        "SELECT kind, subject_key, subject, evidence, deadline, theme FROM findings"
+        " WHERE source_identity = ? AND status = 'queued'"
+        " AND substr(first_seen_at, 1, 10) <= ?",
+        (SOURCE_IDENTITY, on.isoformat()),
+    ):
+        if row["kind"] not in GROUP_OF:
+            continue
+        finding = ReadFinding(
+            row["kind"],
+            row["subject_key"],
+            row["subject"],
+            json.loads(row["evidence"]),
+            theme=row["theme"],
+            deadline=row["deadline"],
+        )
+        by_key.setdefault(finding.key, finding)
+    findings = sorted(by_key.values(), key=_order)
     plan = Plan(run, settings, checks, findings)
     plan.statuses = {f.key: _predicted_status(conn, f) for f in findings}
     return plan

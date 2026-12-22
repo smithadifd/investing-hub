@@ -578,15 +578,19 @@ def test_a_read_closed_finding_stays_off_the_page(db, tmp_path, roots):
     assert "1 finding(s) already read, raised or closed are not repeated." in text
 
 
-def test_a_quiet_rerun_removes_the_earlier_page(db, tmp_path, roots):
+def test_a_quiet_rerun_preserves_the_earlier_queued_page(db, tmp_path, roots):
     _two_days(db, tmp_path, roots, move=True)
-    page = _read(db, tmp_path).path
+    first = _read(db, tmp_path)
+    page = first.path
     assert page.is_file()
     _move_axis(roots, NEW_POSITION, OLD_POSITION)
     _sweep(db, tmp_path, roots, DAY2, NOW2, _quiet_pack(NOW2 + timedelta(minutes=30)))
     outcome = _read(db, tmp_path)
-    assert outcome.activity == "quiet" and outcome.removed == page
-    assert not page.exists()
+    assert outcome.activity == "active" and outcome.removed is None
+    assert page.is_file()
+    assert outcome.queued == 0
+    expected = [f.evidence for f in first.plan.drafted]
+    assert [f.evidence for f in outcome.plan.drafted] == expected
 
 
 def test_a_dry_run_writes_nothing_and_calls_no_model(db, tmp_path, roots):
@@ -608,6 +612,154 @@ def test_the_read_uses_the_run_never_files_that_changed_later(db, tmp_path, root
     _move_axis(roots, NEW_POSITION, OLD_POSITION)
     kinds = _kinds(_plan(db))
     assert read.THEME_VS_THESIS in kinds and read.EVENT_WINDOW in kinds
+
+
+@pytest.mark.parametrize("kind", [read.EVENT_WINDOW, read.THEME_VS_THESIS])
+def test_duplicate_qualifying_findings_keep_one_page_entry(db, tmp_path, roots, kind):
+    pack = _quiet_pack(NOW2)
+    views = (MAPPED_VIEW,)
+    if kind == read.EVENT_WINDOW:
+        event = _pack(NOW2)["upcoming_events"][0]
+        pack["upcoming_events"] = [event, dict(event)]
+    else:
+        views = (MAPPED_VIEW, MAPPED_VIEW)
+    _two_days(db, tmp_path, roots, views=views, move=kind == read.THEME_VS_THESIS, day2=pack)
+    outcome = _read(db, tmp_path)
+    found = [f for f in outcome.plan.drafted if f.kind == kind]
+    assert len(found) == 1, "a duplicated qualifying key must retain one finding"
+    assert outcome.activity == "active" and outcome.path.is_file()
+    assert outcome.text.count(f" {kind}: ") >= 1
+    assert outcome.queued == 1
+
+
+def test_conflicting_duplicate_events_keep_one_and_mark_calendar_not_run(db, tmp_path, roots):
+    event = _pack(NOW2)["upcoming_events"][0]
+    pack = _quiet_pack(NOW2)
+    pack["upcoming_events"] = [event, {**event, "importance": "low"}]
+    _two_days(db, tmp_path, roots, day2=pack)
+    outcome = _read(db, tmp_path)
+    calendar = next(c for c in outcome.plan.checks if c.name == "calendar")
+    assert calendar.status == sweep.NOT_RUN, "conflicting evidence must not claim coverage"
+    assert "conflicting duplicate finding key(s)" in calendar.summary
+    assert outcome.plan.coverage == sweep.INCOMPLETE
+    assert len(outcome.plan.drafted) == 1
+
+
+def test_a_watched_alert_returning_to_armed_is_not_a_finding(db, tmp_path, roots):
+    _thesis(db, MAPPED_VIEW)
+    _sweep(
+        db,
+        tmp_path,
+        roots,
+        DAY1,
+        NOW1,
+        _quiet_pack(NOW1, statuses={"ZZHELD level": "triggered_recently"}),
+    )
+    _sweep(db, tmp_path, roots, DAY2, NOW2, _quiet_pack(NOW2))
+    outcome = _read(db, tmp_path)
+    assert read.STATUS_CHANGE_ON_THESIS not in _kinds(outcome.plan)
+    assert outcome.activity == "quiet" and outcome.path is None
+
+
+def test_an_earlier_named_run_never_uses_the_newer_run(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    stub = Stub()
+    outcome = _read(db, tmp_path, on=DAY1, drafter=stub)
+    assert outcome.plan.run.name == "sweep-2026-03-04"
+    assert datetime.fromisoformat(outcome.plan.run.pack_generation) == NOW1 - timedelta(hours=1)
+    assert read.THEME_VS_THESIS not in _kinds(outcome.plan)
+    assert "Composed from sweep-2026-03-04 " in outcome.text
+    assert all(NEW_POSITION not in prompt for prompt, _ in stub.calls)
+
+
+def test_a_later_theme_state_is_never_the_prior_for_an_earlier_read(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, day2=_quiet_pack(NOW2))
+    _move_axis(roots)
+    later = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, later.date(), later, _quiet_pack(later))
+    outcome = _read(db, tmp_path)
+    assert read.THEME_VS_THESIS not in _kinds(outcome.plan)
+    assert outcome.activity == "quiet" and outcome.path is None
+
+
+@pytest.mark.parametrize("kind", [read.THEME_VS_THESIS, read.STATUS_CHANGE_ON_THESIS])
+def test_a_different_thesis_change_after_delivery_is_eligible_once(db, tmp_path, roots, kind):
+    status_change = kind == read.STATUS_CHANGE_ON_THESIS
+    pack = _quiet_pack(NOW2, statuses={"ZZHELD level": "approaching"} if status_change else {})
+    _two_days(db, tmp_path, roots, move=not status_change, day2=pack)
+    _read(db, tmp_path)
+    row = db.execute(
+        "SELECT id, evidence_identity FROM findings WHERE kind = ?", (kind,)
+    ).fetchone()
+    store.set_finding_status(
+        db, row["id"], "read", delivered_evidence_identity=row["evidence_identity"]
+    )
+    later = NOW2 + timedelta(days=1)
+    if not status_change:
+        _move_axis(roots, NEW_POSITION, "A materially different synthetic position")
+    _sweep(
+        db,
+        tmp_path,
+        roots,
+        later.date(),
+        later,
+        _quiet_pack(
+            later, statuses={"ZZHELD level": "triggered_recently"} if status_change else {}
+        ),
+    )
+    outcome = _read(db, tmp_path, on=later.date())
+    changes = [f for f in outcome.plan.drafted if f.kind == kind]
+    assert len(changes) == 1, "a different change after delivery must be eligible"
+    second = db.execute(
+        "SELECT id, evidence_identity FROM findings WHERE kind = ? AND status = 'queued'", (kind,)
+    ).fetchone()
+    store.set_finding_status(
+        db, second["id"], "read", delivered_evidence_identity=second["evidence_identity"]
+    )
+    assert _read(db, tmp_path, on=later.date()).activity == "quiet"
+    later += timedelta(days=1)
+    _sweep(
+        db,
+        tmp_path,
+        roots,
+        later.date(),
+        later,
+        _quiet_pack(
+            later, statuses={"ZZHELD level": "triggered_recently"} if status_change else {}
+        ),
+    )
+    assert _read(db, tmp_path, on=later.date()).activity == "quiet"
+
+
+def test_a_later_quiet_day_includes_pending_queued_evidence(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True, day2=_quiet_pack(NOW2))
+    first = _read(db, tmp_path)
+    later = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, later.date(), later, _quiet_pack(later))
+    stub = Stub()
+    outcome = _read(db, tmp_path, on=later.date(), drafter=stub)
+    assert outcome.activity == "active", "pending delivery must survive a quiet day"
+    assert outcome.path.is_file() and stub.calls
+    assert outcome.queued == 0
+    expected = [f.evidence for f in first.plan.drafted]
+    assert [f.evidence for f in outcome.plan.drafted] == expected
+    assert "sweep-2026-03-05" in outcome.text
+
+
+def test_a_new_pack_does_not_reopen_an_unchanged_dismissed_event(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    _read(db, tmp_path)
+    row = db.execute("SELECT id FROM findings WHERE kind = 'event_window'").fetchone()
+    store.set_finding_status(db, row["id"], "dismissed")
+    later = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, later.date(), later, _pack(later))
+    outcome = _read(db, tmp_path, on=later.date())
+    assert not any(f.kind == read.EVENT_WINDOW for f in outcome.plan.eligible), (
+        "new generation provenance must not reopen the same dismissed event"
+    )
+    status = db.execute("SELECT status FROM findings WHERE id = ?", (row["id"],)).fetchone()
+    assert status["status"] == "dismissed"
 
 
 # --- refusals and failure paths -----------------------------------------------------------------
