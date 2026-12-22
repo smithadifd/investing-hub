@@ -16,7 +16,8 @@ Two entry points:
 * ``consume`` is the stateful read, for the sweep to call. It owns one
   transaction in which it stores every candidate as a finding (through
   ``hub.store.record_finding``), records the producer's beats as a silent
-  baseline, and advances the triage cursor. Either all of it commits or none.
+  baseline, advances the triage cursor and calls an optional pre-commit hook.
+  Either all of it commits or none.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from hub import store
 from hub.producers.common import (
@@ -43,6 +45,7 @@ from hub.producers.common import (
     ProducerReport,
     candidate_evidence,
     candidate_evidence_identity,
+    keyed_candidates,
 )
 from hub.producers.mv_analyst import mv_analyst_candidates
 from hub.producers.triage_queue import read_triage_queue, triage_queue_candidates, write_cursor
@@ -93,6 +96,54 @@ def status_reports(
     ]
 
 
+class Refusal(NamedTuple):
+    """A refused content copy; the reason is part of its append-only sweep identity."""
+
+    producer: str
+    kind: str
+    key: str
+    reason: str
+    line: str
+
+
+def finding_fields(candidate: Candidate, score: float) -> dict:
+    """The same non-writing validation inputs for consume and sweep previews."""
+    return dict(
+        kind=candidate.kind,
+        subject_key=candidate.source_id,
+        source_identity=candidate.producer,
+        score=score,
+        evidence=candidate_evidence(candidate),
+        evidence_identity=candidate_evidence_identity(candidate),
+        deadline=candidate.deadline,
+        theme=candidate.theme,
+    )
+
+
+def validate_candidate(candidate: Candidate, key: str, score: float) -> Refusal | None:
+    """Return the refusal, if any, without opening a transaction or writing a finding."""
+    if not candidate.source_id.strip():
+        reason = "no source id"
+    else:
+        try:
+            store.validate_finding(**finding_fields(candidate, score))
+        except store.StoreError as exc:
+            reason = str(exc)
+        else:
+            return None
+    return refusal(candidate, key, reason)
+
+
+def refusal(candidate: Candidate, key: str, reason: str) -> Refusal:
+    return Refusal(
+        candidate.producer,
+        candidate.kind,
+        key,
+        reason,
+        f"{candidate.producer} {candidate.kind}: {reason} — {candidate.summary}",
+    )
+
+
 @dataclass(frozen=True)
 class ConsumeResult:
     """What one ``consume`` stored."""
@@ -102,9 +153,8 @@ class ConsumeResult:
     findings_updated: int
     findings_reopened: int
     beats_baselined: int
-    # One line per candidate whose finding was refused (no stable source id,
-    # or a field outside the finding grammar). Refused candidates write no row.
-    refused: tuple[str, ...]
+    # Refused candidates write no finding; the sweep records these in its pre-commit hook.
+    refused: tuple[Refusal, ...]
 
 
 def consume(
@@ -115,6 +165,7 @@ def consume(
     week_ahead_root: Path | str | None = None,
     triage_queue_dir: Path | str | None = None,
     now: datetime | None = None,
+    before_commit: Callable[[sqlite3.Connection, ConsumeResult], None] | None = None,
 ) -> ConsumeResult:
     """The stateful producer read: candidates, beats and the triage cursor in one transaction.
 
@@ -122,12 +173,13 @@ def consume(
     hub state). Then ``BEGIN IMMEDIATE`` takes the store's write lock, so a
     second consumer waits rather than reading the same cursor; the triage
     queue is read against the cursor, every candidate is recorded as a
-    finding, the beats are recorded as a baseline and the cursor moves; then
-    one ``COMMIT``. Any exception (a scorer failure, a locked store, a crash
-    before the commit) rolls all of it back, and a rerun reads the same
-    records again; recording is keyed, so a rerun after a commit never
-    duplicates a finding. The store must be at schema 0008 (``hub db
-    migrate``); nothing is migrated here.
+    finding, the beats are recorded as a baseline and the cursor moves.
+    ``before_commit(conn, result)``, if supplied, runs after those writes and
+    before the one ``COMMIT``, so a caller can record the result atomically.
+    Any exception, including ``BaseException`` from the hook, rolls all of it
+    back, and a rerun reads the same records again; recording is keyed, so a
+    rerun after a commit never duplicates a finding. The store must be at
+    schema 0008 (``hub db migrate``); nothing is migrated here.
 
     The cursor also advances past refused triage candidates: they are not
     re-read. Callers must treat ``ConsumeResult.refused`` as needing attention.
@@ -138,55 +190,51 @@ def consume(
     mv_report = mv_analyst_candidates(mv_analyst_root)
     wa_report, beats = read_week_ahead(week_ahead_root)
     created = updated = reopened = baselined = 0
-    refused: list[str] = []
+    refused: list[Refusal] = []
     conn.execute("BEGIN IMMEDIATE")
     try:
         tq_report, cursor_updates = read_triage_queue(triage_queue_dir, conn)
         reports = [mv_report, wa_report, tq_report]
-        for report in reports:
-            for candidate in report.candidates:
-                if not candidate.source_id.strip():
-                    refused.append(
-                        f"{candidate.producer} {candidate.kind}: no source id — {candidate.summary}"
-                    )
-                    continue
-                try:
-                    write = store.record_finding(
-                        conn,
-                        kind=candidate.kind,
-                        subject_key=candidate.source_id,
-                        source_identity=candidate.producer,
-                        subject=candidate.summary,
-                        score=scorer(candidate),
-                        evidence=candidate_evidence(candidate),
-                        evidence_identity=candidate_evidence_identity(candidate),
-                        deadline=candidate.deadline,
-                        theme=candidate.theme,
-                        now=now,
-                    )
-                except store.StoreError as exc:
-                    refused.append(f"{candidate.producer} {candidate.kind}: {exc}")
-                    continue
-                if write.created:
-                    created += 1
-                else:
-                    updated += 1
-                if write.reopened:
-                    reopened += 1
+        for candidate, key in keyed_candidates(reports):
+            score = scorer(candidate)
+            rejected = validate_candidate(candidate, key, score)
+            if rejected is not None:
+                refused.append(rejected)
+                continue
+            try:
+                write = store.record_finding(
+                    conn,
+                    subject=candidate.summary,
+                    now=now,
+                    **finding_fields(candidate, score),
+                )
+            except store.StoreError as exc:
+                refused.append(refusal(candidate, key, str(exc)))
+                continue
+            if write.created:
+                created += 1
+            else:
+                updated += 1
+            if write.reopened:
+                reopened += 1
         for name, weight in beats:
             if store.record_beat_baseline(conn, name, weight, now=now):
                 baselined += 1
         for update in cursor_updates:
             write_cursor(conn, update)
+        result = ConsumeResult(
+            reports=reports,
+            findings_created=created,
+            findings_updated=updated,
+            findings_reopened=reopened,
+            beats_baselined=baselined,
+            refused=tuple(refused),
+        )
+        if before_commit is not None:
+            before_commit(conn, result)
+        conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
-    return ConsumeResult(
-        reports=reports,
-        findings_created=created,
-        findings_updated=updated,
-        findings_reopened=reopened,
-        beats_baselined=baselined,
-        refused=tuple(refused),
-    )
+    return result

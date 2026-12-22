@@ -1491,3 +1491,116 @@ def test_build_views_from_documents_skips_non_thesis_kinds(db):
     )
     conn.close()
     assert views == []
+
+
+# ---------------------------------------------------------------------------
+# view classification: accepted, skipped on purpose, malformed
+# ---------------------------------------------------------------------------
+
+MIXED_VIEWS = "\n".join(
+    [
+        "### Accepted one",
+        "Id: accepted-one",
+        "Weight: lead",
+        "Watching: BOT",
+        "Claim: A synthetic view the letter renders.",
+        "### Paused",
+        "Id: paused",
+        "Weight: skip",
+        "### Missing its id",
+        "Weight: standing",
+        "### Missing its weight",
+        "Id: no-weight",
+        "### Missing both",
+        "Claim: Neither an id nor a weight.",
+        "### Accepted two",
+        "Id: accepted-two",
+        "Weight: WATCH",
+        "Beats: synthetic-axis-a",
+    ]
+)
+
+
+def test_the_letter_renders_the_same_views_as_before_the_split(tmp_path):
+    """Pinned: only blocks with an id and a non-skip weight become views, in order."""
+    views_file = tmp_path / "views.md"
+    views_file.write_text(MIXED_VIEWS, encoding="utf-8")
+    views = letter.parse_views_file(views_file)
+    assert views == [
+        letter.View(
+            id="accepted-one",
+            title="Accepted one",
+            weight="lead",
+            watching=("BOT",),
+            claim="A synthetic view the letter renders.",
+        ),
+        letter.View(
+            id="accepted-two",
+            title="Accepted two",
+            weight="watch",
+            beats=("synthetic-axis-a",),
+        ),
+    ]
+    assert [v.id for v in _views("views-0.md")] == [
+        "synthetic-confirms",
+        "synthetic-contradicts",
+        "synthetic-quiet",
+    ]
+
+
+def test_view_blocks_are_classified_as_accepted_skipped_or_malformed():
+    blocks = letter.classify_views_text(MIXED_VIEWS)
+    assert [(b.position, b.outcome, b.reason) for b in blocks] == [
+        (1, letter.VIEW_ACCEPTED, ""),
+        (2, letter.VIEW_SKIPPED, "weight: skip"),
+        (3, letter.VIEW_MALFORMED, "no id"),
+        (4, letter.VIEW_MALFORMED, "no weight"),
+        (5, letter.VIEW_MALFORMED, "no id, no weight"),
+        (6, letter.VIEW_ACCEPTED, ""),
+    ]
+    assert [b.view.id for b in blocks if b.view] == ["accepted-one", "accepted-two"]
+
+
+@pytest.mark.parametrize(
+    ("body", "outcome", "reason"),
+    [
+        (None, letter.DOC_UNAVAILABLE, "the document could not be read"),
+        ("", letter.DOC_MALFORMED, "no view headings"),
+        ("Prose only.\n", letter.DOC_MALFORMED, "no view headings"),
+        (
+            "### Paused\nId: paused\nWeight: skip\n",
+            letter.DOC_SKIPPED,
+            "every view is weight: skip",
+        ),
+        ("### Broken\nWeight: lead\n", letter.DOC_MALFORMED, "no usable view"),
+        (
+            "### Ok\nId: ok\nWeight: lead\n### Broken\nWeight: lead\n",
+            letter.DOC_PARSED,
+            "1 malformed view(s)",
+        ),
+        ("### Ok\nId: ok\nWeight: lead\n", letter.DOC_PARSED, ""),
+    ],
+)
+def test_thesis_documents_are_classified_by_outcome(body, outcome, reason):
+    doc = letter.classify_thesis_document("synthetic-slug", body)
+    assert (doc.outcome, doc.reason) == (outcome, reason)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # accepted forms (the parser is case-insensitive on its field names and weights)
+        ("### V\nId: v\nWeight: standing\n", [(letter.VIEW_ACCEPTED, "")]),
+        ("### V\nid: v\nweight: SKIP\n", [(letter.VIEW_SKIPPED, "weight: skip")]),
+        # near misses, each refused by name
+        ("## V\nId: v\nWeight: standing\n", []),
+        ("###V\nId: v\nWeight: standing\n", []),
+        ("### V\nId: v\nWeight: skipped\n", [(letter.VIEW_MALFORMED, "no weight")]),
+        ("### V\nId: Bad Id\nWeight: lead\n", [(letter.VIEW_MALFORMED, "no id")]),
+        ("### V\n- Id: v\nWeight: lead\n", [(letter.VIEW_MALFORMED, "no id")]),
+        ("### V\nId v\nWeight: lead\n", [(letter.VIEW_MALFORMED, "no id")]),
+    ],
+)
+def test_view_grammar_near_misses(text, expected):
+    blocks = letter.classify_views_text(text)
+    assert [(b.outcome, b.reason) for b in blocks] == expected

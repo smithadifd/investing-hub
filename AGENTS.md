@@ -55,6 +55,7 @@ hub ic pull [--max-age H]  # fetch the context pack into data/ic/ (IC_API_TOKEN)
 hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TOKEN only, refuses a write-capable token, records observations
 hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
+hub sweep [--date D] [--dry-run] [--titles]  # coverage first, then findings; out/sweep/<date>.md
 hub ic alert add|modify|remove ...            # IC alerts (thresholds, --inactive and remove need --yes)
 hub ic watchlist add-item|update-item|create ...  # watchlists and items
 hub ic event add|update|remove ...            # calendar events
@@ -143,12 +144,16 @@ triage cursor to show the queue records not yet consumed, and running it twice p
 items. `hub session-open` prints the same producer lines without reading the cursor. Producer
 files are never written, moved or truncated.
 
-The stateful producer read is a library function, `hub.producers.consume(conn, scorer=...)`,
-for the sweep to call; no command runs it yet. It owns one transaction: accepted candidates become
+The stateful producer read is a library function, `hub.producers.consume(conn, scorer=...)`;
+`hub sweep` runs it. It owns one transaction: accepted candidates become
 findings, the week-ahead beats are recorded in `beat_baseline`, and the triage cursor moves,
-all committed together or not at all. Refused triage candidates are not re-read: the cursor moves
-past them too, so callers must treat `ConsumeResult.refused` as needing attention. A beat that merely
-exists is a silent baseline: it writes no `beats_proposals` row and the pulse composer never scores it.
+all committed together or not at all. An optional `before_commit(conn, result)` hook runs after
+those writes, inside the transaction; any exception, including `BaseException` or a deferred
+constraint failure at commit, rolls everything back. The sweep uses it to append candidate
+outcomes to `sweep_reads`, record coverage findings and its run before the cursor can commit.
+After a commit, refused triage candidates are not re-read: the cursor moves past them too, so
+callers must treat `ConsumeResult.refused` as needing attention. A beat that merely exists is a
+silent baseline: it writes no `beats_proposals` row and the pulse composer never scores it.
 
 Findings (migration 0008): `store.record_finding` is the one writer. A finding's key is
 `(kind, subject_key, source_identity)`, where `subject_key` is the source's stable id (a message
@@ -164,9 +169,48 @@ when its evidence identity changes. A write with no key or empty evidence is ref
 no row. The pulse composer selects `new` and `queued` findings with their evidence, and an
 empty result says no findings are recorded; it is not an all-clear.
 
+`hub sweep` (`--db PATH`, `--out-dir DIR` default `out/sweep`, and the three producer root
+overrides) is deterministic: no model, no network. It reads the cached pack (`data/ic`), the
+store and the producers' files, and says what it checked before what it found. The coverage
+block comes first: the pack (fresh, stale with its age, or missing), the thesis documents (how
+many gave views; skipped on purpose, malformed or unavailable, by slug), held symbols with no
+view that watches them, views with no visible held or watched item (the pack shows a watchlist
+item only when it has a target or entry zones), the pack's limits (twenty firings over seven
+days, thirty events over fourteen days, names not comparable), each producer (reached or not,
+newest artifact) and IC writes left `unknown`. Each check is `ok`, `limited` or `not-run` with a
+reason (a producer with refused candidates is `not-run`: the cursor moved past them). Coverage
+is `complete` only when every check ran; any `not-run` check makes it
+`incomplete`; a sweep that cannot open the store or write its run record is `failed` and exits 1
+(complete and incomplete exit 0). A missing pack is never "nothing held".
+Activity (`active` or `quiet`) is set by the read, never by the sweep, and the store refuses
+`quiet` beside anything but complete coverage. Titles, view ids and symbols appear only with
+`--titles`. A real run consumes the producers, records coverage gaps (an unmapped holding, a
+thesis document that gives no view or has malformed views, one that cannot be read, an
+`unknown` write) through `store.record_finding` with a low score, stores the run in
+`sweep_runs` as `sweep-<date>` with its observations, and candidate outcomes in append-only
+`sweep_reads`, all in the consume transaction. A store failure or a crash before commit rolls back
+the findings, beats, cursor, reads and run, so a retry reads the same records and refusals. An
+unexpected producer
+read or hook exception rolls back consume, then records an incomplete run with every producer
+`not-run` and its exception reason. If that fallback cannot be recorded, the sweep fails;
+process interruptions propagate after rollback without a run record. After commit it writes
+`out/sweep/<date>.md` and `<date>.json`; a stopped file write is repaired by a rerun.
+A rerun for the same date replaces the run row and files; its comparison baseline stays the
+newest earlier run. Candidate outcomes are immutable rows keyed by date, producer, outcome,
+reason and content-copy key. Refusal counts come only from these rows, so a same-day source fix
+does not erase earlier refusals. Summaries separate earlier refusals from this run's refusals.
+Counting measures content multiplicity, not arrivals: each date keeps the highest number of
+identical copies seen in a committed read. Queue keys use inbox basename, raw line bytes and
+whole-file copy number, not cursor position or inode; other producers use evidence without
+its timestamp, source id and copy number. An undetected queue rewrite remains an under-read;
+replays add no evidence. The fallback writes only the run row and preserves prior reads.
+`--dry-run` merges stored rows with preview outcomes by the same tuple in memory and writes
+nothing: no consume, no finding, no run, no file.
+
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
-`hub db migrate`; `hub producers list` and `hub session-open` still work on it.
+`hub db migrate`, and `hub sweep` refuses one below 0010 (`--dry-run` reads either);
+`hub producers list` and `hub session-open` still work on it.
 
 ## Repo map
 
@@ -180,6 +224,7 @@ hub/observations.py per-item pack observations (`pack_generations`, `pack_observ
 hub/ic_writes.py the advisor-action planners, the `ic_writes` log, receipts and revert
 hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
+hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
 hub/restore.py   backup restore check (integrity, tables, row counts)
 hub/migrations/  numbered SQL migrations (NNNN_name.sql), shipped as package data
 hub/__main__.py  python -m hub
