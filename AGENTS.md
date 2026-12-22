@@ -179,17 +179,20 @@ days, thirty events over fourteen days, names not comparable), each producer (re
 newest artifact) and IC writes left `unknown`. Each check is `ok`, `limited` or `not-run` with a
 reason (a producer with refused candidates is `not-run`: the cursor moved past them). Coverage
 is `complete` only when every check ran; any `not-run` check makes it
-`incomplete`; a sweep that cannot open the store, record the consume or write its run record is
-`failed` and exits 1 (complete and incomplete exit 0). A missing pack is never "nothing held".
+`incomplete`; a sweep that cannot open the store or write its run record is `failed` and exits 1
+(complete and incomplete exit 0). A missing pack is never "nothing held".
 Activity (`active` or `quiet`) is set by the read, never by the sweep, and the store refuses
 `quiet` beside anything but complete coverage. Titles, view ids and symbols appear only with
 `--titles`. A real run consumes the producers, records coverage gaps (an unmapped holding, a
 thesis document that gives no view or has malformed views, one that cannot be read, an
 `unknown` write) through `store.record_finding` with a low score, stores the run in
 `sweep_runs` as `sweep-<date>` with the observations and candidate evidence it used, all in
-the consume transaction. A failed run-record write or a crash before commit rolls back the
-findings, beats, cursor and run, so a retry reads the same records and refusals. After commit it
-writes `out/sweep/<date>.md` and `<date>.json`; a stopped file write is repaired by a rerun.
+the consume transaction. A store failure or a crash before commit rolls back the findings,
+beats, cursor and run, so a retry reads the same records and refusals. An unexpected producer
+read or hook exception rolls back consume, then records an incomplete run with every producer
+`not-run` and its exception reason. If that fallback cannot be recorded, the sweep fails;
+process interruptions propagate after rollback without a run record. After commit it writes
+`out/sweep/<date>.md` and `<date>.json`; a stopped file write is repaired by a rerun.
 A rerun for the same date replaces the row and files, retains consumed candidate and refusal
 evidence, and adds no finding row; its comparison baseline stays the newest earlier run.
 `--dry-run` prints the same block and writes nothing: no consume, no finding, no run, no file.

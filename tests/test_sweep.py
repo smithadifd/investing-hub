@@ -496,6 +496,51 @@ def test_separate_same_date_refusals_are_all_counted(db, tmp_path, roots):
     assert stored["found"]["refused"] == 2
 
 
+def test_identical_refusal_lines_count_distinct_records_not_reruns(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    _append_refused(roots)
+    first = _run(conn, tmp_path, roots)
+    assert first.found["refused"] == 2
+    assert first.check("producer:triage-queue").data["refused"] == 2
+    assert len(set(first.found["refused_lines"])) == 1
+
+    for expected, append in ((2, False), (3, True)):
+        if append:
+            _append_refused(roots)
+        rerun = _run(conn, tmp_path, roots)
+        assert rerun.found["refused"] == expected, "distinct refusal records must survive retention"
+        assert rerun.check("producer:triage-queue").data["refused"] == expected
+        records = rerun.found["refused_records"]
+        assert len({record["identity"] for record in records}) == expected
+        assert len(rerun.found["refused_lines"]) == expected
+        assert len(set(rerun.found["refused_lines"])) == 1
+
+    # Replaying the same file records must not count them again.
+    conn.execute("DELETE FROM producer_cursors")
+    replay = _run(conn, tmp_path, roots)
+    assert replay.found["refused"] == 3
+    assert replay.check("producer:triage-queue").data["refused"] == 3
+    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
+    assert stored["found"]["refused_records"] == replay.found["refused_records"]
+
+
+def test_legacy_refusal_lines_without_identities_are_retained_as_is(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    first = _run(conn, tmp_path, roots)
+    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
+    stored["found"].pop("refused_records", None)
+    stored["found"]["refused_lines"] *= 2
+    conn.execute("UPDATE sweep_runs SET evidence = ?", (json.dumps(stored),))
+    rerun = _run(conn, tmp_path, roots)
+    assert rerun.found["refused_lines"] == first.found["refused_lines"] * 2
+    assert rerun.found["refused"] == 2
+    assert rerun.check("producer:triage-queue").data["refused"] == 2
+
+
 @pytest.mark.parametrize(
     "evidence",
     [
@@ -703,6 +748,89 @@ def test_a_dry_run_reads_a_store_below_0010_and_says_there_is_no_run_table(tmp_p
         assert _count(conn, "findings") == 0
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("via_cli", [False, True])
+def test_invalid_utf8_producer_records_an_incomplete_sweep(
+    db, tmp_path, roots, monkeypatch, capsys, via_cli
+):
+    conn, path = db
+    _ready(conn, tmp_path)
+    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
+    with queue.open("ab") as fh:
+        fh.write(b'{"queued": "2026-03-05", "subject": "\xff"}\n')
+    if via_cli:
+        monkeypatch.chdir(tmp_path)
+        args = ["sweep", "--date", DAY.isoformat(), "--db", str(path), *_root_args(roots)]
+        assert main(args) == 0
+        output = capsys.readouterr()
+        assert "coverage: incomplete" in output.out
+        assert "not read: UnicodeDecodeError:" in output.out
+        assert "Traceback" not in output.err
+    else:
+        result = _run(conn, tmp_path, roots)
+        assert result.coverage == sweep.INCOMPLETE
+        for name in sweep.PRODUCER_NAMES:
+            check = result.check(f"producer:{name}")
+            assert check.status == sweep.NOT_RUN
+            assert check.summary.startswith("not read: UnicodeDecodeError:")
+    assert not conn.in_transaction
+    assert _count(conn, "producer_cursors") == 0
+    assert _count(conn, "beat_baseline") == 0
+    assert _count(conn, "findings") == 0
+    assert _count(conn, "sweep_runs") == 1
+    row = conn.execute("SELECT coverage, checks FROM sweep_runs").fetchone()
+    assert row["coverage"] == sweep.INCOMPLETE
+    triage = next(c for c in json.loads(row["checks"]) if c["name"] == "producer:triage-queue")
+    assert triage["status"] == sweep.NOT_RUN
+    assert "UnicodeDecodeError" in triage["summary"]
+
+
+@pytest.mark.parametrize("fallback_error", [None, sqlite3.OperationalError, RuntimeError])
+def test_plain_hook_exception_rolls_back_then_records_incomplete(
+    db, tmp_path, roots, monkeypatch, fallback_error
+):
+    conn, _ = db
+    _ready(conn, tmp_path, positions=("ZZHELD", "ZZLONE"))
+    real = sweep._write_run
+    calls = 0
+
+    def fail_hook_once(connection, result, now):
+        nonlocal calls
+        calls += 1
+        assert connection.in_transaction
+        if calls == 1:
+            assert _count(connection, "producer_cursors") > 0
+            assert _count(connection, "findings") > 0
+            assert _count(connection, "beat_baseline") > 0
+            raise RuntimeError("synthetic hook failure")
+        assert _count(connection, "producer_cursors") == 0
+        assert _count(connection, "beat_baseline") == 0
+        assert _count(connection, "findings", "source_identity != 'sweep'") == 0
+        if fallback_error is not None:
+            raise fallback_error("synthetic fallback failure")
+        real(connection, result, now)
+
+    monkeypatch.setattr(sweep, "_write_run", fail_hook_once)
+    if fallback_error is not None:
+        with pytest.raises(sweep.SweepError, match="run record not written: synthetic fallback"):
+            _run(conn, tmp_path, roots)
+        _assert_consume_rolled_back(conn)
+    else:
+        result = _run(conn, tmp_path, roots)
+        assert result.coverage == sweep.INCOMPLETE
+        assert result.found["consumed"] is False
+        for name in sweep.PRODUCER_NAMES:
+            check = result.check(f"producer:{name}")
+            assert check.status == sweep.NOT_RUN
+            assert check.summary == "not read: RuntimeError: synthetic hook failure"
+        assert not conn.in_transaction
+        assert _count(conn, "producer_cursors") == 0
+        assert _count(conn, "beat_baseline") == 0
+        assert _count(conn, "findings") == 1
+        assert _count(conn, "findings", "source_identity = 'sweep'") == 1
+        assert _count(conn, "sweep_runs") == 1
+    assert calls == 2
 
 
 @pytest.mark.parametrize("via_cli", [False, True])

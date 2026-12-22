@@ -125,7 +125,7 @@ def _read_one(path: Path, conn: sqlite3.Connection | None) -> tuple[list[Candida
         file_mtime=mtime,
         file_identity=identity,
     )
-    return _parse_records(complete, path), update
+    return _parse_records(complete, path, identity, offset), update
 
 
 def _is_replacement(
@@ -170,10 +170,12 @@ def _file_identity(fh: BinaryIO, stat: os.stat_result) -> str:
     return f"{stat.st_dev}:{stat.st_ino}:{hashlib.sha256(fh.readline()).hexdigest()}"
 
 
-def _parse_records(data: bytes, path: Path) -> list[Candidate]:
+def _parse_records(data: bytes, path: Path, file_identity: str, offset: int) -> list[Candidate]:
     """One candidate per complete JSON line in ``data``; ``message_id`` is its source id."""
     out: list[Candidate] = []
-    for raw in data.splitlines():
+    for raw in data.splitlines(keepends=True):
+        position = offset
+        offset += len(raw)
         if not raw.strip():
             continue
         try:
@@ -197,6 +199,9 @@ def _parse_records(data: bytes, path: Path) -> list[Candidate]:
                 source_path=str(path.resolve()),
                 as_of=queued,
                 source_id=str(message_id).strip() if message_id is not None else "",
+                record_identity=hashlib.sha256(
+                    f"{path.resolve()}:{file_identity}:{position}".encode()
+                ).hexdigest(),
             )
         )
     return out

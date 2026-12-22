@@ -106,6 +106,8 @@ class ConsumeResult:
     # One line per candidate whose finding was refused (no stable source id,
     # or a field outside the finding grammar). Refused candidates write no row.
     refused: tuple[str, ...]
+    # Aligned with refused; queue records use file/position, others use candidate evidence.
+    refused_identities: tuple[str, ...] = ()
 
 
 def consume(
@@ -142,6 +144,7 @@ def consume(
     wa_report, beats = read_week_ahead(week_ahead_root)
     created = updated = reopened = baselined = 0
     refused: list[str] = []
+    refused_identities: list[str] = []
     conn.execute("BEGIN IMMEDIATE")
     try:
         tq_report, cursor_updates = read_triage_queue(triage_queue_dir, conn)
@@ -151,6 +154,10 @@ def consume(
                 if not candidate.source_id.strip():
                     refused.append(
                         f"{candidate.producer} {candidate.kind}: no source id — {candidate.summary}"
+                    )
+                    refused_identities.append(
+                        f"{candidate.producer}:{candidate.kind}:"
+                        f"{candidate.record_identity or candidate_evidence_identity(candidate)}"
                     )
                     continue
                 try:
@@ -169,6 +176,10 @@ def consume(
                     )
                 except store.StoreError as exc:
                     refused.append(f"{candidate.producer} {candidate.kind}: {exc}")
+                    refused_identities.append(
+                        f"{candidate.producer}:{candidate.kind}:"
+                        f"{candidate.record_identity or candidate_evidence_identity(candidate)}"
+                    )
                     continue
                 if write.created:
                     created += 1
@@ -188,6 +199,7 @@ def consume(
             findings_reopened=reopened,
             beats_baselined=baselined,
             refused=tuple(refused),
+            refused_identities=tuple(refused_identities),
         )
         if before_commit is not None:
             before_commit(conn, result)

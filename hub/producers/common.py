@@ -87,6 +87,8 @@ class Candidate:
     source_id: str = ""
     deadline: str | None = None
     theme: str | None = None
+    # Queue record identity (file identity and byte position), independent of display text.
+    record_identity: str = ""
 
 
 def candidate_evidence(candidate: Candidate) -> dict[str, str]:
