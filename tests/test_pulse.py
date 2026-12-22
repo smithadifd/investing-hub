@@ -52,7 +52,9 @@ def _seed_finding(
     if status != "new":
         store.queue_finding(conn, write.id, evidence_identity=f"ev-{subject}")
         if status != "queued":
-            store.set_finding_status(conn, write.id, status)
+            store.set_finding_status(
+                conn, write.id, status, delivered_evidence_identity=f"ev-{subject}"
+            )
 
 
 def _seed_call(

@@ -128,6 +128,9 @@ def consume(
     records again; recording is keyed, so a rerun after a commit never
     duplicates a finding. The store must be at schema 0008 (``hub db
     migrate``); nothing is migrated here.
+
+    The cursor also advances past refused triage candidates: they are not
+    re-read. Callers must treat ``ConsumeResult.refused`` as needing attention.
     """
     store.require_schema(conn, store.FINDINGS_SCHEMA_VERSION, "producers consume")
     if conn.in_transaction:

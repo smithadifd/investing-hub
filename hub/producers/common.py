@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 MV_ANALYST = "mv-analyst"
@@ -39,6 +39,10 @@ def as_iso_date(value: str) -> str | None:
     if not value:
         return None
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) is None:
+        return None
+    try:
+        date.fromisoformat(value)
+    except ValueError:
         return None
     return f"{value}T00:00:00Z"
 

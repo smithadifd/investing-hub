@@ -465,13 +465,16 @@ def set_finding_status(
     finding_id: int,
     status: str,
     *,
+    delivered_evidence_identity: str | None = None,
     now: datetime | None = None,
 ) -> None:
     """Move a finding along its lifecycle.
 
     `status` must be one of `FINDING_STATUSES`, exactly. `queued` goes through `queue_finding`
     and `new` only through a reopen in `record_finding`; `read` needs the finding to be
-    `queued` (a read is recorded only after delivery).
+    `queued` and names `delivered_evidence_identity`. Only delivery of the current, queued
+    evidence revision marks it `read`. Delivery of an older revision leaves it queued and
+    eligible, without replacing a newer queued revision.
     """
     if status not in FINDING_STATUSES:
         raise _refuse("unknown status")
@@ -480,11 +483,22 @@ def set_finding_status(
     require_schema(conn, FINDINGS_SCHEMA_VERSION, "set finding status")
     stamp = _timestamp(now)
     with _Txn(conn):
-        row = conn.execute("SELECT status FROM findings WHERE id = ?", (finding_id,)).fetchone()
+        row = conn.execute(
+            "SELECT status, evidence_identity, queued_evidence_identity FROM findings WHERE id = ?",
+            (finding_id,),
+        ).fetchone()
         if row is None:
             raise _refuse("no such finding")
-        if status == "read" and row["status"] != "queued":
-            raise _refuse("read needs status queued")
+        if status == "read":
+            if row["status"] != "queued":
+                raise _refuse("read needs status queued")
+            if delivered_evidence_identity is None or not delivered_evidence_identity.strip():
+                raise _refuse("read needs a delivered evidence identity")
+            if (
+                row["evidence_identity"] != delivered_evidence_identity
+                or row["queued_evidence_identity"] != delivered_evidence_identity
+            ):
+                return
         conn.execute(
             "UPDATE findings SET status = ?, status_changed_at = ? WHERE id = ?",
             (status, stamp, finding_id),

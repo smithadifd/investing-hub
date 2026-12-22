@@ -109,7 +109,7 @@ def test_surfaced_finding_keeps_its_status_when_evidence_changes(db, surfaced):
     conn, _ = db
     write = _write(conn, evidence_identity="ev-1")
     store.queue_finding(conn, write.id, evidence_identity="ev-1")
-    store.set_finding_status(conn, write.id, surfaced)
+    store.set_finding_status(conn, write.id, surfaced, delivered_evidence_identity="ev-1")
     again = _write(conn, evidence_identity="ev-2", now=T0 + timedelta(hours=1))
     assert (again.reopened, again.status) == (False, surfaced)
 
@@ -227,11 +227,69 @@ def test_a_queued_finding_stays_eligible_and_can_be_queued_again(db):
     store.queue_finding(conn, write.id, evidence_identity="ev-2")
     row = conn.execute("SELECT status, queued_evidence_identity FROM findings").fetchone()
     assert tuple(row) == ("queued", "ev-2")
-    store.set_finding_status(conn, write.id, "read")
+    store.set_finding_status(conn, write.id, "read", delivered_evidence_identity="ev-2")
     with pytest.raises(
         store.StoreError, match="^finding refused: queue needs status new or queued$"
     ):
         store.queue_finding(conn, write.id, evidence_identity="ev-2")
+    assert pulse.collect_pulse(conn, on=T0.date()).quiet is True
+
+
+@pytest.mark.parametrize("requeue", [False, True])
+def test_delivering_old_evidence_keeps_new_evidence_in_the_next_read(db, requeue):
+    conn, _ = db
+    write = _write(conn, evidence_identity="ev-1")
+    store.queue_finding(conn, write.id, evidence_identity="ev-1", now=T0)
+    _write(conn, evidence_identity="ev-2", now=T0 + timedelta(hours=1))
+    if requeue:
+        store.queue_finding(conn, write.id, evidence_identity="ev-2", now=T0 + timedelta(hours=1))
+    before = tuple(
+        conn.execute(
+            "SELECT status, queued_evidence_identity, status_changed_at FROM findings"
+        ).fetchone()
+    )
+
+    store.set_finding_status(
+        conn,
+        write.id,
+        "read",
+        delivered_evidence_identity="ev-1",
+        now=T0 + timedelta(hours=2),
+    )
+
+    items = pulse.collect_pulse(conn, on=T0.date()).worth_discussing
+    assert [json.loads(item.evidence) for item in items] == [{"note": "synthetic evidence ev-2"}]
+    after = tuple(
+        conn.execute(
+            "SELECT status, queued_evidence_identity, status_changed_at FROM findings"
+        ).fetchone()
+    )
+    assert after == before
+
+
+@pytest.mark.parametrize("revision", [None, "", " "])
+def test_read_refuses_a_missing_delivered_evidence_identity(db, revision):
+    conn, _ = db
+    write = _write(conn)
+    store.queue_finding(conn, write.id, evidence_identity="ev-1")
+    with pytest.raises(
+        store.StoreError, match="^finding refused: read needs a delivered evidence identity$"
+    ):
+        store.set_finding_status(conn, write.id, "read", delivered_evidence_identity=revision)
+    assert conn.execute("SELECT status FROM findings").fetchone()[0] == "queued"
+
+
+def test_delivery_cannot_read_evidence_that_was_not_queued(db):
+    conn, _ = db
+    write = _write(conn, evidence_identity="ev-1")
+    store.queue_finding(conn, write.id, evidence_identity="ev-1")
+    _write(conn, evidence_identity="ev-2", now=T0 + timedelta(hours=1))
+    store.set_finding_status(conn, write.id, "read", delivered_evidence_identity="ev-2")
+    items = pulse.collect_pulse(conn, on=T0.date()).worth_discussing
+    assert [json.loads(item.evidence) for item in items] == [{"note": "synthetic evidence ev-2"}]
+    store.queue_finding(conn, write.id, evidence_identity="ev-2")
+    store.set_finding_status(conn, write.id, "read", delivered_evidence_identity="ev-2")
+    assert conn.execute("SELECT status FROM findings").fetchone()[0] == "read"
     assert pulse.collect_pulse(conn, on=T0.date()).quiet is True
 
 
@@ -246,7 +304,9 @@ def test_composer_selects_only_eligible_findings_and_carries_their_evidence(db):
             continue
         store.queue_finding(conn, write.id, evidence_identity=f"ev-{status}")
         if status != "queued":
-            store.set_finding_status(conn, write.id, status)
+            store.set_finding_status(
+                conn, write.id, status, delivered_evidence_identity=f"ev-{status}"
+            )
     result = pulse.collect_pulse(conn, on=T0.date())
     items = result.high_bar + result.worth_discussing
     assert sorted(item.subject for item in items) == [
@@ -304,11 +364,98 @@ def test_consume_keeps_deadline_and_theme_on_the_findings(db, roots):
     assert themes == {"gold-reserve-asset", "inflation-path", "long-end-yields"}
 
 
+@pytest.mark.parametrize(
+    ("root_key", "relative_path", "original_deadline", "source_id"),
+    [
+        (
+            "mv_analyst_root",
+            "index/calls.md",
+            "2026-11-15",
+            "Fixture Guest B — Synthetic upcoming call — threshold for fixture",
+        ),
+        (
+            "week_ahead_root",
+            "ledger/calls.md",
+            "2026-01-20",
+            "2026-01-12 Synthetic call A — threshold for fixture",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("deadline", "expected"),
+    [
+        ("2027-02-30", None),
+        ("2027-13-01", None),
+        ("0000-01-01", None),
+        ("2028-02-29", "2028-02-29"),
+    ],
+)
+def test_call_deadlines_are_calendar_dates_without_losing_candidates(
+    db, roots, root_key, relative_path, original_deadline, source_id, deadline, expected
+):
+    conn, _ = db
+    calls = roots[root_key] / relative_path
+    calls.write_text(
+        calls.read_text(encoding="utf-8").replace(original_deadline, deadline),
+        encoding="utf-8",
+    )
+    result = producers.consume(conn, scorer=_flat, now=T0, **roots)
+    assert result.refused == ()
+    candidate = next(
+        candidate
+        for report in result.reports
+        for candidate in report.candidates
+        if candidate.source_id == source_id
+    )
+    assert candidate.deadline == expected
+    row = conn.execute(
+        "SELECT deadline FROM findings WHERE subject_key = ?", (source_id,)
+    ).fetchone()
+    assert row is not None
+    assert row["deadline"] == expected
+
+
+def test_a_call_going_overdue_updates_one_finding_and_its_evidence(db, roots):
+    conn, _ = db
+    calls = roots["mv_analyst_root"] / "index" / "calls.md"
+    text = (
+        "## Open, with a resolution date\n\n"
+        "| Resolves by | Guest | Call | Made | Where it stands |\n"
+        "|---|---|---|---|---|\n"
+        "| 2026-02-10 | Fixture Guest | Synthetic call | 2026-01-02 | unresolved |\n"
+    )
+    calls.write_text(text, encoding="utf-8")
+    producers.consume(conn, scorer=_flat, now=T0, **roots)
+    query = "SELECT id, kind, evidence_identity, evidence FROM findings WHERE subject_key = ?"
+    key = ("Fixture Guest — Synthetic call",)
+    before = conn.execute(query, key).fetchone()
+
+    calls.write_text(
+        text.replace("## Open, with a resolution date", "## Overdue"), encoding="utf-8"
+    )
+    result = producers.consume(conn, scorer=_flat, now=T0 + timedelta(hours=1), **roots)
+    after = conn.execute(query, key).fetchall()
+
+    assert result.findings_created == 0
+    assert len(after) == 1
+    assert (after[0]["id"], after[0]["kind"]) == (before["id"], "open_call")
+    assert after[0]["evidence_identity"] != before["evidence_identity"]
+    assert "was due 2026-02-10" in json.loads(after[0]["evidence"])["summary"]
+    items = pulse.collect_pulse(conn, on=T0.date()).worth_discussing
+    assert [item.subject for item in items if "Fixture Guest — Synthetic call" in item.subject] == [
+        "Fixture Guest — Synthetic call (was due 2026-02-10)"
+    ]
+
+
 def test_a_scorer_failure_rolls_back_everything_and_a_rerun_reads_it_all(db, roots):
     conn, _ = db
 
-    def boom(_candidate):
-        raise RuntimeError("synthetic scorer failure")
+    def boom(candidate):
+        # Fail on the last triage record: every mv-analyst and week-ahead finding has
+        # already been written inside the transaction by then.
+        if candidate.producer == producers.TRIAGE_QUEUE and candidate.source_id == "msg-003":
+            raise RuntimeError("synthetic scorer failure")
+        return 0.5
 
     with pytest.raises(RuntimeError, match="synthetic scorer failure"):
         producers.consume(conn, scorer=boom, now=T0, **roots)
@@ -318,6 +465,7 @@ def test_a_scorer_failure_rolls_back_everything_and_a_rerun_reads_it_all(db, roo
     assert not conn.in_transaction
     rerun = producers.consume(conn, scorer=_flat, now=T0, **roots)
     assert len(rerun.reports[2].candidates) == 3
+    assert rerun.findings_created == _count(conn, "findings") > 0
 
 
 def test_a_second_writer_holding_the_store_blocks_consume_without_partial_writes(db, roots):

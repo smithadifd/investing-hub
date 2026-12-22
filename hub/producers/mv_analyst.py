@@ -60,11 +60,11 @@ _MV_DONE = re.compile(r"^mv(\d+)$")
 # A beat line in index/attention.md: `**Beat name** — the axes that can speak to it`.
 _BEAT_LINE = re.compile(r"^\*\*(.+?)\*\*")
 _WEIGHT_HEADINGS = {"lead", "standing", "watch", "skip"}
-# index/calls.md sections that hold open calls, and the candidate kind each yields.
+# The generated index moves a call between these sections; its finding kind never changes.
 _CALL_SECTIONS = {
-    "overdue": "overdue_call",
-    "open, with a resolution date": "open_call",
-    "open, with no resolution date": "open_call",
+    "overdue",
+    "open, with a resolution date",
+    "open, with no resolution date",
 }
 _TABLE_SEPARATOR = re.compile(r"^[\s:|-]*$")
 # An axis block on the curated positions board: `## Title`, a `` `slug` `` line
@@ -183,7 +183,7 @@ def _read_calls_index(path: Path) -> list[Candidate]:
         out.append(
             Candidate(
                 producer=MV_ANALYST,
-                kind=_CALL_SECTIONS[section],
+                kind="open_call",
                 summary=truncate(f"{guest} — {call}{extra}"),
                 source_path=str(path.resolve()),
                 # The record's own date, not the future deadline it resolves by.

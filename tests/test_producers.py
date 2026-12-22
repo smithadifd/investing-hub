@@ -159,10 +159,14 @@ def test_mv_analyst_malformed_marker_is_skipped_not_a_failure(tmp_path):
 
 def test_mv_analyst_calls_index_yields_open_call_candidates(copy_fixtures):
     report = producers.mv_analyst_candidates(copy_fixtures["mv_analyst_root"])
-    calls = [c for c in report.candidates if c.kind in ("open_call", "overdue_call")]
+    calls = [c for c in report.candidates if c.kind == "open_call"]
     # One overdue, one dated open and one undated open; the Scorecard and
     # Resolved sections are history and yield nothing.
     assert sorted((c.kind, c.summary) for c in calls) == [
+        (
+            "open_call",
+            "Fixture Guest A — Synthetic overdue call — threshold for fixture (was due 2026-02-10)",
+        ),
         (
             "open_call",
             "Fixture Guest B — Synthetic upcoming call — threshold for fixture"
@@ -172,10 +176,6 @@ def test_mv_analyst_calls_index_yields_open_call_candidates(copy_fixtures):
             "open_call",
             "Fixture Guest C — Synthetic undated call — threshold for fixture",
         ),
-        (
-            "overdue_call",
-            "Fixture Guest A — Synthetic overdue call — threshold for fixture (was due 2026-02-10)",
-        ),
     ]
     for candidate in calls:
         assert candidate.source_path.endswith("index/calls.md")
@@ -183,7 +183,7 @@ def test_mv_analyst_calls_index_yields_open_call_candidates(copy_fixtures):
 
 def test_mv_analyst_calls_index_as_of_is_the_made_date_not_the_deadline(copy_fixtures):
     report = producers.mv_analyst_candidates(copy_fixtures["mv_analyst_root"])
-    overdue = next(c for c in report.candidates if c.kind == "overdue_call")
+    overdue = next(c for c in report.candidates if "was due" in c.summary)
     # Made 2026-01-02; the 2026-02-10 due date is a deadline, not provenance.
     assert overdue.as_of == "2026-01-02T00:00:00Z"
     upcoming = next(
