@@ -21,6 +21,7 @@ from hub import (
     preflight,
     producers,
     pulse,
+    read,
     restore,
     session_open,
     store,
@@ -1226,6 +1227,89 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_write_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "--date",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="the sweep run to read, sweep-<date> (default: today UTC)",
+    )
+    parser.add_argument(
+        "--model",
+        required=True,
+        metavar="MODEL",
+        help="the Claude model that drafts two lines per qualifying finding (an id that starts"
+        " with 'claude-'); refused otherwise, before anything runs",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the page it would write and write nothing: no finding, no queue, no"
+        " activity, no file, no model call",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=read.DEFAULT_OUT_DIR,
+        help="output directory (default: %(default)s, relative to the current directory)",
+    )
+
+
+def cmd_read_write(args: argparse.Namespace) -> int:
+    """Compose at most one read for a date from its sweep run; a quiet, covered day writes none."""
+    name = "read write"
+    try:
+        model = read.check_model(args.model)
+    except read.ReadError as exc:
+        return _fail(name, exc)
+    if args.date is None:
+        on = pulse.today_utc()
+    else:
+        try:
+            on = sweep.parse_date(args.date)
+        except ValueError:
+            return _fail(name, f"invalid --date {args.date!r} (expected YYYY-MM-DD)")
+    if args.db.is_dir():
+        return _fail(name, f"database path is a directory: {args.db}")
+    if not args.db.is_file():
+        return _fail(name, f"database not found: {args.db} (run `hub db init`)")
+    settings, warnings = read.resolve_settings(ic.CONFIG_FILE)
+    for warning in warnings:
+        print(f"hub {name}: WARN config: {warning}", file=sys.stderr)
+    options = dict(
+        on=on, model=model, out_dir=args.out_dir, settings=settings, dry_run=args.dry_run
+    )
+    try:
+        if args.dry_run:
+            with sweep.open_readonly(args.db) as conn:
+                outcome = read.write_read(conn, **options)
+        else:
+            conn = store.connect(args.db)
+            try:
+                outcome = read.write_read(conn, now=datetime.now(UTC), **options)
+            finally:
+                conn.close()
+    except (read.ReadError, store.StoreError, sqlite3.Error, OSError) as exc:
+        return _fail(name, exc)
+    print(read.summary_line(outcome))
+    if args.dry_run:
+        if outcome.text is None:
+            print("dry run: quiet with complete coverage; no read would be written")
+        else:
+            print(outcome.text, end="")
+        return 0
+    if outcome.draft.note:
+        print(f"hub {name}: WARN {outcome.draft.note}", file=sys.stderr)
+    if outcome.path is None:
+        print(f"no read written: {outcome.plan.run.name} is quiet with complete coverage")
+        if outcome.removed is not None:
+            print(f"removed the earlier page: {outcome.removed}")
+    else:
+        print(f"read written: {outcome.path} ({outcome.queued} finding(s) newly queued)")
+    return 0
+
+
 def _letter_provenance(result: letter.LetterResult, *, model: str | None, scan_note: str) -> str:
     return (
         f"letter: model={model or 'none'}"
@@ -1278,6 +1362,12 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
     },
     "pulse": {
         "write": ("draft today's book section into out/book/<date>.md", cmd_pulse_write),
+    },
+    "read": {
+        "write": (
+            "compose at most one read a day from its sweep run into out/reads/<date>.md",
+            cmd_read_write,
+        ),
     },
     "letter": {
         "midweek": (
@@ -1363,6 +1453,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "custodian list": _db_path_arg,
     "producers list": _producers_list_args,
     "pulse write": _pulse_write_args,
+    "read write": _read_write_args,
     "letter midweek": _letter_midweek_args,
     "session-open": _session_open_args,
     "sweep": _sweep_args,

@@ -13,11 +13,11 @@ files that changed later. The sweep stores what the read needs beside its run, i
 producers' consume transaction (its pre-commit hook), so the run, the theme state and the read's
 inputs commit together or not at all (migration 0012):
 
-- `theme_axis_states`: one row per theme axis on the mv-analyst positions board, keyed by its
-  slug, for that run. The state is structured: the axis title and its position rows (guest,
-  position, since, episode), read from the board's fields, never rebuilt from the producer's
-  truncated summary. A slug that occurs twice on one board is not stored. A rerun for the same
-  date replaces the date's rows.
+- `sweep_runs.theme_axes`: the theme axes on the mv-analyst positions board in that run, keyed
+  by slug. The state is structured: the axis title and its position rows (guest, position,
+  since, episode), read from the board's fields, never rebuilt from the producer's truncated
+  summary. A slug that occurs twice on one board is left out. NULL when the run did not read
+  mv-analyst; a rerun for the same date replaces it.
 - `sweep_runs.read_inputs`: the thesis views the run read (id, title, weight, watching, beats,
   claim) and, only when the run's pack was fresh, the pack rows the read uses: held symbols,
   upcoming events, recent alert firings and playbook triggers.
@@ -35,7 +35,7 @@ group only.
 | Group | Kind | When | Subject key | Evidence |
 |---|---|---|---|---|
 | Thesis changes | `theme_vs_thesis` | a theme axis's position rows differ from the slug's newest earlier stored state, and a view's `Beats:` names the slug | `<slug>\|<view id>` | `view_id`, `slug`, `axis`, `prior` and `new` (each the position rows and the run date), `source_path`, `as_of` |
-| Thesis changes | `status_change_on_thesis` | an alert with a symbol moves to `approaching` or `triggered_recently` between the baseline run's pack generation and this run's, and a view's `Watching:` names the symbol | `alert:<key>\|<view id>` | `view_id`, `alert`, `symbol`, `prior` and `new` (state and generation) |
+| Thesis changes | `status_change_on_thesis` | an alert with a symbol moves to `approaching` or `triggered_recently` between the baseline run's pack generation and this run's, and a view's `Watching:` names the symbol | `alert:<key scheme>:<key>\|<view id>` | `view_id`, `alert`, `symbol`, `prior` and `new` (state and generation) |
 | Calendar | `event_window` | an upcoming event for a held symbol, 0 to N days after the read's date (`read.event_window_days`, default 7) | `<symbol>\|<date>\|<title>` | `symbol`, `event`, `event_type`, `date`, `days_out`, `importance`, `pack_generated_at` |
 | Dashboard upkeep | `alert_noise` | one alert (name and symbol) listed M or more times in the pack's firings (`read.alert_noise_count`, default 3) | `<alert>\|<symbol>` | `alert`, `symbol`, `at_least`, `days` (7), `listed_firings`, `cap` (20) |
 | Dashboard upkeep | `nothing_watching` | a playbook trigger whose signal is `unwatched` or `disarmed` | `<trigger name>` | `trigger`, `signal`, `status`, `tier` |

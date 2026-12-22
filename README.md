@@ -34,6 +34,7 @@ hub --help
 | `hub letter midweek` | The weekly letter on the mechanical merit gate (silent unless something clears; `--deliver` hands it to `HUB_LETTER_SEND_CMD`) |
 | `hub session-open` | Checks run when an advisor session opens |
 | `hub sweep` | Say what was checked (coverage first), then what was found; writes `out/sweep/<date>.md` and a JSON twin (`--dry-run` writes nothing) |
+| `hub read write` | At most one read a day, composed from that day's sweep run into `out/reads/<date>.md` (`--model` names the Claude model that drafts; a quiet, fully covered day writes nothing) |
 
 ### Custodian exports
 
@@ -87,7 +88,18 @@ writes left `unknown`. Coverage is `complete` only when every check ran, `incomp
 did not (the block says which and why) and `failed` when the sweep itself could not run (exit 1).
 A sweep never calls itself quiet: that is the read's call, and only beside complete coverage.
 Coverage gaps are recorded as low-score findings. Symbols, view ids and titles stay hidden unless
-you pass `--titles`. Run `hub db migrate` first: the sweep needs migration 0010.
+you pass `--titles`. Run `hub db migrate` first: the sweep needs migration 0012.
+
+### Daily read
+
+`hub read write --model <claude model id>` reads the day's sweep run (run `hub sweep` first) and
+writes at most one short page, `out/reads/<date>.md`, only when something changed against a view
+you hold, an event is near for a held name, or the coverage was incomplete. A change on a name
+or theme no view maps is left to the dashboard. The page starts with what was checked, then
+the thesis changes, the calendar, dashboard upkeep, and the shadow asks it would have raised
+(listed, never sent). A Claude model drafts two lines per finding; everything else on the page
+is deterministic. `--dry-run` prints the page and writes nothing. Settings live under `read:`
+in `config.yaml` (see `config.example.yaml`); the design is `docs/design/daily-read.md`.
 
 ## Onboarding
 

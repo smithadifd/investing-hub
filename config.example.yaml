@@ -13,3 +13,9 @@ ic:
 # from the newest pack.
 # pack_pull:
 #   history_days: 60
+
+# Optional. hub read write: the days ahead an event for a held symbol counts (0 to 365; the pack
+# lists fourteen), and how many firings of one alert in seven days make it noisy (at least 2).
+# read:
+#   event_window_days: 7
+#   alert_noise_count: 3

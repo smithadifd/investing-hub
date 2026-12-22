@@ -60,6 +60,43 @@ def truncate(text: str, width: int = 200) -> str:
 
 
 @dataclass(frozen=True)
+class AxisPosition:
+    """One position row of a theme axis on the positions board, as the board states it."""
+
+    guest: str
+    position: str
+    since: str
+    episode: str
+
+
+@dataclass(frozen=True)
+class ThemeAxis:
+    """One axis block of the positions board as structured fields, never the summary text.
+
+    The daily read stores :meth:`state` per sweep run, keyed by ``slug``, and compares it with
+    the slug's earlier state; the candidate's ``summary`` is truncated and is never parsed back.
+    """
+
+    slug: str
+    title: str
+    positions: tuple[AxisPosition, ...] = ()
+
+    def state(self) -> dict:
+        return {
+            "title": self.title,
+            "positions": [
+                {
+                    "guest": p.guest,
+                    "position": p.position,
+                    "since": p.since,
+                    "episode": p.episode,
+                }
+                for p in self.positions
+            ],
+        }
+
+
+@dataclass(frozen=True)
 class Candidate:
     """One stage-0 finding from a producer, ready to score in the sweep.
 
@@ -91,6 +128,8 @@ class Candidate:
     theme: str | None = None
     # Queue content key, including its copy number across the whole file.
     record_key: str = ""
+    # A ``theme_axis`` candidate's structured board fields; not part of its evidence.
+    axis: ThemeAxis | None = None
 
 
 def candidate_evidence(candidate: Candidate) -> dict[str, str]:

@@ -14,7 +14,9 @@ Three contracted sources besides the episode watch, each yielding candidates:
   block in its ``identity`` — a curated change to the positions or the
   commentary moves the candidate even when the rows and dates do not.
   ``as_of`` is the newest date on the board's own rows (the file's mtime when
-  the block carries none). The ``themes:`` front-matter below stays as
+  the block carries none). The candidate also carries the block's structured
+  fields (``axis``: title and position rows), which the daily read stores; its
+  summary is truncated and never parsed back. The ``themes:`` front-matter below stays as
   supporting context; the board is the curated source. A missing board yields
   ``status = degraded`` with a note naming it — never an exception.
 * ``analysis/*-analysis.md`` — the ``themes:`` front-matter every episode
@@ -47,8 +49,10 @@ from hub.producers.common import (
     STATUS_DEGRADED,
     STATUS_EMPTY,
     STATUS_OK,
+    AxisPosition,
     Candidate,
     ProducerReport,
+    ThemeAxis,
     as_iso_date,
     file_mtime_iso,
     truncate,
@@ -262,6 +266,14 @@ def _read_themes_board(path: Path) -> list[Candidate]:
                 identity=_block_identity(title, slug, body),
                 source_id=slug,
                 theme=slug,
+                axis=ThemeAxis(
+                    slug=slug,
+                    title=title,
+                    positions=tuple(
+                        AxisPosition(row["guest"], row["position"], row["since"], row["episode"])
+                        for row in rows
+                    ),
+                ),
             )
         )
     return out
@@ -282,7 +294,15 @@ def _board_rows(body: str) -> list[dict[str, str]]:
         cells = [c.strip() for c in line.strip("|").split("|")]
         if len(cells) < 4 or cells[0].lower() == "guest":
             continue
-        rows.append({"guest": cells[0], "position": cells[1], "cells": " ".join(cells[1:])})
+        rows.append(
+            {
+                "guest": cells[0],
+                "position": cells[1],
+                "since": cells[2],
+                "episode": cells[3],
+                "cells": " ".join(cells[1:]),
+            }
+        )
     return rows
 
 

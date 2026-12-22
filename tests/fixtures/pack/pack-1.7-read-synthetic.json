@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.7",
+  "advisor_actions_version": "1.6",
+  "generated_at": "2026-03-05T11:00:00Z",
+  "positions": [
+    {"symbol": "ZZHELD", "account": null, "quantity": "1"}
+  ],
+  "active_alerts": [
+    {
+      "name": "ZZHELD level",
+      "symbol": "ZZHELD",
+      "condition_type": "below",
+      "threshold_value": "10.00",
+      "comparison_period": null,
+      "last_checked_value": "10.50",
+      "last_checked_at": "2026-03-05T10:55:00Z",
+      "distance_percent": "5.00",
+      "status": "armed",
+      "last_triggered_at": null,
+      "notes": null
+    },
+    {
+      "name": "ZZLONE level",
+      "symbol": "ZZLONE",
+      "condition_type": "below",
+      "threshold_value": "5.00",
+      "comparison_period": null,
+      "last_checked_value": "5.50",
+      "last_checked_at": "2026-03-05T10:55:00Z",
+      "distance_percent": "9.00",
+      "status": "armed",
+      "last_triggered_at": null,
+      "notes": null
+    }
+  ],
+  "recent_triggers": [
+    {"alert_name": "ZZHELD level", "symbol": "ZZHELD", "triggered_at": "2026-03-04T15:00:00Z", "triggered_value": "9.90", "threshold_value": "10.00"},
+    {"alert_name": "ZZHELD level", "symbol": "ZZHELD", "triggered_at": "2026-03-03T15:00:00Z", "triggered_value": "9.95", "threshold_value": "10.00"},
+    {"alert_name": "ZZHELD level", "symbol": "ZZHELD", "triggered_at": "2026-03-02T15:00:00Z", "triggered_value": "9.80", "threshold_value": "10.00"},
+    {"alert_name": "ZZLONE level", "symbol": "ZZLONE", "triggered_at": "2026-03-02T16:00:00Z", "triggered_value": "4.90", "threshold_value": "5.00"}
+  ],
+  "watchlist_targets": [
+    {
+      "symbol": "ZZHELD",
+      "watchlist": "Synthetic list",
+      "target_price": "12",
+      "latest_close": "10.50",
+      "percent_to_target": "14.3",
+      "entry_zones": [
+        {"tier": "starter", "low": "8", "high": "9", "status": "above", "distance_percent": null}
+      ],
+      "thesis": null
+    }
+  ],
+  "upcoming_events": [
+    {"title": "Synthetic earnings", "event_type": "earnings", "event_date": "2026-03-08", "event_time": null, "importance": "high", "symbol": "ZZHELD", "days_away": 3},
+    {"title": "Synthetic far event", "event_type": "custom", "event_date": "2026-03-18", "event_time": null, "importance": "medium", "symbol": "ZZHELD", "days_away": 13},
+    {"title": "Synthetic unheld event", "event_type": "earnings", "event_date": "2026-03-06", "event_time": null, "importance": "high", "symbol": "ZZLONE", "days_away": 1},
+    {"title": "Synthetic macro release", "event_type": "macro", "event_date": "2026-03-07", "event_time": null, "importance": "high", "symbol": null, "days_away": 2}
+  ],
+  "triggers": [
+    {"name": "Synthetic armed ladder", "rule": "IF a synthetic rung fills", "action": "add a starter", "tier": null, "status": "active", "signal": "armed", "executed_at": null},
+    {"name": "Synthetic unwatched ladder", "rule": "IF a synthetic level breaks", "action": "review", "tier": null, "status": "active", "signal": "unwatched", "executed_at": null},
+    {"name": "Synthetic disarmed ladder", "rule": "IF a synthetic rung fills", "action": "add", "tier": "core", "status": "active", "signal": "disarmed", "executed_at": null}
+  ],
+  "unsupported_features": []
+}

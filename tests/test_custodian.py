@@ -699,6 +699,7 @@ def test_migration_0003_adds_account_and_list_derives_it_for_older_rows(tmp_path
         "0009_pack_observations.sql",
         "0010_sweep_runs.sql",
         "0011_ic_write_visibility.sql",
+        "0012_daily_read.sql",
     ]
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(custodian_snapshots)")}
     assert "account" in columns

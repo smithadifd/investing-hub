@@ -37,7 +37,9 @@ Writes, in order (a real run; a dry run writes nothing at all):
 1. ``hub.producers.consume`` stores the producers' candidates as findings, the beats as a
    baseline and moves the triage cursor. Its pre-commit hook appends candidate outcomes to
    ``sweep_reads`` and stores the coverage findings and run record (``sweep_runs``, named
-   ``sweep-<date>``). All these writes commit in the one transaction consume owns.
+   ``sweep-<date>``) with the theme-axis state from the positions board's structured fields
+   (``theme_axes``) and the daily read's inputs (``read_inputs``: the views, and the fresh
+   pack's rows). All these writes commit in the one transaction consume owns.
 2. ``out/sweep/<date>.json`` and ``out/sweep/<date>.md`` are written atomically after the commit.
 
 A failure or crash before step 1 commits rolls back the findings, beats, cursor and run record;
@@ -88,8 +90,9 @@ from hub.producers.common import (
 )
 
 SCHEMA = "investing-hub.sweep.v1"
-# The schema version that carries the run record (migration 0010).
-SWEEP_SCHEMA_VERSION = 10
+# The schema version that carries the run record (migration 0010) with the theme-axis state and
+# the daily read's inputs (migration 0012).
+SWEEP_SCHEMA_VERSION = 12
 DEFAULT_OUT_DIR = Path("out/sweep")
 # The source identity of every coverage finding the sweep records.
 SOURCE_IDENTITY = "sweep"
@@ -184,6 +187,9 @@ class Sweep:
     observations: dict
     candidates: list[dict]
     baseline: dict = field(default_factory=dict)
+    read_inputs: dict = field(default_factory=dict)
+    # None until a run reads the producers (and when mv-analyst was not read at all).
+    theme_axes: dict | None = None
 
     @property
     def name(self) -> str:
@@ -568,6 +574,83 @@ def producer_checks(
     return out
 
 
+# --- what the daily read needs from this run ---------------------------------------------------
+
+
+def read_inputs(
+    pack_check: Check, pack: dict | None, views: list[letter.View], thesis: Check
+) -> dict:
+    """The daily read's inputs, stored with the run so the read never reads newer files.
+
+    The views the run read, always; the pack rows the read uses only when the pack was fresh
+    (``pack`` is None otherwise and ``pack_note`` says why).
+    """
+    out: dict = {
+        "views": [
+            {
+                "id": v.id,
+                "title": v.title,
+                "weight": v.weight,
+                "watching": list(v.watching),
+                "beats": list(v.beats),
+                "claim": v.claim,
+            }
+            for v in views
+        ],
+        "views_complete": thesis.status != NOT_RUN,
+        "pack": None,
+    }
+    if pack is None or pack_check.status != OK:
+        out["pack_note"] = pack_check.summary
+        return out
+
+    def rows(key: str, fields: tuple[str, ...]) -> list | None:
+        value = pack.get(key)
+        if not isinstance(value, list):
+            return None
+        return [{f: r.get(f) for f in fields} if isinstance(r, dict) else None for r in value]
+
+    positions = pack.get("positions")
+    held = (
+        sorted({s for s in (_symbol(r) for r in positions) if s is not None})
+        if isinstance(positions, list)
+        else None
+    )
+    out["pack"] = {
+        "generated_at": pack.get("generated_at"),
+        "held": held,
+        "events": rows(
+            "upcoming_events", ("title", "event_type", "event_date", "symbol", "importance")
+        ),
+        "firings": rows("recent_triggers", ("alert_name", "symbol", "triggered_at")),
+        "playbook": rows("triggers", ("name", "signal", "status", "tier")),
+    }
+    return out
+
+
+def theme_axes(reports: list[ProducerReport]) -> dict | None:
+    """This run's theme-axis state by slug, from the board's structured fields (never the summary).
+
+    None when mv-analyst was not read. A slug that occurs twice on one board is left out, so it
+    reads as a first sighting next time rather than as a change.
+    """
+    read = [r for r in reports if r.producer == MV_ANALYST]
+    if not read:
+        return None
+    axes = [c for r in read for c in r.candidates if c.kind == "theme_axis" and c.axis is not None]
+    slugs = Counter(c.axis.slug for c in axes)
+    return {
+        c.axis.slug: {
+            "state": c.axis.state(),
+            "identity": c.identity,
+            "as_of": c.as_of,
+            "source_path": c.source_path,
+        }
+        for c in axes
+        if slugs[c.axis.slug] == 1
+    }
+
+
 # --- the run ---------------------------------------------------------------------------------
 
 
@@ -647,6 +730,7 @@ def run_sweep(
     (views_check,) = _guarded("views", lambda: (check_views(pack, views, held),), ())
     limits, obs = _guarded("pack-limits", lambda: check_pack_limits(pack), ({},))
     writes, write_gaps = _guarded("ic-writes", lambda: check_ic_writes(conn), ([],))
+    inputs = read_inputs(pack_check, pack, views, thesis)
 
     roots = {
         MV_ANALYST: mv_analyst_root,
@@ -677,6 +761,7 @@ def run_sweep(
             found=found,
             observations=dict(obs),
             candidates=[],
+            read_inputs=inputs,
         )
         if pack is not None and obs:
             try:
@@ -740,12 +825,18 @@ def run_sweep(
             "beats_baselined": consumed.beats_baselined,
         }
         sweep = build_sweep(consumed.reports, found)
-        persist(connection, _outcome_rows(consumed.reports, consumed.refused), consumed.refused)
+        persist(
+            connection,
+            _outcome_rows(consumed.reports, consumed.refused),
+            consumed.refused,
+            consumed.reports,
+        )
 
     def persist(
         connection: sqlite3.Connection,
         rows: list[dict],
         refused: tuple[producers.Refusal, ...],
+        reports: list[ProducerReport],
     ) -> None:
         try:
             prior = _read_rows(connection, on)
@@ -753,6 +844,7 @@ def run_sweep(
             _apply_reads(sweep, _read_rows(connection, on), prior, refused)
             sweep.baseline = _baseline(connection, sweep)
             sweep.found["coverage_findings"] = _record_gaps(connection, sweep.gaps, now)
+            sweep.theme_axes = theme_axes(reports)
             _write_run(connection, sweep, now)
         except (sqlite3.Error, store.StoreError) as exc:
             raise SweepError(f"run record not written: {exc}") from None
@@ -768,7 +860,7 @@ def run_sweep(
         sweep = unread_sweep(exc)
         try:
             conn.execute("BEGIN IMMEDIATE")
-            persist(conn, [], ())
+            persist(conn, [], (), [])
             conn.execute("COMMIT")
         except BaseException as error:
             if conn.in_transaction:
@@ -940,13 +1032,15 @@ def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
     )
     conn.execute(
         "INSERT INTO sweep_runs (name, sweep_date, coverage, activity, checks, observations,"
-        " evidence, baseline_name, pack_generation, first_run_at, last_run_at, runs)"
-        " VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 1)"
+        " evidence, baseline_name, pack_generation, first_run_at, last_run_at, runs,"
+        " theme_axes, read_inputs)"
+        " VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)"
         " ON CONFLICT (sweep_date) DO UPDATE SET coverage = excluded.coverage, activity = NULL,"
         " checks = excluded.checks, observations = excluded.observations,"
         " evidence = excluded.evidence, baseline_name = excluded.baseline_name,"
         " pack_generation = excluded.pack_generation, last_run_at = excluded.last_run_at,"
-        " runs = sweep_runs.runs + 1",
+        " runs = sweep_runs.runs + 1, theme_axes = excluded.theme_axes,"
+        " read_inputs = excluded.read_inputs",
         (
             sweep.name,
             sweep.date.isoformat(),
@@ -958,6 +1052,8 @@ def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
             generation,
             stamp,
             stamp,
+            None if sweep.theme_axes is None else json.dumps(sweep.theme_axes, sort_keys=True),
+            json.dumps(sweep.read_inputs, sort_keys=True),
         ),
     )
 
