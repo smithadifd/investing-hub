@@ -40,8 +40,11 @@ Writes, in order (a real run; a dry run writes nothing at all):
 A stop after step 1 leaves the producers' findings and cursor committed and nothing else; the
 rerun reads nothing new from the queue and writes step 2 and 3. A stop after step 2 leaves the
 run recorded without its files; the rerun replaces the record and writes them. Either rerun
-updates the same finding rows (they are keyed). A second sweep at the same time waits on the
-store's writer lock at step 1 and step 2, or fails when the lock is not released in time.
+updates the same finding rows (they are keyed). Same-date reruns retain consumed candidate
+fingerprints and refusal evidence; a refused consume keeps that producer ``not-run`` for the
+date, including dry-run previews. A second sweep at the same time waits on the store's writer
+lock at step 1 and step 2, or fails when the lock is not released in time. Retention reads the
+previous run under step 2's writer lock, so concurrent run records cannot erase that evidence.
 
 The comparison baseline of a run is the newest stored run with an earlier date. A rerun for the
 same date replaces its own row and keeps that baseline, and a dry run stores nothing, so neither
@@ -64,7 +67,9 @@ from pathlib import Path
 
 from hub import ic, letter, observations, producers, session_open, store
 from hub.producers.common import (
+    DEFAULT_MV_ANALYST_ROOT,
     DEFAULT_TRIAGE_QUEUE_DIR,
+    DEFAULT_WEEK_AHEAD_ROOT,
     MV_ANALYST,
     STATUS_ABSENT,
     STATUS_DEGRADED,
@@ -395,15 +400,13 @@ def check_views(pack: dict | None, views: list[letter.View], held: set[str] | No
         reason = "no pack" if pack is None else "the pack has no positions list"
         return Check("views", NOT_RUN, f"not checked: {reason}")
     targets = pack.get("watchlist_targets")
+    if not isinstance(targets, list):
+        return Check("views", NOT_RUN, "not checked: the pack has no watchlist_targets list")
     lines = [
         "limited: the pack lists a watchlist item only when it has a target price or entry"
         " zones, so a view can watch something the pack does not show"
     ]
-    visible: set[str] = set()
-    if isinstance(targets, list):
-        visible = {s for s in (_symbol(row) for row in targets) if s is not None}
-    else:
-        lines.append("the pack has no watchlist_targets list")
+    visible = {s for s in (_symbol(row) for row in targets) if s is not None}
     seen = held | visible
     lonely = [v for v in views if not ({t.strip().upper() for t in v.watching} & seen)]
     summary = f"{len(views)} view(s); {len(lonely)} with no visible held or watched item"
@@ -418,6 +421,11 @@ def check_pack_limits(pack: dict | None) -> tuple[Check, dict]:
     """The pack's caps and windows, and the names its observations could not compare."""
     if pack is None:
         return Check("pack-limits", NOT_RUN, "not checked: no pack"), {}
+    required = (*observations.SECTIONS, "recent_triggers", "upcoming_events")
+    missing = [key for key in required if not isinstance(pack.get(key), list)]
+    if missing:
+        summary = f"not checked: the pack has no required list(s): {', '.join(missing)}"
+        return Check("pack-limits", NOT_RUN, summary), {}
     try:
         generated = observations.pack_generation(pack)
         found, unkeyed = observations.extract(pack, generated)
@@ -430,23 +438,20 @@ def check_pack_limits(pack: dict | None) -> tuple[Check, dict]:
         f"firings cover the last {FIRINGS_DAYS} days, at most {FIRINGS_CAP}",
         f"events cover the next {EVENTS_DAYS} days, at most {EVENTS_CAP}",
     ]
-    counts: dict[str, int | None] = {}
+    counts: dict[str, int] = {}
     for key, label, cap in (
         ("recent_triggers", "firings", FIRINGS_CAP),
         ("upcoming_events", "events", EVENTS_CAP),
     ):
-        rows = pack.get(key)
-        counts[label] = len(rows) if isinstance(rows, list) else None
-        if counts[label] is None:
-            lines.append(f"the pack has no {key} list")
-        elif counts[label] >= cap:
+        counts[label] = len(pack[key])
+        if counts[label] >= cap:
             lines.append(f"{label} capped: the pack lists {counts[label]}, its cap is {cap}")
     if not_comparable:
         lines.append(
             f"{not_comparable} name(s) not comparable: {ambiguous} repeated in the pack,"
             f" {unkeyed} without a key"
         )
-    shown = {k: ("none" if v is None else str(v)) for k, v in counts.items()}
+    shown = {k: str(v) for k, v in counts.items()}
     summary = (
         f"firings {shown['firings']}, events {shown['events']};"
         f" names {comparable} comparable, {not_comparable} not comparable"
@@ -491,17 +496,33 @@ def check_ic_writes(conn: sqlite3.Connection) -> tuple[Check, list[Gap]]:
 
 
 def _newest_artifact(report: ProducerReport, root: Path | None) -> str | None:
-    dates = {c.as_of[:10] for c in report.candidates if _ISO_DATE.fullmatch(c.as_of[:10])}
-    if report.producer == TRIAGE_QUEUE:
-        # Consumed records no longer show as candidates; the files still date the queue.
-        base = root if root is not None else DEFAULT_TRIAGE_QUEUE_DIR
-        try:
-            for path in base.iterdir():
-                if path.suffix == ".jsonl" and path.is_file():
-                    dates.add(file_mtime_iso(path)[:10])
-        except OSError:
-            pass
-    return max(dates) if dates else None
+    """Newest source-file modification date, independent of eligible candidates."""
+    defaults = {
+        MV_ANALYST: DEFAULT_MV_ANALYST_ROOT,
+        WEEK_AHEAD: DEFAULT_WEEK_AHEAD_ROOT,
+        TRIAGE_QUEUE: DEFAULT_TRIAGE_QUEUE_DIR,
+    }
+    patterns = {
+        MV_ANALYST: (
+            "index/calls.md",
+            "index/attention.md",
+            "index/themes.md",
+            "analysis/*-analysis.md",
+            "state/done/mv*",
+        ),
+        WEEK_AHEAD: ("ledger/calls.md", "beats.md"),
+        TRIAGE_QUEUE: ("*.jsonl",),
+    }
+    base = root if root is not None else defaults[report.producer]
+    return max(
+        (
+            file_mtime_iso(path)[:10]
+            for pattern in patterns[report.producer]
+            for path in base.glob(pattern)
+            if path.is_file()
+        ),
+        default=None,
+    )
 
 
 def producer_checks(
@@ -569,7 +590,6 @@ def _candidate_rows(reports: list[ProducerReport]) -> list[dict]:
         }
         for r in reports
         for c in r.candidates
-        if c.source_id.strip()
     ]
 
 
@@ -695,6 +715,7 @@ def run_sweep(
         sweep.found["coverage_findings"] = {"would_record": len(sweep.gaps)}
         try:
             if _has_table(conn, "sweep_runs"):
+                _retain_consumed_evidence(conn, sweep)
                 sweep.baseline = _baseline(conn, sweep)
             else:
                 sweep.baseline = {
@@ -709,6 +730,7 @@ def run_sweep(
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            _retain_consumed_evidence(conn, sweep)
             sweep.baseline = _baseline(conn, sweep)
             sweep.found["coverage_findings"] = _record_gaps(conn, sweep.gaps, now)
             _write_run(conn, sweep, now)
@@ -785,10 +807,42 @@ def _check_record(check: Check) -> dict:
     }
 
 
+def _retain_consumed_evidence(conn: sqlite3.Connection, sweep: Sweep) -> None:
+    """Keep same-date consumed evidence and refusals that the cursor cannot replay."""
+    row = conn.execute(
+        "SELECT checks, evidence FROM sweep_runs WHERE sweep_date = ?",
+        (sweep.date.isoformat(),),
+    ).fetchone()
+    if row is None:
+        return
+    previous = json.loads(row["evidence"])
+    candidates = [*previous["candidates"], *sweep.candidates]
+    sweep.candidates = list(
+        {json.dumps(candidate, sort_keys=True): candidate for candidate in candidates}.values()
+    )
+    refused_lines = [
+        *previous["found"].get("refused_lines", []),
+        *sweep.found.get("refused_lines", []),
+    ]
+    sweep.found["refused_lines"] = list(dict.fromkeys(refused_lines))
+    sweep.found["refused"] = max(previous["found"].get("refused", 0), sweep.found.get("refused", 0))
+    prior_checks = {c["name"]: c for c in json.loads(row["checks"])}
+    for i, check in enumerate(sweep.checks):
+        prior_refused = prior_checks.get(check.name, {}).get("data", {}).get("refused", 0)
+        if not prior_refused:
+            continue
+        data = {**check.data, "refused": max(prior_refused, check.data.get("refused", 0))}
+        summary = (
+            f"{check.summary}; earlier same-date consume refused {prior_refused} candidate(s)"
+            " (evidence retained)"
+        )
+        sweep.checks[i] = Check(check.name, NOT_RUN, summary, check.lines, check.titled, data)
+
+
 def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     evidence = {
-        "found": {k: v for k, v in sweep.found.items() if k != "refused_lines"},
+        "found": sweep.found,
         "candidates": sweep.candidates,
         "gaps": [
             {"kind": g.kind, "subject_key": g.subject_key, "evidence_identity": g.evidence_identity}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
@@ -325,6 +326,74 @@ def test_pack_limits_report_the_caps_and_the_names_not_comparable(db, tmp_path, 
     assert result.coverage == sweep.COMPLETE  # a stated limit is not a skipped check
 
 
+@pytest.mark.parametrize(
+    ("section", "check_name"),
+    [
+        ("watchlist_targets", "views"),
+        ("recent_triggers", "pack-limits"),
+        ("upcoming_events", "pack-limits"),
+        ("active_alerts", "pack-limits"),
+        ("triggers", "pack-limits"),
+    ],
+)
+@pytest.mark.parametrize("invalid", ["absent", None, {}])
+def test_missing_required_pack_sections_are_not_run(
+    db, tmp_path, roots, section, check_name, invalid
+):
+    conn, _ = db
+    _thesis(conn, "synthetic-thesis", HELD_VIEW)
+    pack = _pack(NOW - timedelta(hours=1))
+    if invalid == "absent":
+        del pack[section]
+    else:
+        pack[section] = invalid
+    _write_pack(tmp_path / "data/ic", pack, NOW)
+    result = _run(conn, tmp_path, roots)
+    assert result.check(check_name).status == sweep.NOT_RUN
+    assert section in result.check(check_name).summary
+    assert result.check("pack-limits").status == sweep.NOT_RUN
+    assert result.coverage == sweep.INCOMPLETE
+    assert result.observations == {}
+    assert "coverage: incomplete" in sweep.render(result)
+
+
+@pytest.mark.parametrize(
+    ("root_key", "producer", "artifact"),
+    [
+        ("week_ahead_root", "week-ahead", "ledger/calls.md"),
+        ("week_ahead_root", "week-ahead", "beats.md"),
+        ("mv_analyst_root", "mv-analyst", "index/calls.md"),
+        ("mv_analyst_root", "mv-analyst", "analysis/resolved-analysis.md"),
+        ("triage_queue_dir", "triage-queue", "resolved.jsonl"),
+    ],
+)
+def test_newest_artifact_does_not_depend_on_candidate_eligibility(
+    db, tmp_path, roots, root_key, producer, artifact
+):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    root = roots[root_key]
+    old = datetime(2026, 1, 1, tzinfo=UTC).timestamp()
+    for path in root.rglob("*"):
+        if path.is_file():
+            os.utime(path, (old, old))
+    newest = root / artifact
+    if artifact == "ledger/calls.md":
+        newest.write_text(
+            "| Made | Call | Resolves by | Status | Resolution |\n"
+            "| 2026-01-01 | Old open call | 2026-04-01 | open | |\n"
+            "| 2026-03-05 | New resolved call | 2026-03-05 | hit | done |\n",
+            encoding="utf-8",
+        )
+    elif artifact != "beats.md":
+        newest.write_text("# No eligible candidates\n", encoding="utf-8")
+    os.utime(newest, (NOW.timestamp(), NOW.timestamp()))
+    result = _run(conn, tmp_path, roots)
+    check = result.check(f"producer:{producer}")
+    assert check.data["newest_artifact"] == "2026-03-05"
+    assert "newest artifact 2026-03-05" in check.summary
+
+
 def test_an_ic_write_left_unknown_is_counted_and_becomes_a_finding(db, tmp_path, roots):
     conn, _ = db
     _ready(conn, tmp_path)
@@ -356,6 +425,48 @@ def test_a_refused_producer_candidate_makes_coverage_incomplete(db, tmp_path, ro
         assert check.summary.startswith("reached, but 1 of 4 candidate(s) refused")
         assert result.coverage == sweep.INCOMPLETE
     assert real.found["refused"] == 1
+
+
+def test_same_date_reruns_retain_refusals_and_consumed_candidate_evidence(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
+    with queue.open("a", encoding="utf-8") as fh:
+        fh.write(
+            '{"queued": "2026-03-01T00:00:00Z", "account": "synthetic",'
+            ' "subject": "Synthetic refused record"}\n'
+        )
+    first = _run(conn, tmp_path, roots)
+    assert first.coverage == sweep.INCOMPLETE
+    first_row = conn.execute("SELECT evidence FROM sweep_runs").fetchone()
+    evidence = json.loads(first_row["evidence"])
+    assert evidence["found"]["refused_lines"] == first.found["refused_lines"]
+    refused = [
+        c for c in evidence["candidates"] if c["producer"] == "triage-queue" and not c["source_id"]
+    ]
+    assert len(refused) == 1
+    assert refused[0]["evidence_identity"]
+    finding_count = _count(conn, "findings")
+
+    for dry_run in (True, False, False):
+        rerun = _run(conn, tmp_path, roots, dry_run=dry_run)
+        assert rerun.coverage == sweep.INCOMPLETE
+        assert rerun.check("producer:triage-queue").status == sweep.NOT_RUN
+        assert rerun.check("producer:triage-queue").data["refused"] == 1
+        assert rerun.found["refused"] == 1
+        assert rerun.found["refused_lines"] == first.found["refused_lines"]
+        assert rerun.candidates == first.candidates
+        assert "earlier same-date consume refused 1" in sweep.render(rerun)
+        assert "Synthetic refused record" not in sweep.render(rerun)
+        assert "Synthetic refused record" not in json.dumps(sweep.to_json(rerun))
+        assert "Synthetic refused record" in json.dumps(sweep.to_json(rerun, titles=True))
+        row = conn.execute("SELECT coverage, evidence, runs FROM sweep_runs").fetchone()
+        assert row["coverage"] == sweep.INCOMPLETE
+        retained = json.loads(row["evidence"])
+        assert retained["candidates"] == evidence["candidates"]
+        assert retained["found"]["refused_lines"] == evidence["found"]["refused_lines"]
+        assert _count(conn, "findings") == finding_count
+    assert row["runs"] == 3
 
 
 def test_an_absent_producer_is_not_reached_and_makes_coverage_incomplete(db, tmp_path, roots):
