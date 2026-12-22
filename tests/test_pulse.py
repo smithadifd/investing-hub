@@ -8,6 +8,9 @@ import pytest
 from hub import pulse, store
 from hub.cli import main
 
+# The empty-result line: it says no findings are recorded, never that the day is clear.
+EMPTY_LINE = "No findings recorded. Not an all-clear: source coverage is not checked here."
+
 
 @pytest.fixture
 def db(tmp_path):
@@ -29,13 +32,29 @@ def _today_timestamp() -> str:
 def _seed_finding(
     conn, *, subject: str, score: float, status: str = "new", created_at: str | None = None
 ) -> None:
-    created_at = created_at or _today_timestamp()
-    conn.execute(
-        "INSERT INTO findings (kind, subject, score, evidence, status, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        ("synthetic_trigger", subject, score, "{}", status, created_at),
+    """Write a finding through the store's one writer, first seen at ``created_at``."""
+    now = (
+        datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if created_at
+        else datetime.now(UTC)
     )
-    conn.commit()
+    write = store.record_finding(
+        conn,
+        kind="synthetic_trigger",
+        subject_key=subject,
+        source_identity="synthetic",
+        subject=subject,
+        score=score,
+        evidence={"note": f"synthetic evidence for {subject}"},
+        evidence_identity=f"ev-{subject}",
+        now=now,
+    )
+    if status != "new":
+        store.queue_finding(conn, write.id, evidence_identity=f"ev-{subject}")
+        if status != "queued":
+            store.set_finding_status(
+                conn, write.id, status, delivered_evidence_identity=f"ev-{subject}"
+            )
 
 
 def _seed_call(
@@ -92,9 +111,7 @@ def _stub_drafter_script(tmp_path, *, body: str, exit_code: int = 0) -> str:
 def test_compose_quiet_day_is_one_concise_line():
     result = pulse.PulseResult(date=date(2026, 10, 4), quiet=True)
     text = pulse.compose(result, model="claude-sonnet-5-5")
-    assert text == (
-        "2026-10-04: Steady day; no book-level thesis invalidations or rung triggers active."
-    )
+    assert text == (f"2026-10-04: {EMPTY_LINE}")
 
 
 def test_compose_quiet_day_never_invokes_drafter():
@@ -108,9 +125,7 @@ def test_compose_quiet_day_never_invokes_drafter():
     result = pulse.PulseResult(date=date(2026, 10, 4), quiet=True)
     text = pulse.compose(result, model="claude-sonnet-5-5", drafter=trap)
     assert called == []
-    assert text == (
-        "2026-10-04: Steady day; no book-level thesis invalidations or rung triggers active."
-    )
+    assert text == (f"2026-10-04: {EMPTY_LINE}")
 
 
 def test_compose_active_day_invokes_drafter_with_explicit_model():
@@ -254,9 +269,7 @@ def test_compose_deterministic_includes_high_bar_and_worth_discussing():
 
 def test_compose_deterministic_quiet_day_is_one_line():
     result = pulse.PulseResult(date=date(2026, 10, 4), quiet=True)
-    assert pulse.compose_deterministic(result) == (
-        "2026-10-04: Steady day; no book-level thesis invalidations or rung triggers active."
-    )
+    assert pulse.compose_deterministic(result) == (f"2026-10-04: {EMPTY_LINE}")
 
 
 # --- collect_pulse() against a fixture store --------------------------------------------
@@ -357,9 +370,7 @@ def test_quiet_day_writes_exactly_one_line(db, tmp_path, capsys):
     assert f"pulse written: {out_path}" in captured.out
     body = out_path.read_text(encoding="utf-8")
     # Exactly one substantive line; no HTML-comment header, no blank lines.
-    assert body.strip().splitlines() == [
-        f"{_today_iso()}: Steady day; no book-level thesis invalidations or rung triggers active."
-    ]
+    assert body.strip().splitlines() == [f"{_today_iso()}: {EMPTY_LINE}"]
     # Provenance goes to stdout, not the artifact.
     assert "<!-- model:" not in body
     assert "model=" in captured.out
@@ -623,21 +634,22 @@ def test_collect_pulse_ignores_resolved_calls(db):
     assert result.quiet is True
 
 
-def test_collect_pulse_includes_pending_findings_from_prior_days(db):
+def test_collect_pulse_carries_new_findings_from_prior_days_and_skips_surfaced_ones(db):
     conn = store.connect(db)
     try:
-        _seed_finding(
-            conn,
-            subject="pending carry-over",
-            score=0.9,
-            status="pending",
-            created_at="2026-09-01T07:00:00.000000Z",
-        )
+        for subject, status in (("new carry-over", "new"), ("already read", "read")):
+            _seed_finding(
+                conn,
+                subject=subject,
+                score=0.9,
+                status=status,
+                created_at="2026-09-01T07:00:00.000000Z",
+            )
         result = pulse.collect_pulse(conn, on=date.fromisoformat(_today_iso()))
     finally:
         conn.close()
     assert result.quiet is False
-    assert any(item.subject == "pending carry-over" for item in result.high_bar)
+    assert [item.subject for item in result.high_bar] == ["new carry-over"]
 
 
 def test_default_drafter_missing_binary_raises_pulse_error(monkeypatch):
@@ -697,9 +709,7 @@ def test_pulse_write_with_only_resolving_call_and_high_min_score_is_quiet(
     out_path = out_dir / (_today_iso() + ".md")
     assert out_path.is_file()
     body_text = out_path.read_text(encoding="utf-8")
-    assert body_text.strip().splitlines() == [
-        f"{_today_iso()}: Steady day; no book-level thesis invalidations or rung triggers active."
-    ]
+    assert body_text.strip().splitlines() == [f"{_today_iso()}: {EMPTY_LINE}"]
     # No leftover temp files in the out dir.
     assert not list(out_dir.glob(".*.tmp"))
 

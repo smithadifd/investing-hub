@@ -1,18 +1,25 @@
 """Daily pulse composer: stage 0 deterministic evaluation + stage 1 draft.
 
-Stage 0 inspects the local SQLite store for items that moved on the date in scope —
-``findings`` created on that day (or still pending), ``calls`` whose ``resolves_by``
-is that day and whose ``resolution`` is not set, and ``beats_proposals`` created on
-that day with ``status = 'proposed'``.
+Stage 0 inspects the local SQLite store for the date in scope: ``findings`` whose
+lifecycle status is exactly ``new`` (recorded, not yet surfaced) or ``queued``
+(composed into a read that was not delivered, so still eligible) and first seen on or
+before that day, each with its evidence, and ``calls`` whose ``resolves_by`` is that
+day and whose ``resolution`` is not set. A finding in any other status (read, raised,
+or closed) is not selected, and neither is a status outside the lifecycle.
+Beats are not items: a beat the producer merely has is a silent baseline, never a
+high-priority item.
 
 Stage 0 separates the items by the high Herald ask threshold:
   - ``high_bar`` — items with ``score >= ask_threshold``
   - ``worth_discussing`` — items with ``min_score <= score < ask_threshold``
 
-When nothing qualifies, the date is a "quiet day".
+When nothing qualifies, the result is empty (``quiet``). An empty result is not an
+all-clear: it only says no findings are recorded, because nothing here checks
+whether the sources were covered.
 
 Stage 1 composes the brief section:
-  - Quiet day: one concise deterministic line; no drafter is invoked.
+  - Empty result: one deterministic line saying no findings are recorded; no
+    drafter is invoked.
   - Active day: a drafter is invoked with the explicit ``--model`` and a prompt
     built from the Stage 0 evidence; the high-bar bullets and ``Worth discussing:``
     section are then appended deterministically so a model cannot drop them.
@@ -34,6 +41,8 @@ from datetime import UTC, datetime
 from datetime import date as _date
 from pathlib import Path
 
+from hub import store
+
 DEFAULT_ASK_THRESHOLD = 0.7
 DEFAULT_MIN_SCORE = 0.0
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -41,14 +50,13 @@ DEFAULT_OUT_DIR = Path("out/book")
 DEFAULT_DRAFTER_CMD = "claude"
 DEFAULT_DRAFTER_TIMEOUT_S = 30.0
 
-# Dated calls resolving today and newly-proposed beats count as high-bar evidence
-# by construction. Their default score sits above the default ask threshold so the
-# operator never has to tune it.
+# Dated calls resolving today count as high-bar evidence by construction. Their
+# default score sits above the default ask threshold so the operator never has to
+# tune it.
 HIGH_BAR_SCORE = 0.85
 
 ITEM_KIND_FINDING = "finding"
 ITEM_KIND_CALL = "call"
-ITEM_KIND_BEAT = "beat"
 
 DAY_LENGTH = 10  # length of 'YYYY-MM-DD'
 
@@ -70,6 +78,7 @@ class PulseItem:
     subject: str
     detail: str  # deterministic evidence: trigger kind + timestamp
     score: float
+    evidence: str = ""  # a finding's evidence JSON, as stored
 
 
 @dataclass(frozen=True)
@@ -110,13 +119,20 @@ def collect_pulse(
     """
     on_str = on.isoformat()
     items: list[PulseItem] = []
+    try:
+        store.require_schema(conn, store.FINDINGS_SCHEMA_VERSION, "pulse")
+    except store.StoreError as exc:
+        raise PulseError(str(exc)) from exc
 
-    # Findings: created today, or still pending (carried over from earlier days).
+    # Findings eligible for a read (`new` or `queued`), first seen on or before the date.
     rows = conn.execute(
-        "SELECT kind, subject, score, status, created_at FROM findings ORDER BY id"
+        "SELECT kind, subject, score, evidence, first_seen_at FROM findings"
+        " WHERE status IN (?, ?) ORDER BY id",
+        store.ELIGIBLE_STATUSES,
     ).fetchall()
     for row in rows:
-        if _date_of(row["created_at"]) != on_str and row["status"] != "pending":
+        first_seen = _date_of(row["first_seen_at"])
+        if first_seen is None or first_seen > on_str:
             continue
         try:
             score = float(row["score"])
@@ -128,8 +144,9 @@ def collect_pulse(
             PulseItem(
                 kind=ITEM_KIND_FINDING,
                 subject=row["subject"],
-                detail=f"{row['kind']} @ {row['created_at']}",
+                detail=f"{row['kind']} @ {row['first_seen_at']}",
                 score=score,
+                evidence=row["evidence"],
             )
         )
 
@@ -151,24 +168,6 @@ def collect_pulse(
             )
         )
 
-    # Beats proposals: created today, status='proposed'.
-    rows = conn.execute(
-        "SELECT proposal, status, created_at FROM beats_proposals ORDER BY id"
-    ).fetchall()
-    for row in rows:
-        if row["status"] != "proposed" or _date_of(row["created_at"]) != on_str:
-            continue
-        if HIGH_BAR_SCORE < min_score:
-            continue
-        items.append(
-            PulseItem(
-                kind=ITEM_KIND_BEAT,
-                subject=row["proposal"],
-                detail=f"beat @ {row['created_at']}",
-                score=HIGH_BAR_SCORE,
-            )
-        )
-
     items.sort(key=lambda item: (-item.score, item.detail, item.kind, item.subject))
     high_bar = tuple(item for item in items if item.score >= ask_threshold)
     worth_discussing = tuple(item for item in items if ask_threshold > item.score >= min_score)
@@ -181,8 +180,16 @@ def collect_pulse(
 
 
 def _quiet_line(result: PulseResult) -> str:
+    """The empty-result line: no findings are recorded, which is not an all-clear."""
     on_str = result.date.isoformat()
-    return f"{on_str}: Steady day; no book-level thesis invalidations or rung triggers active."
+    return f"{on_str}: No findings recorded. Not an all-clear: source coverage is not checked here."
+
+
+def _item_lines(item: PulseItem) -> list[str]:
+    lines = [f"- {item.subject} ({item.detail}; score {item.score:.2f})"]
+    if item.evidence:
+        lines.append(f"  evidence: {item.evidence}")
+    return lines
 
 
 def _worth_discussing_block(result: PulseResult) -> str:
@@ -191,19 +198,19 @@ def _worth_discussing_block(result: PulseResult) -> str:
         return ""
     lines = ["Worth discussing:"]
     for item in result.worth_discussing:
-        lines.append(f"- {item.subject} ({item.detail}; score {item.score:.2f})")
+        lines.extend(_item_lines(item))
     return "\n".join(lines)
 
 
 def _high_bar_bullets(result: PulseResult) -> list[str]:
-    """The deterministic high-bar bullet lines built from Stage 0."""
-    return [f"- {item.subject} ({item.detail}; score {item.score:.2f})" for item in result.high_bar]
+    """The deterministic high-bar bullet lines (with evidence) built from Stage 0."""
+    return [line for item in result.high_bar for line in _item_lines(item)]
 
 
 def compose_deterministic(result: PulseResult) -> str:
     """Stage 1 skeleton without a drafter call: the deterministic active-day frame.
 
-    Quiet days return the single concise line; active days return the date
+    An empty result returns the single no-findings line; active days return the date
     header, high-bar bullets and ``Worth discussing:`` section. Used by
     ``--dry-run`` so the operator can see the deterministic frame without
     invoking any model.
@@ -254,18 +261,23 @@ def default_drafter(
     return out
 
 
+def _prompt_line(item: PulseItem) -> str:
+    line = f"- {item.subject} | {item.detail} | score={item.score:.2f}"
+    return f"{line} | evidence={item.evidence}" if item.evidence else line
+
+
 def _prompt_for(result: PulseResult) -> str:
     """The prompt passed to the drafter on an active day."""
     on_str = result.date.isoformat()
     lines = [f"Date: {on_str}", ""]
     lines.append("High-bar items (score >= ask threshold):")
     for item in result.high_bar:
-        lines.append(f"- {item.subject} | {item.detail} | score={item.score:.2f}")
+        lines.append(_prompt_line(item))
     if result.worth_discussing:
         lines.append("")
         lines.append("Worth-discussing items (score < ask threshold):")
         for item in result.worth_discussing:
-            lines.append(f"- {item.subject} | {item.detail} | score={item.score:.2f}")
+            lines.append(_prompt_line(item))
     lines.append("")
     lines.append(
         "Write a 1-4 sentence book-level summary for the date above. "
@@ -284,7 +296,7 @@ def compose(
 ) -> str:
     """Stage 1: compose the brief section.
 
-    A quiet day writes one concise line and never invokes a drafter. An active
+    An empty result writes the one no-findings line and never invokes a drafter. An active
     day invokes ``drafter(prompt, model)`` (default: a subprocess drafter
     configured by ``HUB_PULSE_DRAFT_CMD``), then appends the deterministic
     high-bar bullets and ``Worth discussing:`` section so a model cannot drop

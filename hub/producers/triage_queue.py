@@ -7,6 +7,13 @@ is read-only: we never modify, move or truncate the jsonl files, and a smoke
 test in ``tests/test_producers.py`` asserts those bytes and mtime are unchanged
 after a read.
 
+Browsing is observational. ``triage_queue_candidates`` reads the stored cursor
+(when given a connection) so it shows what has not been consumed yet, but it
+never writes it. ``read_triage_queue`` returns the candidates together with the
+cursor updates a consume would make; only ``hub.producers.consume`` applies
+them, with ``write_cursor``, in the one transaction that also stores the
+candidates as findings. Nothing here opens or commits a transaction.
+
 The cursor is keyed by the absolute source path and stores four things: the
 byte offset of the last complete newline consumed, the file's size, its mtime,
 and a content identity — the file's inode and device plus a hash of its first
@@ -25,6 +32,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -40,32 +48,55 @@ from hub.producers.common import (
 )
 
 
+@dataclass(frozen=True)
+class CursorUpdate:
+    """The cursor row a consume would write for one queue file."""
+
+    source_path: str
+    last_read_size: int
+    file_size: int
+    file_mtime: int
+    file_identity: str
+
+
 def triage_queue_candidates(
     queue_dir: Path | str | None = None,
     *,
     conn: sqlite3.Connection | None = None,
 ) -> ProducerReport:
-    """Read ``<queue_dir>/*.jsonl`` records, honouring the hub-store read cursor.
+    """Browse ``<queue_dir>/*.jsonl``: the records past the stored cursor, writing nothing.
 
-    A second read without new lines yields no repeat candidates. The adapter
-    never opens the jsonl files for writing, even when ``conn`` is None — the
-    cursor is only updated when ``conn`` is provided.
+    With ``conn`` the stored cursor is read (never written), so a browse shows
+    what the last consume left; without it every complete record is shown.
     """
+    report, _updates = read_triage_queue(queue_dir, conn)
+    return report
+
+
+def read_triage_queue(
+    queue_dir: Path | str | None,
+    conn: sqlite3.Connection | None,
+) -> tuple[ProducerReport, list[CursorUpdate]]:
+    """The records past the stored cursor plus the cursor updates that would consume them."""
     base = Path(queue_dir) if queue_dir is not None else DEFAULT_TRIAGE_QUEUE_DIR
     if not base.is_dir():
-        return ProducerReport(producer=TRIAGE_QUEUE, candidates=[], status=STATUS_ABSENT)
+        return ProducerReport(producer=TRIAGE_QUEUE, candidates=[], status=STATUS_ABSENT), []
     jsonl_files = sorted(p for p in base.iterdir() if p.suffix == ".jsonl" and p.is_file())
     if not jsonl_files:
-        return ProducerReport(producer=TRIAGE_QUEUE, candidates=[], status=STATUS_EMPTY)
+        return ProducerReport(producer=TRIAGE_QUEUE, candidates=[], status=STATUS_EMPTY), []
     candidates: list[Candidate] = []
+    updates: list[CursorUpdate] = []
     for path in jsonl_files:
-        candidates.extend(_browse_one(path, conn))
+        found, update = _read_one(path, conn)
+        candidates.extend(found)
+        updates.append(update)
     status = STATUS_EMPTY if not candidates else STATUS_OK
-    return ProducerReport(producer=TRIAGE_QUEUE, candidates=candidates, status=status)
+    report = ProducerReport(producer=TRIAGE_QUEUE, candidates=candidates, status=status)
+    return report, updates
 
 
-def _browse_one(path: Path, conn: sqlite3.Connection | None) -> list[Candidate]:
-    """One jsonl file's worth of new candidates, cursor-aware.
+def _read_one(path: Path, conn: sqlite3.Connection | None) -> tuple[list[Candidate], CursorUpdate]:
+    """One jsonl file's worth of new candidates, cursor-aware, plus its next cursor.
 
     The cursor holds the byte offset of the last complete newline consumed plus
     the file's identity. The offset never advances past an incomplete final
@@ -87,17 +118,14 @@ def _browse_one(path: Path, conn: sqlite3.Connection | None) -> list[Candidate]:
     # still being written, and it is read next time once it completes.
     last_newline = tail.rfind(b"\n")
     complete = b"" if last_newline < 0 else tail[: last_newline + 1]
-    out = _parse_records(complete, path)
-    if conn is not None:
-        _write_cursor(
-            conn,
-            key,
-            offset + len(complete),
-            file_size=size,
-            file_mtime=mtime,
-            file_identity=identity,
-        )
-    return out
+    update = CursorUpdate(
+        source_path=key,
+        last_read_size=offset + len(complete),
+        file_size=size,
+        file_mtime=mtime,
+        file_identity=identity,
+    )
+    return _parse_records(complete, path), update
 
 
 def _is_replacement(
@@ -143,7 +171,7 @@ def _file_identity(fh: BinaryIO, stat: os.stat_result) -> str:
 
 
 def _parse_records(data: bytes, path: Path) -> list[Candidate]:
-    """One candidate per complete JSON line in ``data``."""
+    """One candidate per complete JSON line in ``data``; ``message_id`` is its source id."""
     out: list[Candidate] = []
     for raw in data.splitlines():
         if not raw.strip():
@@ -157,6 +185,7 @@ def _parse_records(data: bytes, path: Path) -> list[Candidate]:
         queued = str(rec.get("queued", "")).strip()
         account = str(rec.get("account", "")).strip()
         subject = str(rec.get("subject", "")).strip()
+        message_id = rec.get("message_id")
         if not queued:
             continue
         summary = f"{account} — {subject}".strip(" —") or account or subject
@@ -167,6 +196,7 @@ def _parse_records(data: bytes, path: Path) -> list[Candidate]:
                 summary=truncate(summary),
                 source_path=str(path.resolve()),
                 as_of=queued,
+                source_id=str(message_id).strip() if message_id is not None else "",
             )
         )
     return out
@@ -186,15 +216,8 @@ def _read_cursor(
     return int(row[0]), row[1], int(row[2]), int(row[3])
 
 
-def _write_cursor(
-    conn: sqlite3.Connection,
-    source_path: str,
-    last_read_size: int,
-    *,
-    file_size: int,
-    file_mtime: int,
-    file_identity: str,
-) -> None:
+def write_cursor(conn: sqlite3.Connection, update: CursorUpdate) -> None:
+    """Store one cursor row, in the caller's transaction (this opens none of its own)."""
     conn.execute(
         "INSERT INTO producer_cursors"
         " (source_path, last_read_size, file_size, file_mtime, file_identity)"
@@ -203,6 +226,13 @@ def _write_cursor(
         " last_read_size = excluded.last_read_size,"
         " file_size = excluded.file_size,"
         " file_mtime = excluded.file_mtime,"
-        " file_identity = excluded.file_identity",
-        (source_path, last_read_size, file_size, file_mtime, file_identity),
+        " file_identity = excluded.file_identity,"
+        " updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        (
+            update.source_path,
+            update.last_read_size,
+            update.file_size,
+            update.file_mtime,
+            update.file_identity,
+        ),
     )
