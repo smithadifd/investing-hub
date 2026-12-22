@@ -165,7 +165,9 @@ finding, no queue, no activity, no file, no model call.
 `hub read send` hands one page to a sender the instance names and records the outcome; it is the
 only path that marks findings `read`. Invariant: a read is handed to the sender at most once
 unless its last attempt failed, the bytes handed over are always the frozen bytes, and findings
-move from `queued` to `read` only when a delivery is sent. It never posts to Discord and never
+move from `queued` to `read` only when a delivery is sent. A failed read stays listed with the
+command that retries it until it is sent, and its address changes only by an explicit option, only
+from `failed`. It never posts to Discord and never
 calls a model.
 
 - Freeze. The first send of a date accepts only a page whose bytes have the sha256 in
@@ -179,17 +181,32 @@ calls a model.
   the IC tokens are withheld. The frozen file's sha256 is checked again before every hand-off.
 - Outcomes. A zero exit is `sent`: the row and the findings (each still `queued` with the frozen
   identity; any other finding is left alone) change in one transaction. A non-zero exit, or a
-  sender that cannot start, is `failed`: nothing is marked, and the next run claims it (`failed`
-  to `pending`, one more attempt) and hands over the same frozen file to the same destination. A
-  timeout, a sender killed by a signal, or an interruption during the hand-off is `unknown`.
+  sender that cannot start, is `failed`: nothing is marked, and `hub read send --date DATE`
+  claims it (`failed` to `pending`, one more attempt) and hands over the same frozen file to the
+  same destination. A run for one date never sends another date's read. A timeout, a sender killed by a signal, or an interruption during the hand-off is `unknown`.
   If a later run already recorded `unknown`, a late non-zero exit leaves it unknown and reports
   a conflict; only a person's settlement can make it retryable.
+- The sender's exit contract. Exit 0 only once the mail is accepted. Exit non-zero only when it
+  was certainly not accepted, because a failed read is handed over again. A sender that cannot
+  tell must drop a duplicate by delivery id. The hub sees only the exit of the command it started:
+  a shell wrapper whose mailer is killed exits with a positive code and so counts as failed, not
+  unknown.
+- Moving a failed delivery. A retry whose frozen destination is not the configured one refuses and
+  names `--to-configured-destination`. With that option, the update that claims the retry also
+  sets `destination` to the address configured now and appends the earlier one to
+  `earlier_destinations` (migration 0014: a JSON array, oldest first, null when never moved), so
+  a claim lost to another run moves nothing. The bytes, the subject and the delivery id stay. If
+  the two addresses are already equal it is an ordinary retry. With no delivery, or a pending,
+  sent or unknown one, it refuses and changes nothing (a pending one is not marked unknown); a
+  trigger refuses a change of destination on any row that is not failed.
 - Unknown is never handed over again by any command, and the store refuses it too: a trigger
   allows `pending` only from `failed` and never lets `sent` change. `hub session-open` lists
-  every `pending` or `unknown` delivery, however old, with its date and delivery id.
+  every `pending`, `unknown` or `failed` delivery, however old, with its date, delivery id and
+  the command to run, and never an address or the sender's error text.
   `hub read send settle DATE --sent|--not-sent` records a person's check of the mailbox:
-  `--sent` marks it sent and moves its findings, `--not-sent` makes it `failed` so the next run
-  retries. It refuses any other status and sends nothing.
+  `--sent` marks it sent and moves its findings, `--not-sent` makes it `failed`, so
+  `hub read send --date DATE` retries it. It refuses any other status, and refuses `--dry-run`
+  rather than settle for real, and sends nothing.
 - Subject and destination. The subject is `<read.subject_label> <read.subject_tag> <date>`
   (`Daily read [hub-read] 2026-03-05` by default); the label and tag each have a fixed grammar,
   and nothing from the read can reach the subject. The destination is exactly one address,
@@ -197,12 +214,13 @@ calls a model.
 
 Failure paths and other writers:
 
-| Stop or race | State left | The next run |
+| Stop or race | State left | The next run for that date |
 |---|---|---|
 | before the freeze commits | nothing recorded (an unrecorded frozen copy may be left; it is never sent) | freezes and sends |
 | after the freeze, before the outcome is recorded | `pending` | records `unknown`, sends nothing |
 | an interruption the command catches during the hand-off | `unknown` | sends nothing |
 | after `sent` commits | `sent` | says it was sent, exits 0 |
+| a retry with `--to-configured-destination` loses its claim to another run | the other run's state and address | as that state says; the losing run moved and sent nothing |
 | two sends of one date at once | the store's writer lock lets one freeze or claim; the other refuses, or finds it `pending` and records `unknown` without sending | the first hand-off can still record `sent` or `unknown`; a late failure leaves `unknown` and reports a conflict |
 | `hub read write` reruns after a failed send | the page on disk changes | sends the frozen bytes and says the page changed |
 | `hub sweep` reruns the date before the first send | the run no longer records the page | refuses until `hub read write` runs again |

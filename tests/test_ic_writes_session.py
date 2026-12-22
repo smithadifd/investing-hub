@@ -119,6 +119,7 @@ def test_migrations_apply_in_order_and_keep_existing_handoffs(tmp_path):
         "0011_ic_write_visibility.sql",
         "0012_daily_read.sql",
         "0013_read_delivery.sql",
+        "0014_read_destination.sql",
     ]
     assert conn.execute("SELECT body FROM handoffs").fetchall()[0]["body"] == "kept row"
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(ic_writes)")]

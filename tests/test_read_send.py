@@ -31,6 +31,8 @@ NOW1 = datetime(2026, 3, 4, 12, 0, tzinfo=UTC)
 NOW2 = datetime(2026, 3, 5, 12, 0, tzinfo=UTC)
 MODEL = "claude-test-model"
 DESTINATION = "reader@example.com"
+CORRECTED = "corrected@example.com"
+RETRY = "`hub read send --date 2026-03-05`"
 SUBJECT = "Daily read [hub-read] 2026-03-05"
 
 MAPPED_VIEW = """### Synthetic long-end view
@@ -218,7 +220,7 @@ def _config(sender: Sender | None, destination: str | None = DESTINATION, **kw):
 ENV = {"PATH": os.environ.get("PATH", "")}
 
 
-def _send(db, tmp_path, config, *, environ=None, timeout_s=30.0):
+def _send(db, tmp_path, config, *, environ=None, timeout_s=30.0, move=False):
     return read_send.send(
         db,
         on=DAY2,
@@ -226,6 +228,7 @@ def _send(db, tmp_path, config, *, environ=None, timeout_s=30.0):
         config=config,
         environ=ENV if environ is None else environ,
         timeout_s=timeout_s,
+        to_configured_destination=move,
     )
 
 
@@ -396,6 +399,7 @@ def test_a_failing_sender_leaves_the_read_failed_and_the_next_run_sends_it_once(
     result = _send(db, tmp_path, _config(sender))
     assert result.status == read_send.FAILED and result.exit_code == 1
     assert "exited 3: synthetic refusal" in result.lines[-1]
+    assert RETRY in result.lines[-1] and "next run" not in result.lines[-1]
     row = _row(db)
     assert row["status"] == read_send.FAILED and row["sent_at"] is None
     assert _statuses(db) == ["queued"] * 5, "a failed send moves no finding"
@@ -570,9 +574,145 @@ def test_a_retry_to_another_destination_refuses(db, tmp_path, page, sender):
     sender.mode = "fail"
     _send(db, tmp_path, _config(sender))
     sender.mode = "ok"
-    with pytest.raises(read_send.SendError, match="another destination"):
-        _send(db, tmp_path, _config(sender, destination="other@example.com"))
-    assert _row(db)["status"] == read_send.FAILED and len(sender.calls()) == 1
+    before = list(db.iterdump())
+    with pytest.raises(read_send.SendError, match="another destination") as refused:
+        _send(db, tmp_path, _config(sender, destination=CORRECTED))
+    assert "`hub read send --date 2026-03-05 --to-configured-destination`" in str(refused.value)
+    assert list(db.iterdump()) == before and len(sender.calls()) == 1
+
+
+# --- a failed delivery moved to the destination configured now ----------------------------------
+
+
+def test_a_moved_delivery_sends_the_same_bytes_once_to_the_new_address(db, tmp_path, page, sender):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    before = _row(db)
+    assert before["earlier_destinations"] is None
+    sender.mode = "ok"
+    # A label changed since the freeze must not reach the frozen subject.
+    moved = _send(
+        db, tmp_path, _config(sender, destination=CORRECTED, label="Other label"), move=True
+    )
+    assert moved.status == read_send.SENT
+    after = _row(db)
+    assert after["destination"] == CORRECTED and after["attempts"] == 2
+    assert json.loads(after["earlier_destinations"]) == [DESTINATION]
+    for name in ("delivery_id", "sha256", "byte_count", "frozen_path", "subject", "findings"):
+        assert after[name] == before[name], name
+    first, second = sender.calls()
+    assert (first["recipient"], second["recipient"]) == (DESTINATION, CORRECTED)
+    for name in ("sha256", "text", "subject", "delivery_id", "argv"):
+        assert second[name] == first[name], name
+    assert _statuses(db) == ["read"] * 5
+    again = _send(db, tmp_path, _config(sender, destination=CORRECTED))
+    assert again.status == "already-sent" and len(sender.calls()) == 2
+
+
+def test_a_second_move_appends_the_address_it_left(db, tmp_path, page, sender):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    _send(db, tmp_path, _config(sender, destination=CORRECTED), move=True)
+    assert json.loads(_row(db)["earlier_destinations"]) == [DESTINATION]
+    sender.mode = "ok"
+    third = "third@example.com"
+    assert _send(db, tmp_path, _config(sender, destination=third), move=True).exit_code == 0
+    assert json.loads(_row(db)["earlier_destinations"]) == [DESTINATION, CORRECTED]
+    assert [c["recipient"] for c in sender.calls()] == [DESTINATION, CORRECTED, third]
+    assert len({c["delivery_id"] for c in sender.calls()}) == 1
+
+
+def test_the_option_with_an_unchanged_destination_is_an_ordinary_retry(db, tmp_path, page, sender):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    sender.mode = "ok"
+    retry = _send(db, tmp_path, _config(sender), move=True)
+    assert retry.status == read_send.SENT and len(retry.lines) == 1
+    assert _row(db)["destination"] == DESTINATION and _row(db)["earlier_destinations"] is None
+
+
+def _put_in_state(db, tmp_path, sender, status: str) -> None:
+    """One delivery in the named state, reached by the moves the store allows."""
+    sender.mode = "ok" if status == read_send.SENT else "fail"
+    _send(db, tmp_path, _config(sender))
+    if status in (read_send.PENDING, read_send.UNKNOWN):
+        db.execute("UPDATE read_deliveries SET status = 'pending'")
+    if status == read_send.UNKNOWN:
+        db.execute("UPDATE read_deliveries SET status = 'unknown'")
+    sender.mode = "ok"
+    assert _row(db)["status"] == status
+
+
+NOT_FAILED = [read_send.PENDING, read_send.SENT, read_send.UNKNOWN]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("status", NOT_FAILED)
+def test_the_option_refuses_a_delivery_that_is_not_failed_and_changes_nothing(
+    db, tmp_path, page, sender, status, dry_run
+):
+    _put_in_state(db, tmp_path, sender, status)
+    before = list(db.iterdump())
+    config = _config(sender, destination=CORRECTED)
+    with pytest.raises(read_send.SendError, match=f"is {status}; only a failed delivery"):
+        if dry_run:
+            read_send.preview(
+                db,
+                on=DAY2,
+                out_dir=tmp_path / "out" / "reads",
+                config=config,
+                to_configured_destination=True,
+            )
+        else:
+            _send(db, tmp_path, config, move=True)
+    assert list(db.iterdump()) == before
+    assert len(sender.calls()) == 1
+
+
+def test_the_option_refuses_when_no_delivery_is_recorded(db, tmp_path, page, sender):
+    before = list(db.iterdump())
+    with pytest.raises(read_send.SendError, match="no delivery is recorded"):
+        _send(db, tmp_path, _config(sender, destination=CORRECTED), move=True)
+    assert list(db.iterdump()) == before
+    assert sender.calls() == [] and not _frozen_dir(tmp_path).exists()
+
+
+def test_a_lost_claim_moves_no_address_and_sends_nothing(db, tmp_path, page, sender, monkeypatch):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    real = read_send._claim_retry
+    left: list[tuple] = []
+
+    def raced(conn, *args, **kwargs):
+        conn.execute("UPDATE read_deliveries SET attempts = attempts + 1")
+        left.append(tuple(_row(conn)))
+        return real(conn, *args, **kwargs)
+
+    monkeypatch.setattr(read_send, "_claim_retry", raced)
+    sender.mode = "ok"
+    with pytest.raises(read_send.SendError, match="changed as this run started"):
+        _send(db, tmp_path, _config(sender, destination=CORRECTED), move=True)
+    row = _row(db)
+    assert row["destination"] == DESTINATION, "a lost claim moved the address"
+    assert row["earlier_destinations"] is None and row["status"] == read_send.FAILED
+    assert [tuple(row)] == left and len(sender.calls()) == 1
+
+
+@pytest.mark.parametrize("status", NOT_FAILED)
+def test_the_store_refuses_a_destination_change_unless_failed(db, tmp_path, page, sender, status):
+    _put_in_state(db, tmp_path, sender, status)
+    with pytest.raises(sqlite3.IntegrityError, match="only a failed delivery changes destination"):
+        db.execute("UPDATE read_deliveries SET destination = ?", (CORRECTED,))
+    assert _row(db)["destination"] == DESTINATION
+
+
+@pytest.mark.parametrize("value", ["not json", '{"a": 1}'])
+def test_the_store_takes_only_a_json_array_of_earlier_destinations(
+    db, tmp_path, page, sender, value
+):
+    _put_in_state(db, tmp_path, sender, read_send.SENT)
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        db.execute("UPDATE read_deliveries SET earlier_destinations = ?", (value,))
 
 
 # --- unknown: never handed over again -----------------------------------------------------------
@@ -833,21 +973,47 @@ def test_a_quiet_day_sends_nothing_and_says_so(db, tmp_path, roots, sender):
     assert _row(db) is None and sender.calls() == []
 
 
-def test_a_store_below_0013_refuses_and_names_the_migration(tmp_path, sender):
+@pytest.mark.parametrize("below", [13, 14])
+def test_a_store_below_0014_refuses_and_names_the_migration(tmp_path, sender, below):
     conn = store.connect(tmp_path / "old.db")
-    store.migrate(conn, [m for m in store.load_migrations() if m.version < 13])
-    with pytest.raises(read_send.SendError, match="needs 0013; run `hub db migrate`"):
+    store.migrate(conn, [m for m in store.load_migrations() if m.version < below])
+    with pytest.raises(read_send.SendError, match="needs 0014; run `hub db migrate`"):
         _send(conn, tmp_path, _config(sender))
+    with pytest.raises(read_send.SendError, match="needs 0014; run `hub db migrate`"):
+        read_send.settle(conn, DAY2, "sent", "tester")
     conn.close()
 
 
 def test_migration_0013_applies_to_a_0012_store_and_keeps_its_runs(tmp_path):
     conn = store.connect(tmp_path / "hub.db")
     store.migrate(conn, [m for m in store.load_migrations() if m.version < 13])
-    assert store.migrate(conn) == ["0013_read_delivery.sql"]
+    through_0013 = [m for m in store.load_migrations() if m.version < 14]
+    assert store.migrate(conn, through_0013) == ["0013_read_delivery.sql"]
     assert store.schema_version(conn) == 13
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(read_deliveries)")]
     assert columns[:3] == ["id", "read_date", "delivery_id"]
+    conn.close()
+
+
+def _store_at_0013_with_a_failed_delivery(path: Path) -> sqlite3.Connection:
+    conn = store.connect(path)
+    store.migrate(conn, [m for m in store.load_migrations() if m.version < 14])
+    conn.execute(
+        "INSERT INTO read_deliveries (read_date, delivery_id, sha256, byte_count, frozen_path,"
+        " destination, subject, findings, status, attempts, frozen_at, attempted_at, error)"
+        " VALUES ('2026-03-05', 'read-synthetic', ?, 1, '/synthetic/read.md', ?, ?, '[]',"
+        " 'failed', 1, '2026-03-05T12:00:00Z', '2026-03-05T12:00:00Z', 'synthetic refusal')",
+        ("0" * 64, DESTINATION, SUBJECT),
+    )
+    return conn
+
+
+def test_migration_0014_applies_to_a_0013_store_and_keeps_its_delivery(tmp_path):
+    conn = _store_at_0013_with_a_failed_delivery(tmp_path / "hub.db")
+    before = dict(_row(conn))
+    assert store.migrate(conn) == ["0014_read_destination.sql"]
+    assert store.schema_version(conn) == 14
+    assert dict(_row(conn)) == {**before, "earlier_destinations": None}
     conn.close()
 
 
@@ -869,6 +1035,24 @@ def test_a_dry_run_prints_what_would_be_sent_and_writes_and_sends_nothing(
     assert f"  delivery id: {read_send.delivery_id_for(DAY2, digest)}" in lines
     assert f"  bytes: {len(page.path.read_bytes())}" in lines
     assert f"  sha256: {digest}" in lines
+
+
+def test_a_dry_run_shows_the_destination_a_real_run_would_use(db, tmp_path, page, sender):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    before = list(db.iterdump())
+    options = {
+        "on": DAY2,
+        "out_dir": tmp_path / "out" / "reads",
+        "config": _config(sender, destination=CORRECTED),
+    }
+    [line] = [ln for ln in read_send.preview(db, **options) if "destination: " in ln]
+    assert line.startswith(f"  destination: {DESTINATION} (frozen; ")
+    assert "a real run refuses without --to-configured-destination" in line
+    lines = read_send.preview(db, **options, to_configured_destination=True)
+    assert f"  destination: {CORRECTED} (configured now; moved from {DESTINATION})" in lines
+    assert f"  delivery id: {_row(db)['delivery_id']}" in lines
+    assert list(db.iterdump()) == before and len(sender.calls()) == 1
 
 
 def test_a_dry_run_needs_the_destination_but_not_the_seam(db, tmp_path, page):
@@ -957,6 +1141,36 @@ def test_session_open_lists_unknown_and_pending_deliveries_without_content(
     assert "WARN read delivery" not in _session_block(tmp_path, roots)
 
 
+def test_session_open_lists_a_failed_read_with_its_command_until_it_is_sent(
+    db, tmp_path, roots, page, sender, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ic.TOKEN_ENV, "synthetic-token-value")
+    monkeypatch.setattr(ic, "fetch_contract_docs", lambda *a, **k: [])
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    db.execute("UPDATE read_deliveries SET read_date = '2025-01-01'")
+    block = _session_block(tmp_path, roots)
+    lines = [ln for ln in block.splitlines() if ln.startswith("WARN read delivery")]
+    row = db.execute("SELECT * FROM read_deliveries").fetchone()
+    assert lines == [
+        f"WARN read delivery 2025-01-01 {row['delivery_id']}: failed, last attempt"
+        f" {row['attempted_at']}; retry it with `hub read send --date 2025-01-01`"
+    ]
+    assert DESTINATION not in block and "synthetic refusal" not in block and "ZZHELD" not in block
+    db.execute("UPDATE read_deliveries SET read_date = '2026-03-05'")
+    sender.mode = "ok"
+    assert _send(db, tmp_path, _config(sender)).status == read_send.SENT
+    assert "WARN read delivery" not in _session_block(tmp_path, roots)
+
+
+def test_session_open_lists_a_failed_read_on_a_0013_store(tmp_path):
+    conn = _store_at_0013_with_a_failed_delivery(tmp_path / "old.db")
+    [line] = session_open._read_deliveries_section(conn)
+    assert line.endswith(f"retry it with {RETRY}")
+    conn.close()
+
+
 def test_session_open_says_nothing_about_deliveries_below_0013(tmp_path):
     conn = store.connect(tmp_path / "old.db")
     store.migrate(conn, [m for m in store.load_migrations() if m.version < 13])
@@ -1007,6 +1221,75 @@ def test_the_command_dry_run_and_settle(instance, sender, capsys, db):
     assert main(["read", "send", "settle", "2026-03-05", "--not-sent", "--by", "tester"]) == 0
     out = capsys.readouterr().out
     assert "settled as not-sent (was unknown; now failed)" in out
-    assert "nothing was sent" in out
+    assert "nothing was sent" in out and RETRY in out
     assert main(["read", "send", "settle", "2026-03-05", "--sent"]) == 1
     assert "only a pending or unknown delivery" in capsys.readouterr().err
+
+
+def test_a_run_for_one_date_never_sends_an_earlier_failed_read(
+    instance, sender, capsys, db, monkeypatch
+):
+    sender.mode = "fail"
+    assert main(["read", "send", "--date", "2026-03-05"]) == 1
+    assert RETRY in capsys.readouterr().err
+    earlier = tuple(_row(db))
+    # The next day has a page of its own.
+    today = date(2026, 3, 6)
+    data = b"# Read 2026-03-06\n\nA synthetic page.\n"
+    read_send.page_path(instance / "out" / "reads", today).write_bytes(data)
+    recorded = {"page": {"sha256": hashlib.sha256(data).hexdigest(), "findings": []}}
+    db.execute(
+        "INSERT INTO sweep_runs (name, sweep_date, coverage, activity, checks, observations,"
+        " evidence, first_run_at, last_run_at, read_inputs) VALUES ('sweep-2026-03-06',"
+        " '2026-03-06', 'complete', 'active', '[]', '{}', '{}', ?, ?, ?)",
+        ("2026-03-06T12:00:00Z", "2026-03-06T12:00:00Z", json.dumps(recorded)),
+    )
+    monkeypatch.setattr("hub.cli.pulse.today_utc", lambda: today)
+    sender.mode = "ok"
+    assert main(["read", "send"]) == 0
+    capsys.readouterr()
+    assert [c["text"] for c in sender.calls()[1:]] == [data.decode()]
+    assert tuple(_row(db)) == earlier, "today's run touched the earlier failed read"
+    assert main(["read", "send", "--date", "2026-03-05"]) == 0
+    assert _row(db)["status"] == read_send.SENT and len(sender.calls()) == 3
+
+
+@pytest.mark.parametrize("option", ["--dry-run", "--to-configured-destination"])
+@pytest.mark.parametrize("outcome", ["--sent", "--not-sent"])
+def test_settle_refuses_an_option_of_send_and_writes_nothing(
+    instance, sender, capsys, db, option, outcome
+):
+    sender.mode = "kill"
+    assert main(["read", "send", "--date", "2026-03-05"]) == 1
+    capsys.readouterr()
+    before = list(db.iterdump())
+    assert main(["read", "send", option, "settle", "2026-03-05", outcome, "--by", "tester"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        f"hub read send settle: {option} does not apply to settle; nothing was written"
+    ]
+    assert list(db.iterdump()) == before and _statuses(db) == ["queued"] * 5
+
+
+def test_the_command_moves_a_failed_read_to_the_configured_destination(
+    instance, sender, capsys, db, monkeypatch
+):
+    args = ["read", "send", "--date", "2026-03-05"]
+    sender.mode = "fail"
+    assert main(args) == 1
+    monkeypatch.setenv("HUB_READ_DESTINATION", CORRECTED)
+    sender.mode = "ok"
+    assert main(args) == 1
+    assert "--to-configured-destination" in capsys.readouterr().err
+    assert main([*args, "--to-configured-destination", "--dry-run"]) == 0
+    assert f"  destination: {CORRECTED} (configured now" in capsys.readouterr().out
+    assert _row(db)["destination"] == DESTINATION and len(sender.calls()) == 1
+    assert main([*args, "--to-configured-destination"]) == 0
+    out = capsys.readouterr().out
+    assert "moved to the configured destination" in out and "@" not in out
+    assert sender.calls()[-1]["recipient"] == CORRECTED
+    assert main([*args, "--to-configured-destination"]) == 1
+    err = capsys.readouterr().err
+    assert "is sent; only a failed delivery" in err and len(err.splitlines()) == 1
+    assert len(sender.calls()) == 2

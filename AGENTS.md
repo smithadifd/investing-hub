@@ -58,6 +58,7 @@ hub session-open           # print the session status block; always exits 0, rea
 hub sweep [--date D] [--dry-run] [--titles]  # coverage first, then findings; out/sweep/<date>.md
 hub read write [--date D] --model M [--dry-run]  # at most one read a day from sweep-<date>; out/reads/<date>.md
 hub read send [--date D] [--dry-run]  # send out/reads/<date>.md once through the instance's sender (HUB_READ_SEND_CMD)
+hub read send --date D --to-configured-destination [--dry-run]  # retry a failed read at the address configured now; refuses any other
 hub read send settle DATE --sent|--not-sent [--by NAME]  # record by hand whether a pending or unknown read arrived; sends nothing
 hub ic alert add|modify|remove ...            # IC alerts (thresholds, --inactive and remove need --yes)
 hub ic watchlist add-item|update-item|create ...  # watchlists and items
@@ -136,8 +137,8 @@ documents not revised for `--stale-days` (default `session_open.stale_days`
 in `config.yaml`, else 30), and one `WARN` line per problem. It warns when the cached pack is
 older than `session_open.pack_warn_hours` (default 24), aged from the older of its
 `generated_at` and `fetched_at`, and when `IC_PACK_TOKEN` is set in the session. It prints one
-`WARN read delivery` line (date and delivery id, no content) for each read delivery left
-`pending` or `unknown`, however old. It never writes
+`WARN read delivery` line (date, delivery id and the command to run; no content, address or
+sender error) for each read delivery left `pending`, `unknown` or `failed`, however old. It never writes
 anything and always exits 0. `.claude/settings.json` runs it as the `SessionStart` hook, so its
 output opens every session; the hook falls back to `python3 -m hub` and never fails the session
 if `hub` is absent. The hook does not pull the pack: it reports the age of the cached one. A
@@ -238,8 +239,8 @@ queues its findings, recording the page's sha256 and its findings in `read_input
 sent delivery marks them read). A rerun rewrites the same page and queues nothing twice; a sweep
 rerun while composing makes it refuse. `--dry-run` writes nothing.
 
-`hub read send` (`--db PATH`, `--date D` default today, `--dry-run`, `--out-dir DIR` default
-`out/reads`) sends a day's page once through a sender the instance names; the repository ships
+`hub read send` (`--db PATH`, `--date D` default today, `--dry-run`,
+`--to-configured-destination`, `--out-dir DIR` default `out/reads`) sends a day's page once through a sender the instance names; the repository ships
 none and schedules nothing. The seam is the command in `HUB_READ_SEND_CMD`, else
 `read.send_command` in `config.yaml`, run with `--file <path>` and no shell; unset refuses. One
 destination is required (`HUB_READ_DESTINATION`, else `read.destination`: one address, no list);
@@ -256,15 +257,27 @@ date, delivery id, sha256, destination, subject and the findings with the eviden
 was queued with. Every attempt hands over the frozen bytes, never a page composed again (a page
 changed since is noted). A delivery is `pending` (recorded before the hand-off), `sent` (a zero
 exit; its findings move from `queued` to `read` in the same transaction), `failed` (a non-zero
-exit or a sender that could not start; the next run retries the frozen bytes to the same
-destination) or `unknown` (a timeout, a signal, an interruption, or found still `pending` by a
+exit or a sender that could not start; `hub read send --date D` retries the frozen bytes to the
+same destination, and a run for one date never sends another date's read) or `unknown` (a timeout, a signal, an interruption, or found still `pending` by a
 later run; never handed over again by any command, and the store refuses it too). A late
 non-zero exit cannot make an unknown delivery retryable; only a person's settlement can.
 A sent read is a no-op on rerun (exit 0); failed and unknown exit 1; a quiet day exits 0 and
 sends nothing.
+The sender's exit contract: exit 0 only once the mail is accepted; exit non-zero only when it was
+certainly not accepted, because a failed read is handed over again; a sender that cannot tell must
+drop a duplicate by delivery id. A shell wrapper whose mailer is killed exits with a positive code
+and so counts as failed.
+A failed delivery whose frozen destination is not the configured one is refused, naming
+`--to-configured-destination`. With that option the retry goes to the destination configured now:
+in the update that claims the retry the row's `destination` changes and the earlier address is
+appended to `earlier_destinations` (migration 0014, a JSON array, oldest first, null when never
+moved); the bytes, subject and delivery id do not change. It refuses when there is no delivery or
+it is pending, sent or unknown, and changes nothing; the store refuses a destination change on any
+row that is not failed.
 `hub read send settle DATE --sent|--not-sent [--by NAME]` records what a person found for a
 pending or unknown delivery (`--sent` also marks its findings read; `--not-sent` makes it failed,
-so the next run retries), refuses any other status and sends nothing. `--dry-run` prints the
+so `hub read send --date DATE` retries it), refuses any other status, `--dry-run` and
+`--to-configured-destination`, and sends nothing. `hub read send --dry-run` prints the
 destination, subject, delivery id, size and sha256 and writes nothing. It never posts to Discord
 and never calls a model. Pointing the seam at a mailer and scheduling the send are operator
 steps outside this repository, and the first real send waits until the morning brief's inbox
@@ -273,7 +286,7 @@ rule that skips `[hub-read]` mail is live. Design: `docs/design/daily-read.md` "
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
 `hub db migrate`, `hub sweep` refuses one below 0012 (`--dry-run` reads either) and
-`hub read write` refuses one below 0012 and `hub read send` one below 0013;
+`hub read write` refuses one below 0012 and `hub read send` (and `settle`) one below 0014;
 `hub producers list` and `hub session-open` still work on it. Below 0011 a pull still pulls but
 skips the IC write check with one line naming `hub db migrate`, and `hub ic writes settle` refuses.
 
@@ -292,7 +305,7 @@ hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
 hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
 hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
-hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states and settle
+hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states, a move of destination and settle
 docs/design/     design pages (the daily read)
 hub/restore.py   backup restore check (integrity, tables, row counts)
 hub/migrations/  numbered SQL migrations (NNNN_name.sql), shipped as package data

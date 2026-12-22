@@ -24,6 +24,15 @@ A delivery is one row per read date in ``read_deliveries`` (migration 0013):
   (the store refuses it too). ``pending`` and ``unknown`` are listed by ``hub session-open`` until
   a person settles them with ``hub read send settle DATE --sent|--not-sent``, which changes only
   this record and sends nothing.
+- A failed delivery is retried by ``hub read send --date DATE``; a run for one date never sends
+  another date's read, and ``hub session-open`` lists every failed delivery with that command.
+- The destination is frozen too. ``--to-configured-destination`` moves a failed delivery (and no
+  other) to the address configured now, in the update that claims the retry; the bytes, subject
+  and delivery id stay, and the earlier address is appended to ``earlier_destinations``
+  (migration 0014).
+
+A sender must exit non-zero only when the mail was certainly not accepted, because a failed read
+is handed over again; one that cannot tell must drop a duplicate by delivery id.
 
 Nothing here posts to Discord or calls a model.
 """
@@ -47,8 +56,8 @@ import yaml
 
 from hub import ic, read, store
 
-# The schema version that carries read_deliveries (migration 0013).
-SEND_SCHEMA_VERSION = 13
+# The schema version that carries read_deliveries.earlier_destinations (migration 0014).
+SEND_SCHEMA_VERSION = 14
 
 SEND_CMD_ENV = "HUB_READ_SEND_CMD"
 DESTINATION_ENV = "HUB_READ_DESTINATION"
@@ -221,6 +230,25 @@ def delivery(conn: sqlite3.Connection, on: _date) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM read_deliveries WHERE read_date = ?", (on.isoformat(),)
     ).fetchone()
+
+
+def retry_command(on: _date | str) -> str:
+    """The command that hands a failed read over again; the date is always named."""
+    return f"hub read send --date {on}"
+
+
+def _require_movable(row: sqlite3.Row | None, on: _date) -> None:
+    """``--to-configured-destination`` acts on a failed delivery only; refuse anything else."""
+    if row is None:
+        raise SendError(
+            f"read {on}: no delivery is recorded, so there is none to move to the configured"
+            " destination; nothing was sent"
+        )
+    if row["status"] != FAILED:
+        raise SendError(
+            f"read {on}: delivery {row['delivery_id']} is {row['status']}; only a failed delivery"
+            " can be moved to the configured destination; nothing was sent"
+        )
 
 
 def _first_line(data: bytes) -> str:
@@ -409,15 +437,25 @@ def _txn(conn: sqlite3.Connection, work):
     return value
 
 
-def _claim_retry(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime | None) -> sqlite3.Row:
-    """failed -> pending, one more attempt, recorded before the hand-off."""
+def _claim_retry(
+    conn: sqlite3.Connection, row: sqlite3.Row, destination: str, now: datetime | None
+) -> sqlite3.Row:
+    """failed -> pending, one more attempt, recorded before the hand-off.
+
+    A destination other than the row's moves the delivery in the same update and keeps the earlier
+    address, so a claim lost to another run moves nothing.
+    """
+    earlier = row["earlier_destinations"]
+    if destination != row["destination"]:
+        earlier = json.dumps([*json.loads(earlier or "[]"), row["destination"]])
 
     def work() -> None:
         cur = conn.execute(
             "UPDATE read_deliveries SET status = 'pending', attempts = attempts + 1,"
-            " attempted_at = ?, finished_at = NULL, error = NULL"
+            " attempted_at = ?, finished_at = NULL, error = NULL,"
+            " destination = ?, earlier_destinations = ?"
             " WHERE id = ? AND status = 'failed' AND attempts = ?",
-            (_stamp(now), row["id"], row["attempts"]),
+            (_stamp(now), destination, earlier, row["id"], row["attempts"]),
         )
         if cur.rowcount != 1:
             raise SendError(
@@ -584,8 +622,8 @@ def _hand_off(
         )
     elif status == FAILED:
         line = (
-            f"read {on} not sent: {error}; delivery {delivery_id} is failed and the next run"
-            " sends the same frozen bytes"
+            f"read {on} not sent: {error}; delivery {delivery_id} is failed:"
+            f" `{retry_command(on)}` sends the same frozen bytes again"
         )
     else:
         line = (
@@ -607,8 +645,13 @@ def send(
     environ=None,
     timeout_s: float = DEFAULT_SEND_TIMEOUT_S,
     now: datetime | None = None,
+    to_configured_destination: bool = False,
 ) -> Result:
-    """Send the read of ``on`` once. See the module docstring for the states."""
+    """Send the read of ``on`` once. See the module docstring for the states.
+
+    ``to_configured_destination`` retries a failed delivery at the destination configured now and
+    refuses anything else before any state changes.
+    """
     environ = os.environ if environ is None else environ
     _require_schema(conn)
     if conn.in_transaction:
@@ -617,6 +660,8 @@ def send(
     command = check_command(config.command)
     subject = subject_for(config, on)
     row = delivery(conn, on)
+    if to_configured_destination:
+        _require_movable(row, on)
     notes: list[str] = []
     if row is None:
         page = recorded_page(conn, on, out_dir)
@@ -652,24 +697,40 @@ def send(
             row["delivery_id"],
         )
     else:
-        if row["destination"] != destination:
+        moving = row["destination"] != destination
+        if moving and not to_configured_destination:
             raise SendError(
                 f"read {on}: delivery {row['delivery_id']} was frozen for another destination"
-                " than the one configured now; nothing was sent"
+                " than the one configured now; nothing was sent (to send it to the configured"
+                f" one: `{retry_command(on)} --to-configured-destination`)"
             )
         notes = _page_drift(row, out_dir, on)
         _check_frozen(row)
-        row = _claim_retry(conn, row, now)
+        row = _claim_retry(conn, row, destination, now)
+        if moving:
+            notes.append(
+                f"note: delivery {row['delivery_id']} moved to the configured destination; the"
+                " earlier one is kept on its record"
+            )
     return _hand_off(conn, row, command, environ, timeout_s, now, notes)
 
 
-def preview(conn: sqlite3.Connection, *, on: _date, out_dir: Path, config: SendConfig) -> list[str]:
+def preview(
+    conn: sqlite3.Connection,
+    *,
+    on: _date,
+    out_dir: Path,
+    config: SendConfig,
+    to_configured_destination: bool = False,
+) -> list[str]:
     """What a real run would send, read-only: nothing is frozen, written or sent."""
     _require_schema(conn)
     destination = check_destination(config.destination)
     subject = subject_for(config, on)
     sender = config.command or f"unset ({SEND_CMD_ENV}); a real run refuses"
     row = delivery(conn, on)
+    if to_configured_destination:
+        _require_movable(row, on)
     if row is None:
         page = recorded_page(conn, on, out_dir)
         if page is None:
@@ -677,9 +738,13 @@ def preview(conn: sqlite3.Connection, *, on: _date, out_dir: Path, config: SendC
         delivery_id, size, digest = delivery_id_for(on, page.sha256), len(page.data), page.sha256
         state = "not frozen yet: a real run freezes these bytes and sends them once"
     else:
-        if row["destination"] != destination:
+        if row["destination"] != destination and to_configured_destination:
+            destination = f"{destination} (configured now; moved from {row['destination']})"
+        elif row["destination"] != destination:
+            hint = " without --to-configured-destination" if row["status"] == FAILED else ""
             destination = (
-                f"{row['destination']} (frozen; the configured one differs: a real run refuses)"
+                f"{row['destination']} (frozen; the configured one differs: a real run refuses"
+                f"{hint})"
             )
         else:
             destination = row["destination"]
@@ -709,8 +774,8 @@ def settle(
     """Record a person's finding that a pending or unknown delivery did or did not arrive.
 
     Only the local record changes: ``--sent`` makes it sent and moves its findings to read,
-    ``--not-sent`` makes it failed so the next run retries the frozen bytes. Any other status is
-    refused. Returns the row as it was before, and the findings moved.
+    ``--not-sent`` makes it failed, so ``hub read send --date DATE`` can send the frozen bytes
+    again. Any other status is refused. Returns the row as it was before, and the findings moved.
     """
     if outcome not in SETTLED_STATUS:
         raise SendError(f"settle needs --sent or --not-sent (got {outcome!r})")
