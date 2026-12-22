@@ -247,7 +247,7 @@ destination is required (`HUB_READ_DESTINATION`, else `read.destination`: one ad
 without it the command refuses before anything is frozen or sent. The command sets
 `HUB_LETTER_SUBJECT` (`read.subject_label`, default `Daily read`, then `read.subject_tag`,
 default `[hub-read]`, then the date: nothing from the read), `HUB_LETTER_RECIPIENT` (the
-destination) and `HUB_READ_DELIVERY_ID` (stable per read, so a sender can drop a duplicate) over
+destination) and `HUB_READ_DELIVERY_ID` (stable per read, so a sender can drop a duplicate: the same id and the same recipient) over
 anything inherited, and withholds the IC tokens. To mail the read, point the seam at a script
 that mails the file; any other destination (Readwise, for one) is another command on the same
 seam, chosen in the instance. The first send freezes the page: only a page whose sha256 is the
@@ -265,7 +265,9 @@ A sent read is a no-op on rerun (exit 0); failed and unknown exit 1; a quiet day
 sends nothing.
 The sender's exit contract: exit 0 only once the mail is accepted; exit non-zero only when it was
 certainly not accepted, because a failed read is handed over again; a sender that cannot tell must
-drop a duplicate by delivery id. A shell wrapper whose mailer is killed exits with a positive code
+drop a duplicate, which is the same delivery id and the same recipient (`HUB_LETTER_RECIPIENT`):
+a read moved to a corrected address keeps its delivery id, so matching on the id alone would drop
+it and the hub would record it as sent. A shell wrapper whose mailer is killed exits with a positive code
 and so counts as failed.
 A failed delivery whose frozen destination is not the configured one is refused, naming
 `--to-configured-destination`. With that option the retry goes to the destination configured now:

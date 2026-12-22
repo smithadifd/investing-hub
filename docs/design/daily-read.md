@@ -188,7 +188,9 @@ calls a model.
   a conflict; only a person's settlement can make it retryable.
 - The sender's exit contract. Exit 0 only once the mail is accepted. Exit non-zero only when it
   was certainly not accepted, because a failed read is handed over again. A sender that cannot
-  tell must drop a duplicate by delivery id. The hub sees only the exit of the command it started:
+  tell must drop a duplicate: the same delivery id and the same recipient
+  (`HUB_LETTER_RECIPIENT`). A read moved to a corrected address keeps its delivery id, so matching
+  on the id alone would drop it and the hub would record it as sent. The hub sees only the exit of the command it started:
   a shell wrapper whose mailer is killed exits with a positive code and so counts as failed, not
   unknown.
 - Moving a failed delivery. A retry whose frozen destination is not the configured one refuses and
@@ -199,6 +201,9 @@ calls a model.
   the two addresses are already equal it is an ordinary retry. With no delivery, or a pending,
   sent or unknown one, it refuses and changes nothing (a pending one is not marked unknown); a
   trigger refuses a change of destination on any row that is not failed.
+- Known limits. A wrong address that the mailer accepts is recorded `sent`, so that read cannot be
+  moved. A failed read whose frozen file is missing or changed cannot be sent, so it stays listed
+  at session open.
 - Unknown is never handed over again by any command, and the store refuses it too: a trigger
   allows `pending` only from `failed` and never lets `sent` change. `hub session-open` lists
   every `pending`, `unknown` or `failed` delivery, however old, with its date, delivery id and

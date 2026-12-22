@@ -4,7 +4,8 @@ The repository ships no sender. The seam is a command the instance names (``HUB_
 else ``read.send_command`` in config.yaml). It is run with ``--file <frozen page>``, no shell, and
 three variables this command sets over anything inherited: ``HUB_LETTER_SUBJECT`` (the configured
 label, the tag and the date, nothing from the read), ``HUB_LETTER_RECIPIENT`` (the one configured
-destination) and ``HUB_READ_DELIVERY_ID`` (stable per read, so a sender can drop a duplicate).
+destination) and ``HUB_READ_DELIVERY_ID`` (stable per read, so a sender can drop a duplicate:
+the same delivery id and the same recipient).
 Mail, Readwise or anything else is another command on the same seam, chosen in the instance.
 
 A delivery is one row per read date in ``read_deliveries`` (migration 0013):
@@ -32,7 +33,9 @@ A delivery is one row per read date in ``read_deliveries`` (migration 0013):
   (migration 0014).
 
 A sender must exit non-zero only when the mail was certainly not accepted, because a failed read
-is handed over again; one that cannot tell must drop a duplicate by delivery id.
+is handed over again; one that cannot tell must drop a duplicate, which is the same delivery id
+and the same recipient. A read moved to a corrected address keeps its delivery id, so matching on
+the id alone would drop it and the hub would record it as sent.
 
 Nothing here posts to Discord or calls a model.
 """

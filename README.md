@@ -118,8 +118,9 @@ The exit code is a contract, because a failed read is handed over again:
 
 - Exit 0 only once the mail is accepted.
 - Exit non-zero only when the mail was certainly not accepted.
-- A sender that cannot tell must drop a duplicate by delivery id (`HUB_READ_DELIVERY_ID`), so a
-  second hand-over of the same read sends nothing.
+- A sender that cannot tell must drop a duplicate: the same delivery id (`HUB_READ_DELIVERY_ID`)
+  and the same recipient (`HUB_LETTER_RECIPIENT`). A read moved to a corrected address keeps its
+  delivery id, so matching on the id alone would drop it and the hub would record it as sent.
 
 A shell wrapper whose mailer is killed exits with a positive code (137, say), so the hub counts
 that read as failed even if the mail went out. The hub sees a signal, and records unknown, only
