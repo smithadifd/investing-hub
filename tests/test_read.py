@@ -681,6 +681,32 @@ def test_a_sweep_rerun_while_the_read_is_composed_makes_it_refuse(db, tmp_path, 
     assert not (tmp_path / "out").exists()
 
 
+def test_a_finding_closed_while_the_read_is_composed_makes_it_refuse(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    page = _read(db, tmp_path).path
+    first = page.read_text(encoding="utf-8")
+
+    def dismiss(prompt):
+        row = db.execute("SELECT id FROM findings WHERE kind = 'theme_vs_thesis'").fetchone()
+        store.set_finding_status(db, row["id"], "dismissed")
+        return _answer(prompt)
+
+    with pytest.raises(read.ReadError, match="a finding's status changed while the read was"):
+        _read(db, tmp_path, drafter=Stub(dismiss))
+    assert page.read_text(encoding="utf-8") == first
+    assert {r["status"] for r in _read_rows(db)} == {"queued", "dismissed"}
+
+
+def test_the_read_owns_its_transaction(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    db.execute("BEGIN")
+    try:
+        with pytest.raises(read.ReadError, match="owns its transaction"):
+            _read(db, tmp_path)
+    finally:
+        db.execute("ROLLBACK")
+
+
 def test_a_stop_after_the_commit_is_repaired_by_the_rerun(db, tmp_path, roots, monkeypatch):
     _two_days(db, tmp_path, roots, move=True)
 
