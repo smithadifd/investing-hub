@@ -14,6 +14,7 @@ from hub import (
     custodian,
     ic,
     ic_cli,
+    ic_visibility,
     importer,
     letter,
     observations,
@@ -214,11 +215,35 @@ def _fresh_cache(max_age: float, conn: sqlite3.Connection | None = None) -> time
     return age
 
 
+def _check_writes(conn: sqlite3.Connection, db: Path, pack: dict) -> str:
+    """Check recent IC writes against the pack just pulled. One line; never fails the pull."""
+    try:
+        if store.schema_version(conn) < ic_visibility.SCHEMA:
+            return (
+                f"IC write check skipped: the store at {db} is below migration"
+                f" {ic_visibility.SCHEMA:04d} (run `hub db migrate`)"
+            )
+        return ic_visibility.check_pack(conn, pack).line()
+    except (ic_visibility.VisibilityError, sqlite3.Error) as exc:
+        return f"WARN IC write check failed: {exc}"
+
+
+def _check_writes_at(db: Path, pack: dict) -> str:
+    if not db.is_file():
+        return f"IC write check skipped: no store at {db} (run `hub db init`)"
+    try:
+        conn = store.connect(db)
+    except (sqlite3.Error, OSError) as exc:
+        return f"WARN IC write check failed: cannot open {db}: {exc}"
+    try:
+        return _check_writes(conn, db, pack)
+    finally:
+        conn.close()
+
+
 def cmd_ic_pull(args: argparse.Namespace) -> int:
     if args.scheduled:
         return _scheduled_pull(args)
-    if args.db is not None:
-        return _fail("ic pull", "--db applies only with --scheduled")
     if args.max_age is not None:
         age = _fresh_cache(args.max_age)
         if age is not None:
@@ -229,10 +254,13 @@ def cmd_ic_pull(args: argparse.Namespace) -> int:
             return 0
     try:
         token = ic.read_token()
-        meta = ic.pull_pack(ic.load_base_url(), token)
+        pack = ic.fetch_context_pack(ic.load_base_url(), token)
+        meta = ic.store_cached_pack(pack)
     except ic.IcError as exc:
         return _ic_fail("ic pull", exc)
     print(_stored_line(meta))
+    db = store.DEFAULT_DB_PATH if args.db is None else args.db
+    print(f"hub ic pull: {_check_writes_at(db, pack)}")
     return 0
 
 
@@ -248,7 +276,8 @@ def _scheduled_pull(args: argparse.Namespace) -> int:
     Order: refuse a write token in the environment, read the pack token, open the store, ask
     IC whether the token can write (refuse unless IC says it lacks the scope), honour
     ``--max-age``, fetch the pack, commit its observations, then publish the cache under
-    a second store writer lock. A retry repairs publication without repeating changes.
+    a second store writer lock, and last check recent IC writes against the pack. A retry
+    repairs publication without repeating changes.
     """
     if os.environ.get(ic.TOKEN_ENV, "").strip():
         return _scheduled_fail(
@@ -299,6 +328,8 @@ def _scheduled_pull_with(args: argparse.Namespace, token, conn: sqlite3.Connecti
     )
     print(_stored_line(written[0]))
     print(f"hub ic pull: {observations.summary(recorded)}")
+    db = store.DEFAULT_DB_PATH if args.db is None else args.db
+    print(f"hub ic pull: {_check_writes(conn, db, pack)}")
     return 0
 
 
@@ -1306,7 +1337,8 @@ def _ic_pull_args(parser: argparse.ArgumentParser) -> None:
         "--db",
         type=Path,
         default=None,
-        help=f"database file for --scheduled (default: {store.DEFAULT_DB_PATH})",
+        help="the store whose recent IC writes are checked against the pulled pack, and which"
+        f" --scheduled records observations in (default: {store.DEFAULT_DB_PATH})",
     )
 
 

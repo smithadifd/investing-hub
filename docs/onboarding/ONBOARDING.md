@@ -143,6 +143,8 @@ Most frameworks here are reusable defaults — confirm and keep. Personalize:
   notifications, retrieval transport) and the source-of-truth notes. (No `{{SCHEMA_VERSION}}` to
   set — the contract docs served by that endpoint are the single source of the version.)
 - Upload the two contract docs from that endpoint to the advisor verbatim.
+- Keep the `ic-gaps` habit in `PROJECT_INSTRUCTIONS.md` (Document Management): a dated line for
+  each thing the app could not give or do.
 
 ---
 

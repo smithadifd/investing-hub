@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.7",
+  "advisor_actions_version": "1.6",
+  "generated_at": "2026-03-02T14:00:00Z",
+  "positions": [
+    {"symbol": "ZZHELD", "account": null, "quantity": "1"}
+  ],
+  "active_alerts": [
+    {
+      "name": "AAA below 10",
+      "symbol": "AAA",
+      "condition_type": "below",
+      "threshold_value": "10.00",
+      "comparison_period": null,
+      "last_checked_value": "10.50",
+      "last_checked_at": "2026-03-02T13:50:00Z",
+      "distance_percent": "5.00",
+      "status": "armed",
+      "last_triggered_at": null,
+      "notes": null
+    },
+    {
+      "name": "BBB below 5",
+      "symbol": "BBB",
+      "condition_type": "below",
+      "threshold_value": "5.00",
+      "comparison_period": null,
+      "last_checked_value": "5.50",
+      "last_checked_at": "2026-03-02T13:50:00Z",
+      "distance_percent": "9.00",
+      "status": "armed",
+      "last_triggered_at": null,
+      "notes": null
+    }
+  ],
+  "recent_triggers": [],
+  "watchlist_targets": [
+    {
+      "symbol": "AAA",
+      "watchlist": "Theme One",
+      "target_price": "12",
+      "latest_close": "9.50",
+      "percent_to_target": "26.32",
+      "entry_zones": [
+        {"tier": "starter", "low": "8", "high": "9", "status": "above", "distance_percent": null}
+      ],
+      "thesis": "old thesis"
+    },
+    {
+      "symbol": "BBB",
+      "watchlist": "Theme Two",
+      "target_price": "7",
+      "latest_close": "5.50",
+      "percent_to_target": "27.27",
+      "entry_zones": [],
+      "thesis": null
+    }
+  ],
+  "upcoming_events": [],
+  "triggers": [
+    {
+      "name": "Synthetic order",
+      "rule": "IF synthetic rung fills",
+      "action": "add a starter",
+      "tier": null,
+      "status": "active",
+      "signal": "approaching",
+      "executed_at": null
+    }
+  ],
+  "unsupported_features": []
+}

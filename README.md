@@ -26,7 +26,8 @@ hub --help
 |---|---|
 | `hub db init` / `migrate` / `backup` / `restore-check` | Local database lifecycle and backups (`restore-check` defaults to the newest backup) |
 | `hub import claude-export` | Import a claude.ai export as document revisions |
-| `hub ic pull` / `docs` / `show` | Read the Investing Companion context pack and contract docs |
+| `hub ic pull` / `docs` / `show` | Read the Investing Companion context pack and contract docs; a pull also checks whether the pack shows recent IC writes |
+| `hub ic writes` / `writes settle` / `revert` | The log of writes made to Investing Companion with each one's pack state; settle a pending or unknown write by hand (sends nothing); undo one write |
 | `scripts/hub-session.sh` | Start Claude Code with `MASSIVE_API_KEY` and `IC_API_TOKEN` resolved from `.env.local` (needs `OP_CONNECT_HOST`) |
 | `hub doc list` / `show` / `revise` | List documents, print any revision of one, and append a session revision (`revise` needs `--source-ref`; a new slug needs `--kind`) |
 | `hub custodian import` / `list` | Import a custodian positions or transactions CSV as one snapshot (dry run by default; `--apply` writes) and list the snapshots |

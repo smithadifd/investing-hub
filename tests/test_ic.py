@@ -396,7 +396,10 @@ def test_pull_stores_pack_and_meta(env, fake_ic, capsys):
 
     out = capsys.readouterr()
     assert out.err == ""
-    assert out.out.count("\n") == 1
+    assert out.out.count("\n") == 2
+    assert out.out.splitlines()[1] == (
+        "hub ic pull: IC write check skipped: no store at data/hub.db (run `hub db init`)"
+    )
     assert "schema 1.7" in out.out and "advisor-actions 1.4" in out.out
     assert MARKER_SYMBOL not in out.out and MARKER_VALUE not in out.out
     assert TOKEN not in out.out
@@ -1386,10 +1389,13 @@ def test_interactive_max_age_skips_a_fresh_cache(env, fake_ic, capsys):
     assert _paths(fake_ic) == [ic.CONTEXT_PACK_PATH, ic.CONTEXT_PACK_PATH]
 
 
-def test_interactive_pull_refuses_db_without_scheduled(env, fake_ic, capsys):
-    assert main(["ic", "pull", "--db", "data/hub.db"]) == 1
-    assert "--db applies only with --scheduled" in capsys.readouterr().err
-    assert fake_ic.requests == []
+def test_interactive_pull_takes_db_for_the_write_check_and_never_creates_it(env, fake_ic, capsys):
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=SYNTHETIC_PACK)
+    assert main(["ic", "pull", "--db", "elsewhere/hub.db"]) == 0
+    out = capsys.readouterr().out
+    assert "IC write check skipped: no store at elsewhere/hub.db (run `hub db init`)" in out
+    assert not (env / "elsewhere").exists()
+    assert _paths(fake_ic) == [ic.CONTEXT_PACK_PATH]
 
 
 @pytest.mark.parametrize("value", ["-1", "soon", "nan", "inf"])

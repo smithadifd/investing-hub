@@ -72,7 +72,7 @@ Adjust the right-hand notes to your setup.*
 | What do we actually hold? | **`HOLDINGS.md`** | Human-maintained, custodian-confirmed — the portfolio record `{{UNTIL_TRADE_LOG_BACKFILLED}}` |
 | Live prices, alerts, zones, triggers, events, receipts | **Context pack** | ≤ pull each session, *after* the freshness/completeness checks |
 | Which positions are *logged in the app* | Pack `positions` | `{{PARTIAL_SEED_OR_FULL}}` — see guardrail |
-| Alert↔trigger linkages | **A direct read from the app (the cached pack's `triggers` rows, or the app UI)** | The pack may list alerts and triggers separately; don't infer linkage from it |
+| Alert↔trigger linkages | **A direct read from the app (its `GET /triggers/{id}`, or the app UI)** | Pack 1.7's `triggers` rows carry no alert links (name, rule, action, tier, status, signal and executed time only), so the pack cannot answer this; pack 1.8 adds row ids, and links count only once its `handoff-schema.md` lists them. Don't infer linkage from the pack |
 | Thesis reasoning, invalidation, entry rationale | **`ACTIVE_THESES.md` / `WATCHLIST.md`** | Their embedded price snapshots are stale-by-design — ignore them for live levels |
 | What the app can / can't do | Pack `unsupported_features` | Not this doc, not the contract docs |
 
@@ -94,8 +94,13 @@ until the trade log is fully backfilled.
    and pass `--yes` for `trade log` and for deactivating or removing an alert only after the
    operator confirms in chat. For anything touching alert↔trigger links, confirm the link map
    against the app first.
-4. **Receipts close the loop** — they surface in the next pack's `recent_handoffs`; no need to
-   ask what happened.
+4. **Receipts record the request, not the result.** In pack 1.7 `recent_handoffs` carries only
+   a summary and three counts for the last five receipts, so it cannot show what a write
+   changed. The hub checks that instead: after each `hub ic pull` it marks every recent write
+   `visible`, `not-visible-yet`, `mismatch` or `not-checkable` against the pack (by name on pack
+   1.7, by id once the pack carries ids in 1.8), and `hub session-open` and `hub ic writes` show
+   the state. A write left `pending` or `unknown` stays listed until someone checks the app and
+   runs `hub ic writes settle ID --applied|--not-applied`; it is never retried.
 
 ### Retrieval transport
 `{{RETRIEVAL_TRANSPORT}}` — *how the pack gets from the app to the advisor in your setup (e.g.,

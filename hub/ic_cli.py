@@ -255,6 +255,35 @@ def _revert_args(p: argparse.ArgumentParser) -> None:
 def _writes_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--db", type=Path, default=store.DEFAULT_DB_PATH)
     p.add_argument("--limit", type=int, default=20, metavar="N")
+    verbs = p.add_subparsers(dest="writes_verb", metavar="settle")
+    settle = verbs.add_parser(
+        "settle",
+        help="record by hand whether a pending or unknown write took effect in IC (check IC"
+        " first); changes only the local log and sends nothing",
+    )
+    settle.add_argument("id", type=int, help="ic_writes id (see `hub ic writes`)")
+    outcome = settle.add_mutually_exclusive_group(required=True)
+    outcome.add_argument(
+        "--applied",
+        dest="outcome",
+        action="store_const",
+        const="applied",
+        help="IC shows the change: the row becomes applied",
+    )
+    outcome.add_argument(
+        "--not-applied",
+        dest="outcome",
+        action="store_const",
+        const="not-applied",
+        help="IC does not show the change: the row becomes failed",
+    )
+    settle.add_argument("--by", metavar="NAME", help="who checked IC (default: the login name)")
+    settle.add_argument(
+        "--db",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help=f"database holding the ic_writes log (default: {store.DEFAULT_DB_PATH})",
+    )
 
 
 def cmd_ic_alert_add(args: argparse.Namespace) -> int:
@@ -322,6 +351,8 @@ def cmd_ic_revert(args: argparse.Namespace) -> int:
 
 
 def cmd_ic_writes(args: argparse.Namespace) -> int:
+    if getattr(args, "writes_verb", None) == "settle":
+        return w.run_settle(args)
     return w.run_writes(args)
 
 
@@ -342,7 +373,10 @@ COMMANDS: dict[str, tuple[str, Handler]] = {
     "trigger retire": ("retire a standing order", cmd_ic_trigger_retire),
     "lesson add": ("record a trade lesson", cmd_ic_lesson_add),
     "ratio add": ("add a ratio", cmd_ic_ratio_add),
-    "writes": ("list recent writes made to IC", cmd_ic_writes),
+    "writes": (
+        "list recent writes made to IC; `writes settle` records a hand-checked outcome",
+        cmd_ic_writes,
+    ),
     "revert": ("undo one logged IC write", cmd_ic_revert),
 }
 
