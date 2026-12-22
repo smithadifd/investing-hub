@@ -629,7 +629,10 @@ def test_migration_moves_proposed_beats_to_the_baseline_and_maps_legacy_findings
         "INSERT INTO beats_proposals (proposal, rationale, status) VALUES ('Synthetic', NULL,"
         " 'proposed')"
     )
-    assert store.migrate(conn) == ["0008_findings_lifecycle.sql"]
+    assert store.migrate(conn) == [
+        "0008_findings_lifecycle.sql",
+        "0009_pack_observations.sql",
+    ]
     statuses = [r[0] for r in conn.execute("SELECT status FROM findings ORDER BY id")]
     assert statuses == ["new", "expired", "new", "expired", "settled"]
     keys = [tuple(r) for r in conn.execute("SELECT subject_key, source_identity FROM findings")]

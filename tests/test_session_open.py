@@ -50,13 +50,14 @@ def _tree(root: Path) -> dict[str, str]:
 def env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv(ic.TOKEN_ENV, TOKEN)
+    monkeypatch.delenv(ic.PACK_TOKEN_ENV, raising=False)
     monkeypatch.setenv(ic.BASE_URL_ENV, "http://ic.invalid:8000")
     conn = store.connect(tmp_path / "data" / "hub.db")
     store.migrate(conn)
     conn.close()
     meta = {
         "fetched_at": _iso(timedelta(hours=5)),
-        "generated_at": "2026-01-02T03:04:05Z",
+        "generated_at": _iso(timedelta(hours=5, minutes=1)),
         "schema_version": "1.7",
         "advisor_actions_version": "1.4",
     }
@@ -443,3 +444,60 @@ def test_no_wal_store_is_read_for_a_path_with_space_hash_and_question_mark(env, 
     assert not db.with_name(db.name + "-wal").exists()
     out = _run(capsys, "--db", str(db))
     assert "Odd path plain brief" in out
+
+
+# --- pack staleness and the scheduled token ------------------------------------------------
+
+
+def _set_meta(root, **stamps):
+    meta_path = root / "data" / "ic" / "pack-meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta.update(stamps)
+    meta_path.write_text(json.dumps(meta))
+
+
+def test_pack_older_than_a_day_warns_by_default(env, capsys):
+    _set_meta(env, fetched_at=_iso(timedelta(hours=25)), generated_at=_iso(timedelta(hours=25)))
+    out = _run(capsys)
+    warns = [ln for ln in out.splitlines() if ln.startswith("WARN pack: older than")]
+    assert warns == ["WARN pack: older than 24h (age 1d 1h); run `hub ic pull`"]
+
+
+def test_pack_just_under_a_day_does_not_warn(env, capsys):
+    _set_meta(env, fetched_at=_iso(timedelta(hours=23)), generated_at=_iso(timedelta(hours=23)))
+    assert "WARN pack" not in _run(capsys)
+
+
+def test_an_old_generated_at_warns_even_when_fetched_recently(env, capsys):
+    _set_meta(env, generated_at=_iso(timedelta(hours=30)))
+    assert "WARN pack: older than 24h" in _run(capsys)
+
+
+def test_pack_warn_hours_from_config(env, capsys):
+    (env / "config.yaml").write_text("session_open:\n  pack_warn_hours: 4\n")
+    assert "WARN pack: older than 4h (age 5h" in _run(capsys)
+
+
+@pytest.mark.parametrize("value", ["0", "-3", "true", "'6'", "1e9"])
+def test_unusable_pack_warn_hours_falls_back_with_a_warning(env, capsys, value):
+    (env / "config.yaml").write_text(f"session_open:\n  pack_warn_hours: {value}\n")
+    out = _run(capsys)
+    assert "pack_warn_hours" in out and "using 24" in out
+    assert "WARN pack: older than" not in out
+
+
+def test_pack_age_unknown_warns(env, capsys):
+    meta_path = env / "data" / "ic" / "pack-meta.json"
+    meta = json.loads(meta_path.read_text())
+    del meta["generated_at"]
+    meta_path.write_text(json.dumps(meta))
+    assert "WARN pack: age unknown" in _run(capsys)
+
+
+def test_scheduled_token_in_the_session_warns_and_is_redacted(env, capsys, monkeypatch):
+    pack_token = "ict_SYNTHETIC0pack0read0only0000"
+    monkeypatch.setenv(ic.PACK_TOKEN_ENV, pack_token)
+    _set_meta(env, generated_at=f"leak-{pack_token}")
+    out = _run(capsys)
+    assert f"WARN env: {ic.PACK_TOKEN_ENV} is set in this session" in out
+    assert pack_token not in out

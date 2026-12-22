@@ -104,9 +104,13 @@ model, such as off-book assets and account metadata.
 
 ## Interaction flows
 
-- **A. Session open.** A SessionStart hook pulls the pack, runs freshness and completeness checks
-  and a contract-version check, then lists pending briefs, recent IC writes (last 24h) and stale documents. It also prints
-  a `now:` line (local weekday, date, time and zone) so the session can state the time first.
+- **A. Session open.** A SessionStart hook runs `hub session-open`. It does not pull the pack: it
+  reports the cached pack's age and versions (warning when it is older than
+  `session_open.pack_warn_hours`, default 24h), runs a contract-version check, then lists pending
+  briefs, recent IC writes (last 24h) and stale documents. It also prints a `now:` line (local
+  weekday, date, time and zone) so the session can state the time first. A fresh pack comes from
+  `hub ic pull` in the session, or from a daily `hub ic pull --scheduled` job that holds a
+  `pack:read` token only and records per-item observations for the sweep.
 - **B. Sweep → ask → session.** The sweep scores, a finding crosses the threshold, a brief is
   drafted and the ask is pitched. On Yes, the seat launcher opens a workspace. If the operator is
   away, the brief waits.
@@ -336,6 +340,9 @@ directly it would have changed the session that raised it.
     that; decide whether `hub ic` should check a level against the latest quote before sending.
   - The write token sits in the instance's `.env.local`, which the session launcher resolves. Keep
     it out of unattended jobs (the planned sweep and pulse should hold a `pack:read` token only).
+    `hub ic pull --scheduled` enforces this for the pack pull: it reads `IC_PACK_TOKEN`, refuses
+    when `IC_API_TOKEN` is in its environment, and refuses unless IC confirms the token lacks
+    `advisor:write`. Minting that token and loading the daily job are the owner's steps.
   - Whether a batch of related level changes can share one confirmation instead of one per write.
 
 ### I10. Living-desk archive: carry forward the merit gate (raised 2026-10-05)

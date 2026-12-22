@@ -114,6 +114,7 @@ def test_migrations_apply_in_order_and_keep_existing_handoffs(tmp_path):
         "0006_ic_writes.sql",
         "0007_handoffs_retired.sql",
         "0008_findings_lifecycle.sql",
+        "0009_pack_observations.sql",
     ]
     assert conn.execute("SELECT body FROM handoffs").fetchall()[0]["body"] == "kept row"
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(ic_writes)")]

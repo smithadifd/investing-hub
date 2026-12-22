@@ -1,8 +1,10 @@
 """Client for the Investing Companion (IC) API: the pack read path and the advisor write path.
 
-The token comes from the ``IC_API_TOKEN`` environment variable at call time. It is never
-logged, never written to disk and never placed in an exception message: every error that
-leaves this module passes through :func:`redact` first and carries no chained exception.
+The token comes from the ``IC_API_TOKEN`` environment variable at call time (the scheduled
+pull reads ``IC_PACK_TOKEN`` instead, and only after IC has confirmed that token cannot write;
+see :func:`check_read_only_token`). It is never logged, never written to disk and never
+placed in an exception message: every error that leaves this module passes through
+:func:`redact` first and carries no chained exception.
 Requests go straight to IC: environment and system proxies are ignored and redirects are
 refused, so the bearer token is only ever sent to the configured base URL.
 """
@@ -19,13 +21,15 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 TOKEN_ENV = "IC_API_TOKEN"
+# The scheduled pull's token: pack:read only. Never IC_API_TOKEN, which can write.
+PACK_TOKEN_ENV = "IC_PACK_TOKEN"
 BASE_URL_ENV = "HUB_IC_BASE_URL"
 CONFIG_FILE = Path("config.yaml")
 PACK_DIR = Path("data") / "ic"
@@ -33,6 +37,10 @@ PACK_FILE = "pack-latest.json"
 META_FILE = "pack-meta.json"
 CONTEXT_PACK_PATH = "/api/v1/export/context-pack"
 CONTRACT_DOCS_PATH = "/api/v1/export/contract-docs"
+# A read that IC allows an API token only with the advisor:write scope.
+SCOPE_PROBE_PATH = "/api/v1/alerts"
+# IC's exact refusal for a known, active token that lacks the route's scope.
+MISSING_SCOPE_DETAIL = "API token lacks the required scope"
 TIMEOUT_SECONDS = 15.0
 REDACTED = "ict_...<redacted>"
 # Belt and braces: anything shaped like an IC token is redacted even if it is not ours.
@@ -55,6 +63,8 @@ class IcError(Exception):
     status: int | None = None
     # True when the request provably never reached IC (connection refused, DNS failure)
     not_sent: bool = False
+    # IC's ``detail`` string as sent with an HTTP error (redacted, otherwise exact), else None
+    detail: str | None = None
 
 
 def _clean_errors[**P, R](func: Callable[P, R]) -> Callable[P, R]:
@@ -73,12 +83,16 @@ def _clean_errors[**P, R](func: Callable[P, R]) -> Callable[P, R]:
 
 
 class _Token:
-    """Holds the token so a stray ``repr`` or ``str`` never shows its value."""
+    """Holds the token so a stray ``repr`` or ``str`` never shows its value.
 
-    __slots__ = ("_value",)
+    ``env`` names the variable it came from, so error lines point at the right one.
+    """
 
-    def __init__(self, value: str) -> None:
+    __slots__ = ("_value", "env")
+
+    def __init__(self, value: str, env: str = TOKEN_ENV) -> None:
         self._value = value
+        self.env = env
 
     def reveal(self) -> str:
         return self._value
@@ -108,14 +122,14 @@ def redact(text: str, token: _Token | str | None = None) -> str:
 
 
 @_clean_errors
-def read_token(environ: Mapping[str, str] | None = None) -> _Token:
+def read_token(environ: Mapping[str, str] | None = None, var: str = TOKEN_ENV) -> _Token:
     env = os.environ if environ is None else environ
-    value = env.get(TOKEN_ENV, "").strip()
+    value = env.get(var, "").strip()
     if not value:
-        raise IcError(f"{TOKEN_ENV} is not set; resolve the IC API token into the env")
+        raise IcError(f"{var} is not set; resolve the IC API token into the env")
     if not value.isascii() or any(ch.isspace() or not ch.isprintable() for ch in value):
-        raise IcError(f"{TOKEN_ENV} contains whitespace, control or non-ASCII characters")
-    return _Token(value)
+        raise IcError(f"{var} contains whitespace, control or non-ASCII characters")
+    return _Token(value, var)
 
 
 @_clean_errors
@@ -204,10 +218,13 @@ def _request(
         with _build_opener().open(request, timeout=timeout) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
-        line = _http_error_line(exc.code, path)
-        detail = _error_detail(exc) if for_write else ""
+        line = _http_error_line(exc.code, path, token.env)
+        payload = _error_payload(exc)
+        detail = _error_detail(payload) if for_write else ""
         error = IcError(f"{line}: {detail}" if detail else line)
         error.status = exc.code
+        raw = payload.get("detail") if isinstance(payload, dict) else None
+        error.detail = redact(raw, token) if isinstance(raw, str) else None
         raise error from None
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
@@ -233,12 +250,16 @@ def _request(
         raise IcError(f"IC returned a non-JSON response for {path}") from None
 
 
-def _error_detail(exc: urllib.error.HTTPError) -> str:
-    """IC's one-line validation message (FastAPI ``detail``), truncated; empty if unreadable."""
+def _error_payload(exc: urllib.error.HTTPError) -> Any:
+    """The decoded JSON body of an HTTP error, or None when there is none or it is unreadable."""
     try:
-        payload = json.loads(exc.read())
+        return json.loads(exc.read())
     except Exception:
-        return ""
+        return None
+
+
+def _error_detail(payload: Any) -> str:
+    """IC's one-line validation message (FastAPI ``detail``), truncated; empty if unreadable."""
     detail = payload.get("detail") if isinstance(payload, dict) else None
     if isinstance(detail, list):
         parts = []
@@ -259,11 +280,11 @@ def _timeout_line(base_url: str, timeout: float) -> str:
     return f"IC at {base_url} did not respond within {timeout:g}s (timeout)"
 
 
-def _http_error_line(code: int, path: str) -> str:
+def _http_error_line(code: int, path: str, env: str = TOKEN_ENV) -> str:
     if 300 <= code < 400:
         return f"IC redirected ({code}) — refusing to forward credentials"
     if code == 401:
-        return f"IC rejected the token (401) for {path}: check {TOKEN_ENV} is current"
+        return f"IC rejected the token (401) for {path}: check {env} is current"
     if code == 403:
         return f"IC refused {path} (403): the token lacks the scope for this route"
     if code == 503:
@@ -337,6 +358,12 @@ def pull_pack(
 ) -> dict:
     """Fetch the pack and store it plus its meta. Returns the meta."""
     pack = fetch_context_pack(base_url, token, timeout)
+    return store_cached_pack(pack, pack_dir, now)
+
+
+@_clean_errors
+def store_cached_pack(pack: dict, pack_dir: Path = PACK_DIR, now: datetime | None = None) -> dict:
+    """Write ``pack`` and its meta under ``pack_dir``. Returns the meta."""
     fetched_at = (now or datetime.now(UTC)).isoformat(timespec="seconds")
     meta = {"fetched_at": fetched_at, **{key: pack[key] for key in _META_KEYS}}
     try:
@@ -346,6 +373,100 @@ def pull_pack(
     except OSError as exc:
         raise IcError(f"cannot write the pack under {pack_dir}: {exc.strerror}") from None
     return meta
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def cached_pack_age(meta: Any, now: datetime) -> timedelta | None:
+    """Age of a cached pack from its meta: measured from the older of ``generated_at`` and
+    ``fetched_at``. None when either is missing or unparseable (the age is unknown)."""
+    if not isinstance(meta, dict):
+        return None
+    stamps = [_parse_time(meta.get("generated_at")), _parse_time(meta.get("fetched_at"))]
+    if any(stamp is None for stamp in stamps):
+        return None
+    return now - min(stamps)
+
+
+def read_cached_pack(pack_dir: Path = PACK_DIR) -> tuple[dict, dict] | None:
+    """The cached pack and its meta when both are readable and their generations agree."""
+    try:
+        meta = json.loads((pack_dir / META_FILE).read_text(encoding="utf-8"))
+        pack = json.loads((pack_dir / PACK_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or not isinstance(pack, dict):
+        return None
+    generated = meta.get("generated_at")
+    if not isinstance(generated, str) or generated != pack.get("generated_at"):
+        return None
+    return pack, meta
+
+
+def read_cached_meta(pack_dir: Path = PACK_DIR) -> dict | None:
+    cached = read_cached_pack(pack_dir)
+    return None if cached is None else cached[1]
+
+
+# --- the scheduled pull's scope check -------------------------------------------------------
+
+
+class ScopeRefused(IcError):
+    """The scheduled token's power is not confirmed read-only. ``reason`` names the outcome:
+    ``write-capable``, ``token-rejected``, ``forbidden-other``, ``no-answer`` or
+    ``unexpected-status``."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(f"refused ({reason}): {message}")
+        self.reason = reason
+
+
+def check_read_only_token(base_url: str, token: _Token, timeout: float | None = None) -> None:
+    """Return only when IC refuses ``GET /alerts`` (an advisor:write read) for ``token`` with
+    its exact missing-scope 403. Every other outcome raises :class:`ScopeRefused`: a success
+    means the token can write; a 401, any other 403, no answer or any other status means its
+    power is unknown, and an unattended pull never runs on an unknown token."""
+    probe = f"GET {SCOPE_PROBE_PATH}"
+    try:
+        request_json(base_url, "GET", SCOPE_PROBE_PATH, token, None, timeout)
+    except IcError as exc:
+        if exc.status == 403 and exc.detail == MISSING_SCOPE_DETAIL:
+            return
+        if exc.status == 401:
+            raise ScopeRefused(
+                "token-rejected",
+                f"IC rejected {token.env} (401) on the scope check ({probe}); check it is current",
+            ) from None
+        if exc.status == 403:
+            shown = redact(_error_detail({"detail": exc.detail}) or "none", token)
+            raise ScopeRefused(
+                "forbidden-other",
+                f"IC answered 403 to the scope check ({probe}) without its missing-scope"
+                f" refusal (detail: {shown}); the token's power is unknown",
+            ) from None
+        if exc.status is None:
+            raise ScopeRefused(
+                "no-answer",
+                f"the scope check ({probe}) got no usable answer: {redact(str(exc), token)}",
+            ) from None
+        raise ScopeRefused(
+            "unexpected-status",
+            f"IC answered HTTP {exc.status} to the scope check ({probe}); the token's power is"
+            " unknown",
+        ) from None
+    raise ScopeRefused(
+        "write-capable",
+        f"{token.env} can read {probe}, which needs IC's advisor:write scope; a scheduled pull"
+        " runs only with a pack:read token",
+    )
 
 
 def request_json(
@@ -359,16 +480,18 @@ def request_json(
     """Send ``method path`` (optional JSON body) and return the decoded JSON, or None for an
     empty reply. Errors leave as one redacted line carrying IC's validation detail."""
     timeout = TIMEOUT_SECONDS if timeout is None else timeout
-    status, not_sent = None, False
+    status, not_sent, detail = None, False, None
     try:
         return _request(base_url, method.upper(), path, token, timeout, payload, for_write=True)
     except IcError as exc:
         message, status, not_sent = redact(str(exc), token), exc.status, exc.not_sent
+        detail = exc.detail
     except Exception as exc:
         message = redact(f"IC request failed: {type(exc).__name__}: {exc}", token)
     error = IcError(message)
     error.status = status
     error.not_sent = not_sent
+    error.detail = detail
     raise error from None
 
 
