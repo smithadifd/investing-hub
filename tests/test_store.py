@@ -114,6 +114,29 @@ def test_failing_migration_rolls_back_and_is_not_recorded(conn):
     assert 98 not in store.applied_versions(conn)
 
 
+def test_a_sent_read_delivery_requires_sent_at(conn):
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        conn.execute(
+            "INSERT INTO read_deliveries"
+            " (read_date, delivery_id, sha256, byte_count, frozen_path, destination, subject,"
+            " findings, status, attempts, frozen_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "2026-03-05",
+                "synthetic-delivery",
+                "a" * 64,
+                1,
+                "out/reads/frozen/synthetic.md",
+                "reader@example.com",
+                "Daily read [hub-read] 2026-03-05",
+                "[]",
+                "sent",
+                1,
+                T0.isoformat(),
+            ),
+        )
+
+
 # --- documents -----------------------------------------------------------------------------
 
 

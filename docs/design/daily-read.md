@@ -182,6 +182,8 @@ calls a model.
   sender that cannot start, is `failed`: nothing is marked, and the next run claims it (`failed`
   to `pending`, one more attempt) and hands over the same frozen file to the same destination. A
   timeout, a sender killed by a signal, or an interruption during the hand-off is `unknown`.
+  If a later run already recorded `unknown`, a late non-zero exit leaves it unknown and reports
+  a conflict; only a person's settlement can make it retryable.
 - Unknown is never handed over again by any command, and the store refuses it too: a trigger
   allows `pending` only from `failed` and never lets `sent` change. `hub session-open` lists
   every `pending` or `unknown` delivery, however old, with its date and delivery id.
@@ -201,7 +203,7 @@ Failure paths and other writers:
 | after the freeze, before the outcome is recorded | `pending` | records `unknown`, sends nothing |
 | an interruption the command catches during the hand-off | `unknown` | sends nothing |
 | after `sent` commits | `sent` | says it was sent, exits 0 |
-| two sends of one date at once | the store's writer lock lets one freeze or claim; the other refuses, or finds it `pending` and records `unknown` without sending | the first hand-off's own outcome still lands on its attempt |
+| two sends of one date at once | the store's writer lock lets one freeze or claim; the other refuses, or finds it `pending` and records `unknown` without sending | the first hand-off can still record `sent` or `unknown`; a late failure leaves `unknown` and reports a conflict |
 | `hub read write` reruns after a failed send | the page on disk changes | sends the frozen bytes and says the page changed |
 | `hub sweep` reruns the date before the first send | the run no longer records the page | refuses until `hub read write` runs again |
 | a person settles while a sender runs | the person's status stands | the sender's outcome is reported, not recorded |

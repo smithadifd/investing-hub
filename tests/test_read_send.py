@@ -372,13 +372,14 @@ def test_an_inherited_subject_or_recipient_never_wins(db, tmp_path, page, sender
 
 def test_the_only_process_started_is_the_seam(db, tmp_path, page, sender, monkeypatch):
     started = []
-    real = subprocess.run
+    real = subprocess.Popen
 
     def recording(argv, *args, **kwargs):
+        assert kwargs.get("shell", False) is False, "the sender must run without a shell"
         started.append(list(argv))
         return real(argv, *args, **kwargs)
 
-    monkeypatch.setattr(read_send.subprocess, "run", recording)
+    monkeypatch.setattr(read_send.subprocess, "Popen", recording)
     monkeypatch.setattr(read, "claude_drafter", lambda *a, **k: pytest.fail("model called"))
     _send(db, tmp_path, _config(sender))
     assert started == [[str(sender.command), "--file", _row(db)["frozen_path"]]]
@@ -434,6 +435,90 @@ def test_a_sender_that_cannot_start_is_failed_and_retryable(db, tmp_path, page, 
     assert result.status == read_send.FAILED and "could not start" in result.lines[-1]
     assert _send(db, tmp_path, _config(sender)).status == read_send.SENT
     assert len(sender.calls()) == 1
+
+
+def test_an_executable_without_a_shebang_is_failed_and_retries_the_frozen_bytes(
+    db, tmp_path, page, sender
+):
+    executable = sender.command.read_bytes()
+    sender.command.write_text("exit 0\n", encoding="utf-8")
+    original = page.path.read_bytes()
+    result = _send(db, tmp_path, _config(sender))
+    assert result.status == read_send.FAILED
+    assert _row(db)["status"] == read_send.FAILED and _row(db)["sent_at"] is None
+    assert sender.calls() == [] and _statuses(db) == ["queued"] * 5
+    sender.command.write_bytes(executable)
+    page.path.write_text("A newly composed synthetic page\n", encoding="utf-8")
+    retry = _send(db, tmp_path, _config(sender))
+    assert retry.status == read_send.SENT and _row(db)["attempts"] == 2
+    assert sender.calls()[0]["text"].encode("utf-8") == original
+    assert _send(db, tmp_path, _config(sender)).status == "already-sent"
+    assert len(sender.calls()) == 1
+
+
+def test_a_retry_moves_only_frozen_findings_still_queued(db, tmp_path, page, sender):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    entry = json.loads(_row(db)["findings"])[0]
+    store.set_finding_status(
+        db, entry["id"], "read", delivered_evidence_identity=entry["evidence_identity"]
+    )
+    assert _statuses(db) == ["queued"] * 4 + ["read"]
+    sender.mode = "ok"
+    retry = _send(db, tmp_path, _config(sender))
+    assert retry.status == read_send.SENT and _row(db)["status"] == read_send.SENT
+    assert retry.moved == _row(db)["findings_moved"] == 4
+    assert "4 finding(s) marked read" in retry.lines[-1]
+    assert _statuses(db) == ["read"] * 5
+
+
+def test_a_retry_does_not_deliver_a_newer_queued_evidence_revision(db, tmp_path, page, sender):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    entry = json.loads(_row(db)["findings"])[0]
+    finding = db.execute("SELECT * FROM findings WHERE id = ?", (entry["id"],)).fetchone()
+    newer_identity = "synthetic-newer-evidence"
+    assert newer_identity != entry["evidence_identity"]
+    store.record_finding(
+        db,
+        kind=finding["kind"],
+        subject=finding["subject"],
+        subject_key=finding["subject_key"],
+        source_identity=finding["source_identity"],
+        score=finding["score"],
+        evidence={"synthetic_revision": 2},
+        evidence_identity=newer_identity,
+    )
+    store.queue_finding(db, entry["id"], evidence_identity=newer_identity)
+    sender.mode = "ok"
+    retry = _send(db, tmp_path, _config(sender))
+    assert retry.status == read_send.SENT and _row(db)["status"] == read_send.SENT
+    current = db.execute("SELECT * FROM findings WHERE id = ?", (entry["id"],)).fetchone()
+    assert current["status"] == "queued"
+    assert current["evidence_identity"] == current["queued_evidence_identity"] == newer_identity
+    assert retry.moved == _row(db)["findings_moved"] == 4
+    assert _statuses(db) == ["queued"] + ["read"] * 4
+
+
+def test_a_frozen_file_changed_after_the_retry_claim_refuses_the_hand_off(
+    db, tmp_path, page, sender, monkeypatch
+):
+    sender.mode = "fail"
+    _send(db, tmp_path, _config(sender))
+    real = read_send._claim_retry
+
+    def claim_then_change(*args, **kwargs):
+        row = real(*args, **kwargs)
+        Path(row["frozen_path"]).write_text("Changed after the claim\n", encoding="utf-8")
+        return row
+
+    monkeypatch.setattr(read_send, "_claim_retry", claim_then_change)
+    sender.mode = "ok"
+    with pytest.raises(read_send.SendError, match="no longer matches its sha256"):
+        _send(db, tmp_path, _config(sender))
+    assert len(sender.calls()) == 1, "the retry never handed the changed frozen file to the sender"
+    assert _row(db)["status"] == read_send.PENDING and _row(db)["sent_at"] is None
+    assert _statuses(db) == ["queued"] * 5
 
 
 def test_a_frozen_file_changed_after_a_failure_refuses_the_retry(db, tmp_path, page, sender):
@@ -517,19 +602,45 @@ def test_a_sender_killed_by_a_signal_is_unknown(db, tmp_path, page, sender):
     assert len(sender.calls()) == 1
 
 
+def test_an_oserror_while_waiting_is_unknown_and_never_resent(
+    db, tmp_path, page, sender, monkeypatch
+):
+    real = subprocess.Popen.communicate
+    processes = []
+    sender.mode = "sleep"
+
+    def wait_then_error(proc, *args, **kwargs):
+        processes.append(proc)
+        try:
+            real(proc, timeout=0.5)
+        except subprocess.TimeoutExpired:
+            raise OSError("synthetic wait failure") from None
+        pytest.fail("the sender should still be running")
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", wait_then_error)
+    with pytest.raises(OSError, match="synthetic wait failure"):
+        _send(db, tmp_path, _config(sender))
+    assert processes[0].returncode is not None, "the child was killed and reaped"
+    assert _row(db)["status"] == read_send.UNKNOWN and _row(db)["sent_at"] is None
+    monkeypatch.undo()
+    sender.mode = "ok"
+    assert _send(db, tmp_path, _config(sender)).status == read_send.UNKNOWN
+    assert len(sender.calls()) == 1 and _statuses(db) == ["queued"] * 5
+
+
 def test_an_interruption_after_the_hand_off_is_unknown_and_never_resent(
     db, tmp_path, page, sender, monkeypatch
 ):
-    real = subprocess.run
+    real = subprocess.Popen.communicate
 
     def handed_off_then_interrupted(*args, **kwargs):
         real(*args, **kwargs)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(read_send.subprocess, "run", handed_off_then_interrupted)
+    monkeypatch.setattr(subprocess.Popen, "communicate", handed_off_then_interrupted)
     with pytest.raises(KeyboardInterrupt):
         _send(db, tmp_path, _config(sender))
-    monkeypatch.setattr(read_send.subprocess, "run", real)
+    monkeypatch.setattr(subprocess.Popen, "communicate", real)
     assert _row(db)["status"] == read_send.UNKNOWN
     assert _send(db, tmp_path, _config(sender)).status == read_send.UNKNOWN
     assert len(sender.calls()) == 1 and _statuses(db) == ["queued"] * 5
@@ -538,7 +649,7 @@ def test_an_interruption_after_the_hand_off_is_unknown_and_never_resent(
 def test_a_run_stopped_after_the_hand_off_leaves_pending_which_the_next_run_makes_unknown(
     db, tmp_path, page, sender, monkeypatch
 ):
-    real = subprocess.run
+    real = subprocess.Popen.communicate
 
     def handed_off_then_killed(*args, **kwargs):
         real(*args, **kwargs)
@@ -547,7 +658,7 @@ def test_a_run_stopped_after_the_hand_off_leaves_pending_which_the_next_run_make
     def no_record(*args, **kwargs):
         raise RuntimeError("the process died before recording anything")
 
-    monkeypatch.setattr(read_send.subprocess, "run", handed_off_then_killed)
+    monkeypatch.setattr(subprocess.Popen, "communicate", handed_off_then_killed)
     monkeypatch.setattr(read_send, "_finish", no_record)
     with pytest.raises(SystemExit):
         _send(db, tmp_path, _config(sender))
@@ -562,25 +673,53 @@ def test_a_run_stopped_after_the_hand_off_leaves_pending_which_the_next_run_make
 def test_a_second_run_racing_the_first_never_hands_over_twice(
     db, tmp_path, page, sender, monkeypatch
 ):
-    real = subprocess.run
+    real = subprocess.Popen.communicate
     second: list[read_send.Result] = []
 
     def race(*args, **kwargs):
         other = store.connect(tmp_path / "data" / "hub.db")
         try:
-            monkeypatch.setattr(read_send.subprocess, "run", real)
+            monkeypatch.setattr(subprocess.Popen, "communicate", real)
             second.append(_send(other, tmp_path, _config(sender)))
         finally:
             other.close()
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(read_send.subprocess, "run", race)
+    monkeypatch.setattr(subprocess.Popen, "communicate", race)
     first = _send(db, tmp_path, _config(sender))
     assert second[0].status == read_send.UNKNOWN, "the racing run found it pending"
     assert first.status == read_send.SENT, "the hand-off's own outcome is recorded"
     assert _row(db)["status"] == read_send.SENT
     assert len(sender.calls()) == 1
     assert _statuses(db) == ["read"] * 5
+
+
+def test_a_late_failure_cannot_make_a_delivery_found_pending_retryable(
+    db, tmp_path, page, sender, monkeypatch
+):
+    real = subprocess.Popen.communicate
+    second = []
+    sender.mode = "fail"
+
+    def race(proc, *args, **kwargs):
+        assert proc.pid is not None and proc.returncode is None, "the sender has started"
+        other = store.connect(tmp_path / "data" / "hub.db")
+        try:
+            monkeypatch.setattr(subprocess.Popen, "communicate", real)
+            second.append(_send(other, tmp_path, _config(sender)))
+        finally:
+            other.close()
+        return real(proc, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", race)
+    first = _send(db, tmp_path, _config(sender))
+    assert second[0].status == read_send.UNKNOWN
+    assert first.status == "conflict" and first.exit_code == 1
+    assert "(failed) was not recorded" in first.lines[-1] and "now unknown" in first.lines[-1]
+    assert _row(db)["status"] == read_send.UNKNOWN
+    sender.mode = "ok"
+    assert _send(db, tmp_path, _config(sender)).status == read_send.UNKNOWN
+    assert len(sender.calls()) == 1 and _statuses(db) == ["queued"] * 5
 
 
 def test_the_store_refuses_to_hand_over_a_sent_or_unknown_delivery_again(

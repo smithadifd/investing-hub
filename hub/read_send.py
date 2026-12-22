@@ -18,7 +18,8 @@ A delivery is one row per read date in ``read_deliveries`` (migration 0013):
   recorded before the hand-off. It becomes ``sent`` on a zero exit (and the frozen findings move
   from ``queued`` to ``read`` in the same transaction), ``failed`` on a non-zero exit or a sender
   that could not start, and ``unknown`` on a timeout, a sender killed by a signal, an
-  interruption during the hand-off, or when a later run finds it still ``pending``.
+  interruption during the hand-off, or when a later run finds it still ``pending``. Once
+  ``unknown``, a late failure cannot make it retryable; only a person's settlement can.
 - Only ``failed`` is handed over again. ``sent`` and ``unknown`` never are, by any command
   (the store refuses it too). ``pending`` and ``unknown`` are listed by ``hub session-open`` until
   a person settles them with ``hub read send settle DATE --sent|--not-sent``, which changes only
@@ -481,9 +482,9 @@ def _finish(
 ) -> tuple[bool, int]:
     """Record this attempt's outcome; on sent, move the findings in the same transaction.
 
-    Only this attempt's row, while it is still pending (or marked unknown by a later run that
-    found it pending), is changed. A row a person settled meanwhile, or a newer attempt, is left
-    as it is and ``(False, 0)`` is returned.
+    Only this attempt's row, while pending or marked unknown by a later run, is changed.
+    A failed outcome requires pending: it cannot make an unknown delivery retryable. A row a
+    person settled meanwhile, or a newer attempt, is left as it is. Conflicts return ``(False, 0)``.
     """
 
     def work() -> tuple[bool, int]:
@@ -491,8 +492,9 @@ def _finish(
         cur = conn.execute(
             "UPDATE read_deliveries SET status = ?, error = ?, finished_at = ?,"
             " sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END"
-            " WHERE id = ? AND attempts = ? AND status IN ('pending', 'unknown')",
-            (status, error, stamp, status, stamp, row["id"], row["attempts"]),
+            " WHERE id = ? AND attempts = ? AND"
+            " (status = 'pending' OR (status = 'unknown' AND ? <> 'failed'))",
+            (status, error, stamp, status, stamp, row["id"], row["attempts"], status),
         )
         if cur.rowcount != 1:
             return False, 0
@@ -516,19 +518,42 @@ def _hand_off(
     env[RECIPIENT_ENV] = row["destination"]
     env[DELIVERY_ID_ENV] = row["delivery_id"]
     try:
-        proc = subprocess.run(
-            [command, "--file", str(frozen)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_s,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        status = UNKNOWN
-        error = f"the sender timed out after {timeout_s:g}s; the read may have gone"
-    except (FileNotFoundError, PermissionError) as exc:
-        status = FAILED
-        error = f"the sender could not start ({exc.strerror}): {command}"
+        try:
+            proc = subprocess.Popen(
+                [command, "--file", str(frozen)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        except OSError as exc:
+            status = FAILED
+            error = f"the sender could not start ({exc.strerror}): {command}"
+        else:
+            with proc:
+                try:
+                    _, stderr = proc.communicate(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    status = UNKNOWN
+                    error = f"the sender timed out after {timeout_s:g}s; the read may have gone"
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                else:
+                    if proc.returncode == 0:
+                        status, error = SENT, None
+                    elif proc.returncode < 0:
+                        status = UNKNOWN
+                        error = (
+                            f"the sender was killed by signal {-proc.returncode};"
+                            " the read may have gone"
+                        )
+                    else:
+                        status = FAILED
+                        error = f"the sender exited {proc.returncode}: {_first_line(stderr)}"
     except BaseException:
         try:
             _finish(
@@ -537,15 +562,6 @@ def _hand_off(
         except Exception:  # left pending: the next run records it unknown
             pass
         raise
-    else:
-        if proc.returncode == 0:
-            status, error = SENT, None
-        elif proc.returncode < 0:
-            status = UNKNOWN
-            error = f"the sender was killed by signal {-proc.returncode}; the read may have gone"
-        else:
-            status = FAILED
-            error = f"the sender exited {proc.returncode}: {_first_line(proc.stderr)}"
     recorded, moved = _finish(conn, row, status, error, now)
     on, delivery_id = row["read_date"], row["delivery_id"]
     if not recorded:

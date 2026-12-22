@@ -258,8 +258,10 @@ changed since is noted). A delivery is `pending` (recorded before the hand-off),
 exit; its findings move from `queued` to `read` in the same transaction), `failed` (a non-zero
 exit or a sender that could not start; the next run retries the frozen bytes to the same
 destination) or `unknown` (a timeout, a signal, an interruption, or found still `pending` by a
-later run; never handed over again by any command, and the store refuses it too). A sent read is
-a no-op on rerun (exit 0); failed and unknown exit 1; a quiet day exits 0 and sends nothing.
+later run; never handed over again by any command, and the store refuses it too). A late
+non-zero exit cannot make an unknown delivery retryable; only a person's settlement can.
+A sent read is a no-op on rerun (exit 0); failed and unknown exit 1; a quiet day exits 0 and
+sends nothing.
 `hub read send settle DATE --sent|--not-sent [--by NAME]` records what a person found for a
 pending or unknown delivery (`--sent` also marks its findings read; `--not-sent` makes it failed,
 so the next run retries), refuses any other status and sends nothing. `--dry-run` prints the
