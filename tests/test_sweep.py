@@ -1025,6 +1025,56 @@ def _rewrite(queue, content):
     os.utime(queue, ns=(old + 1_000_000, old + 1_000_000))
 
 
+def test_in_place_refusal_edit_preserves_both_texts_and_replays_add_no_rows(
+    db, tmp_path, roots, monkeypatch
+):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
+    sentinel = _queue_bytes(subject="Unchanged sentinel", message_id="sentinel")
+    original = _queue_bytes(subject="Refusal OLD-RRR")
+    revised = _queue_bytes(subject="Refusal NEW-XYZ")
+    assert original != revised and len(original) == len(revised)
+    queue.write_bytes(sentinel + original)
+    before = queue.stat()
+    offered = []
+    write_reads = sweep._write_reads
+
+    def track_reads(connection, on, rows, now):
+        offered.append(sum(row["producer"] == "triage-queue" for row in rows))
+        return write_reads(connection, on, rows, now)
+
+    monkeypatch.setattr(sweep, "_write_reads", track_reads)
+    assert _run(conn, tmp_path, roots).found["refused"] == 1
+    original_rows = _refused_rows(conn)
+    assert len(original_rows) == 1 and "OLD-RRR" in original_rows[0]["line"]
+
+    # Keep line 1, inode, offset and size: only the refused content and mtime change.
+    with queue.open("r+b") as fh:
+        fh.seek(len(sentinel))
+        fh.write(revised)
+    os.utime(queue, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    after = queue.stat()
+    assert (after.st_ino, after.st_size) == (before.st_ino, before.st_size)
+    assert after.st_mtime_ns > before.st_mtime_ns
+
+    result = _run(conn, tmp_path, roots)
+    refusals = _refused_rows(conn)
+    assert original_rows[0] in refusals, "in-place edit lost the original refusal evidence"
+    assert any("NEW-XYZ" in row["line"] for row in refusals), (
+        "in-place edit did not retain the revised refusal text"
+    )
+    assert len(refusals) == result.found["refused"] == 2
+    stored = sweep._read_rows(conn, DAY)
+
+    for _ in range(2):
+        conn.execute("DELETE FROM producer_cursors")
+        conn.commit()
+        assert _run(conn, tmp_path, roots).found["refused"] == 2
+        assert sweep._read_rows(conn, DAY) == stored, "unchanged replay changed stored evidence"
+    assert offered == [2, 2, 2, 2], "each replay must actually re-read both queue records"
+
+
 @pytest.mark.parametrize(
     "scenario,expected",
     [
