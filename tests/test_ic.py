@@ -1244,6 +1244,53 @@ def test_scheduled_same_pack_twice_records_nothing_new(sched, fake_ic, capsys):
     assert _generations(sched) == 1
 
 
+def test_scheduled_conflicting_generation_preserves_cache_and_observations(sched, fake_ic, capsys):
+    pack = _sched_pack()
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=pack)
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    capsys.readouterr()
+    paths = [sched / "data/ic" / name for name in (ic.PACK_FILE, ic.META_FILE)]
+    before = [path.read_bytes() for path in paths]
+    pack["active_alerts"][0]["status"] = "approaching"
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=pack)
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1
+    assert "different content; nothing written" in captured.err
+    assert [path.read_bytes() for path in paths] == before
+    assert _generations(sched) == 1
+    conn = sqlite3.connect(sched / "data/hub.db")
+    assert json.loads(conn.execute("SELECT state FROM pack_observations").fetchone()[0]) == "armed"
+    conn.close()
+
+
+def test_scheduled_huge_history_is_refused_before_fetch(sched, fake_ic, capsys):
+    (sched / "config.yaml").write_text(f"pack_pull:\n  history_days: {10**100}\n")
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1
+    assert "history_days must be between 1 and 999999" in captured.err
+    assert fake_ic.requests == []
+    assert _generations(sched) == 0
+
+
+def test_scheduled_max_age_republishes_content_that_disagrees_with_the_store(
+    sched, fake_ic, capsys
+):
+    pack = _sched_pack()
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=pack)
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    capsys.readouterr()
+    conflict = json.loads(json.dumps(pack))
+    conflict["active_alerts"][0]["status"] = "approaching"
+    ic.store_cached_pack(conflict)
+    assert main(["ic", "pull", "--scheduled", "--max-age", "6"]) == 0
+    assert "already recorded; nothing new" in capsys.readouterr().out
+    assert json.loads((sched / "data/ic" / ic.PACK_FILE).read_text()) == pack
+
+
 def test_scheduled_max_age_skips_a_fresh_recorded_pack(sched, fake_ic, capsys):
     assert main(["ic", "pull", "--scheduled"]) == 0
     capsys.readouterr()
@@ -1262,7 +1309,13 @@ def test_scheduled_max_age_pulls_an_older_pack(sched, fake_ic, capsys):
     assert _generations(sched) == 2
 
 
-def test_scheduled_max_age_pulls_when_the_store_lacks_the_cached_generation(sched, capsys):
+@pytest.mark.parametrize("recorded", [False, True])
+def test_scheduled_max_age_pulls_when_the_store_lacks_the_cached_generation(
+    sched, fake_ic, capsys, recorded
+):
+    if recorded:
+        assert main(["ic", "pull", "--scheduled"]) == 0
+        capsys.readouterr()
     ic.store_cached_pack(_sched_pack(0.5))  # as an interactive pull would leave it
     assert main(["ic", "pull", "--scheduled", "--max-age", "6"]) == 0
     assert "nothing pulled" not in capsys.readouterr().out
@@ -1270,10 +1323,12 @@ def test_scheduled_max_age_pulls_when_the_store_lacks_the_cached_generation(sche
 
 
 def test_scheduled_max_age_pulls_when_pack_and_meta_disagree(sched, fake_ic, capsys):
+    pack = _sched_pack(0.1)
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=pack)
     assert main(["ic", "pull", "--scheduled"]) == 0
     meta_path = sched / "data/ic/pack-meta.json"
     meta = json.loads(meta_path.read_text())
-    meta["generated_at"] = "2026-01-01T00:00:00+00:00"
+    meta["generated_at"] = (datetime.now(UTC) - timedelta(hours=0.2)).isoformat()
     meta_path.write_text(json.dumps(meta))
     capsys.readouterr()
     assert main(["ic", "pull", "--scheduled", "--max-age", "6"]) == 0
@@ -1281,8 +1336,9 @@ def test_scheduled_max_age_pulls_when_pack_and_meta_disagree(sched, fake_ic, cap
     assert ic.read_cached_meta(sched / "data/ic") is not None
 
 
-def test_scheduled_crash_between_cache_writes_reports_the_change_once(
-    sched, fake_ic, capsys, monkeypatch
+@pytest.mark.parametrize("crash_point", ["before-pack", "before-meta", "after-meta"])
+def test_scheduled_cache_publication_crash_never_repeats_the_change(
+    sched, fake_ic, capsys, monkeypatch, crash_point
 ):
     assert main(["ic", "pull", "--scheduled"]) == 0
     fake_ic.route(
@@ -1291,18 +1347,22 @@ def test_scheduled_crash_between_cache_writes_reports_the_change_once(
     real_write = ic.write_json_atomic
 
     def crash_on_meta(path, obj):
-        if path.name == ic.META_FILE:
+        if path.name == ic.PACK_FILE and crash_point == "before-pack":
+            raise OSError(5, "killed")
+        if path.name == ic.META_FILE and crash_point == "before-meta":
             raise OSError(5, "killed")
         real_write(path, obj)
+        if path.name == ic.META_FILE and crash_point == "after-meta":
+            raise OSError(5, "killed")
 
     monkeypatch.setattr(ic, "write_json_atomic", crash_on_meta)
     assert main(["ic", "pull", "--scheduled"]) == 1
-    assert _generations(sched) == 1
-    assert ic.read_cached_meta(sched / "data/ic") is None  # pack and meta out of step
+    assert _generations(sched) == 2
     monkeypatch.setattr(ic, "write_json_atomic", real_write)
     capsys.readouterr()
-    assert main(["ic", "pull", "--scheduled", "--max-age", "24"]) == 0
-    assert "observations: 1 items, 1 changes" in capsys.readouterr().out
+    retry = ["--max-age", "24"] if crash_point != "after-meta" else []
+    assert main(["ic", "pull", "--scheduled", *retry]) == 0
+    assert "already recorded; nothing new" in capsys.readouterr().out
     assert main(["ic", "pull", "--scheduled", "--max-age", "24"]) == 0
     assert "nothing pulled" in capsys.readouterr().out
     assert _generations(sched) == 2

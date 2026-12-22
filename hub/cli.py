@@ -199,16 +199,17 @@ def _fresh_cache(max_age: float, conn: sqlite3.Connection | None = None) -> time
     """The cached pack's age when it is younger than ``max_age`` hours, else None.
 
     The cache counts only when the pack and its meta agree and, for the scheduled pull, the
-    store has recorded that generation; anything out of step is pulled again.
+    content matches the newest committed generation; anything out of step is pulled again.
     """
-    meta = ic.read_cached_meta()
-    age = ic.cached_pack_age(meta, datetime.now(UTC))
-    if meta is None or age is None or age < timedelta(0) or age >= timedelta(hours=max_age):
+    cached = ic.read_cached_pack()
+    if cached is None:
         return None
-    if conn is not None:
-        generated = observations.parse_time(meta.get("generated_at"))
-        if generated is None or not observations.has_generation(conn, generated):
-            return None
+    pack, meta = cached
+    age = ic.cached_pack_age(meta, datetime.now(UTC))
+    if age is None or age < timedelta(0) or age >= timedelta(hours=max_age):
+        return None
+    if conn is not None and not observations.has_generation(conn, pack):
+        return None
     return age
 
 
@@ -245,8 +246,8 @@ def _scheduled_pull(args: argparse.Namespace) -> int:
 
     Order: refuse a write token in the environment, read the pack token, open the store, ask
     IC whether the token can write (refuse unless IC says it lacks the scope), honour
-    ``--max-age``, fetch the pack, then record its observations and write the cache in one
-    store transaction that commits last.
+    ``--max-age``, fetch the pack, commit its observations, then publish the cache under
+    a second store writer lock. A retry repairs publication without repeating changes.
     """
     if os.environ.get(ic.TOKEN_ENV, "").strip():
         return _scheduled_fail(
@@ -274,6 +275,9 @@ def _scheduled_pull_with(args: argparse.Namespace, token, conn: sqlite3.Connecti
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "pack_generations" not in tables:
         return _scheduled_fail("the store has no observation tables (run `hub db migrate`)")
+    history_days, warning = observations.resolve_history_days(ic.CONFIG_FILE)
+    if warning:
+        print(f"hub ic pull: WARN config: {warning}")
     base_url = ic.load_base_url()
     ic.check_read_only_token(base_url, token)
     if args.max_age is not None:
@@ -285,9 +289,6 @@ def _scheduled_pull_with(args: argparse.Namespace, token, conn: sqlite3.Connecti
             )
             return 0
     pack = ic.fetch_context_pack(base_url, token)
-    history_days, warning = observations.resolve_history_days(ic.CONFIG_FILE)
-    if warning:
-        print(f"hub ic pull: WARN config: {warning}")
     written: list[dict] = []
     recorded = observations.record_generation(
         conn,

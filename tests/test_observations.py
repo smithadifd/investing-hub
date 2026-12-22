@@ -6,8 +6,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from hub import ic, store
 from hub import observations as obs
-from hub import store
 
 G1 = datetime(2026, 3, 2, 14, 0, tzinfo=UTC)
 G2 = G1 + timedelta(days=1)
@@ -414,6 +414,21 @@ def test_the_same_instant_written_differently_is_the_same_generation(conn):
     assert not _record(conn, again).created
 
 
+def test_same_generation_with_different_content_refuses_without_publishing(conn):
+    pack = _pack(G1, alerts=[_alert()])
+    _record(conn, pack)
+    before = [tuple(row) for row in conn.execute("SELECT * FROM pack_observations")]
+    wrote = []
+    conflict = _pack(G1, alerts=[_alert(status="approaching")])
+    with pytest.raises(obs.ObservationError, match="different content; nothing written"):
+        _record(conn, conflict, write_cache=lambda: wrote.append(True))
+    assert wrote == []
+    assert [tuple(row) for row in conn.execute("SELECT * FROM pack_observations")] == before
+    assert conn.execute("SELECT pack_sha256 FROM pack_generations").fetchone()[0] == (
+        obs.pack_digest(pack)
+    )
+
+
 def test_an_older_pack_is_refused_and_nothing_is_written(conn):
     _record(conn, _pack(G2, alerts=[_alert()]))
     wrote = []
@@ -430,15 +445,16 @@ def test_a_pack_without_a_usable_generated_at_is_refused(conn, generated_at):
         _record(conn, pack)
 
 
-def test_a_failed_cache_write_rolls_the_generation_back(conn):
+def test_a_failed_cache_write_keeps_the_committed_generation_for_recovery(conn):
     def crash():
         raise OSError("disk full")
 
+    pack = _pack(G1, alerts=[_alert()])
     with pytest.raises(OSError):
-        _record(conn, _pack(G1, alerts=[_alert()]), write_cache=crash)
-    assert conn.execute("SELECT COUNT(*) FROM pack_generations").fetchone()[0] == 0
-    assert conn.execute("SELECT COUNT(*) FROM pack_observations").fetchone()[0] == 0
-    assert _record(conn, _pack(G1, alerts=[_alert()])).created
+        _record(conn, pack, write_cache=crash)
+    assert conn.execute("SELECT COUNT(*) FROM pack_generations").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM pack_observations").fetchone()[0] == 1
+    assert not _record(conn, pack).created
 
 
 def test_a_crash_between_writes_never_produces_a_change_on_the_next_run(conn):
@@ -451,7 +467,7 @@ def test_a_crash_between_writes_never_produces_a_change_on_the_next_run(conn):
     with pytest.raises(OSError):
         _record(conn, second, write_cache=crash)
     rerun = _record(conn, second)
-    assert len(rerun.comparison.changes) == 1  # the real change, reported once
+    assert rerun.comparison is None  # already committed before publication failed
     assert _record(conn, second).comparison is None  # and never again
 
 
@@ -478,6 +494,39 @@ def test_a_concurrent_writer_waits_and_then_records_nothing_new(tmp_path):
     second.close()
 
 
+def test_an_older_publisher_cannot_overwrite_a_newer_concurrent_generation(tmp_path):
+    db = tmp_path / "hub.db"
+    first = store.connect(db)
+    store.migrate(first)
+    second = store.connect(db)
+    cache = tmp_path / "cache"
+    old_pack = _pack(G1, alerts=[_alert()])
+    new_pack = _pack(G2, alerts=[_alert(status="approaching")])
+
+    class CommitHook:
+        fired = False
+
+        def execute(self, sql, *args):
+            result = first.execute(sql, *args)
+            if sql == "COMMIT" and not self.fired:
+                self.fired = True
+                _record(second, new_pack, write_cache=lambda: ic.store_cached_pack(new_pack, cache))
+            return result
+
+        def __getattr__(self, name):
+            return getattr(first, name)
+
+    with pytest.raises(
+        obs.ObservationError, match="newer generation was recorded; cache not published"
+    ):
+        _record(CommitHook(), old_pack, write_cache=lambda: ic.store_cached_pack(old_pack, cache))
+    assert json.loads((cache / ic.PACK_FILE).read_text()) == new_pack
+    assert obs.has_generation(first, new_pack)
+    assert not obs.has_generation(first, old_pack)
+    first.close()
+    second.close()
+
+
 def test_history_keeps_the_configured_days_and_drops_older_observations(conn):
     _record(conn, _pack(G1, alerts=[_alert()]))
     _record(conn, _pack(G2, alerts=[_alert()]))
@@ -496,6 +545,17 @@ def test_default_history_is_sixty_days(conn):
     _record(conn, _pack(G1, alerts=[_alert()]))
     assert _record(conn, _pack(G1 + timedelta(days=60), alerts=[_alert()])).pruned == 0
     assert _record(conn, _pack(G1 + timedelta(days=60, seconds=1))).pruned == 1
+
+
+def test_history_days_cannot_overflow_the_timestamp_range(conn):
+    recorded = _record(conn, _pack(G1), history_days=999999)
+    assert recorded.created and recorded.pruned == 0
+
+
+def test_history_days_above_the_cap_is_refused_before_publication(conn):
+    with pytest.raises(obs.ObservationError, match="history_days must be between 1 and 999999"):
+        _record(conn, _pack(G1), history_days=10**100)
+    assert conn.execute("SELECT COUNT(*) FROM pack_generations").fetchone()[0] == 0
 
 
 def test_observations_keep_the_identity_and_freshness_fields(conn):
@@ -562,8 +622,9 @@ def test_undecodable_config_uses_the_default_with_a_warning(tmp_path):
 
 def test_summary_line_carries_counts_only(conn):
     _record(conn, _pack(G1, alerts=[_alert(status="armed")]))
-    recorded = _record(conn, _pack(G2, alerts=[_alert(status="approaching", distance="1.00")]))
+    pack = _pack(G2, alerts=[_alert(status="approaching", distance="1.00")])
+    recorded = _record(conn, pack)
     line = obs.summary(recorded)
     assert line.startswith("observations: 1 items, 1 changes")
     assert "Synthetic" not in line and "ZZSYN" not in line
-    assert "already recorded" in obs.summary(_record(conn, _pack(G2)))
+    assert "already recorded" in obs.summary(_record(conn, pack))

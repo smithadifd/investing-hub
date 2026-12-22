@@ -122,7 +122,7 @@ def test_migrations_apply_in_order_and_keep_existing_handoffs(tmp_path):
         "id", "at", "action", "target", "method", "path", "request", "before", "after",
         "ic_id", "receipt_id", "receipt_error", "source_ref", "reverted_by", "status", "error",
     ]  # fmt: skip
-    assert store.migrate(conn, [m for m in store.load_migrations() if m.version <= 7]) == []
+    assert store.migrate(conn) == []
     conn.close()
 
 

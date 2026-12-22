@@ -41,6 +41,7 @@ KINDS = (ALERT, TRIGGER, WATCHLIST_ITEM)
 SECTIONS = {"active_alerts": ALERT, "triggers": TRIGGER, "watchlist_targets": WATCHLIST_ITEM}
 
 DEFAULT_HISTORY_DAYS = 60
+MAX_HISTORY_DAYS = 999999
 CONFIG_SECTION = "pack_pull"
 CONFIG_HISTORY_KEY = "history_days"
 
@@ -395,7 +396,8 @@ def pack_generation(pack: dict) -> datetime:
 
 
 def pack_digest(pack: dict) -> str:
-    return hashlib.sha256(_canon(pack).encode("utf-8")).hexdigest()
+    normalized = {**pack, "generated_at": generation_key(pack_generation(pack))}
+    return hashlib.sha256(_canon(normalized).encode("utf-8")).hexdigest()
 
 
 def _insert(
@@ -427,7 +429,9 @@ def _insert(
 
 
 def _prune(conn: sqlite3.Connection, newest: datetime, history_days: int) -> int:
-    cutoff = generation_key(newest - timedelta(days=history_days))
+    oldest = datetime.min.replace(tzinfo=UTC)
+    age = min(timedelta(days=history_days), newest - oldest)
+    cutoff = generation_key(newest - age)
     return conn.execute("DELETE FROM pack_generations WHERE generated_ts < ?", (cutoff,)).rowcount
 
 
@@ -438,13 +442,15 @@ def record_generation(
     history_days: int = DEFAULT_HISTORY_DAYS,
     write_cache: Callable[[], None] = lambda: None,
 ) -> Recorded:
-    """Record ``pack`` as one generation, then run ``write_cache``, then commit.
+    """Commit observations before publishing their cache; a retry never repeats a change.
 
-    The database commit is the last step, so a recorded generation always has its cache files
-    written; a crash before the commit leaves the store at the previous generation. A pack whose
-    generation is already recorded writes no observations (``created`` is False). A pack older
-    than the newest recorded generation is refused and nothing is written.
+    Both phases take the store's writer lock. Publication rechecks the newest generation after
+    reacquiring it, so a newer concurrent pull cannot be overwritten by an older publisher.
+    A crash before the first commit leaves no cache changes. A crash after it leaves committed
+    observations; the same pack repairs publication without recording or reporting changes.
+    Conflicting content at the same generation is refused before either phase writes anything.
     """
+    _validate_history_days(history_days)
     generated = pack_generation(pack)
     key = generation_key(generated)
     observations, unkeyed = extract(pack, generated)
@@ -457,25 +463,53 @@ def record_generation(
                 f" generation {newest}; nothing written"
             )
         if newest == key:
-            write_cache()
-            conn.execute("COMMIT")
-            return Recorded(key, False, None, unkeyed, 0)
-        _insert(conn, pack, key, observations)
-        comparison = read_changes(conn, key, newest)
-        pruned = _prune(conn, generated, history_days)
-        write_cache()
+            digest = conn.execute(
+                "SELECT pack_sha256 FROM pack_generations WHERE generated_ts = ?", (key,)
+            ).fetchone()[0]
+            if digest != pack_digest(pack):
+                raise ObservationError(
+                    "pack has the same generated_at but different content; nothing written"
+                )
+            recorded = Recorded(key, False, None, unkeyed, 0)
+        else:
+            _insert(conn, pack, key, observations)
+            comparison = read_changes(conn, key, newest)
+            pruned = _prune(conn, generated, history_days)
+            recorded = Recorded(key, True, comparison, unkeyed, pruned)
+        conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
-    return Recorded(key, True, comparison, unkeyed, pruned)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        newest = conn.execute("SELECT MAX(generated_ts) FROM pack_generations").fetchone()[0]
+        if newest != key:
+            raise ObservationError("a newer generation was recorded; cache not published")
+        write_cache()
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return recorded
 
 
-def has_generation(conn: sqlite3.Connection, generated: datetime) -> bool:
+def has_generation(conn: sqlite3.Connection, pack: dict) -> bool:
+    """Whether the cache matches the newest committed generation, including its content."""
+    generated = parse_time(pack.get("generated_at"))
+    if generated is None:
+        return False
     row = conn.execute(
-        "SELECT 1 FROM pack_generations WHERE generated_ts = ?", (generation_key(generated),)
+        "SELECT generated_ts, pack_sha256 FROM pack_generations ORDER BY generated_ts DESC LIMIT 1"
     ).fetchone()
-    return row is not None
+    return row is not None and row[0] == generation_key(generated) and row[1] == pack_digest(pack)
+
+
+def _validate_history_days(value: int) -> None:
+    if not 1 <= value <= MAX_HISTORY_DAYS:
+        raise ObservationError(f"history_days must be between 1 and {MAX_HISTORY_DAYS}")
 
 
 def resolve_history_days(config_path: Path) -> tuple[int, str]:
@@ -494,6 +528,7 @@ def resolve_history_days(config_path: Path) -> tuple[int, str]:
         return DEFAULT_HISTORY_DAYS, ""
     value = section[CONFIG_HISTORY_KEY]
     if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        _validate_history_days(value)
         return value, ""
     return DEFAULT_HISTORY_DAYS, (
         f"{CONFIG_SECTION}.{CONFIG_HISTORY_KEY} in {config_path} must be a positive integer;"

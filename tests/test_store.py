@@ -23,10 +23,6 @@ ROADMAP_TABLES = {
     "pack_generations",
     "pack_observations",
 }
-# Migration numbers held for a change that may land after a later number. The runner applies
-# any version it has not recorded, in version order, so a gap is tolerated; only these may be
-# missing.
-RESERVED_MIGRATION_GAPS = {8}
 T0 = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC)
 
 
@@ -77,7 +73,7 @@ def test_packaged_migrations_are_found_in_order():
     assert migrations[0].name == "0001_initial.sql"
     versions = [m.version for m in migrations]
     assert versions == sorted(set(versions))
-    assert set(range(1, versions[-1] + 1)) - set(versions) <= RESERVED_MIGRATION_GAPS
+    assert versions == list(range(1, 10))
 
 
 def test_migrate_creates_the_roadmap_tables(conn):

@@ -396,9 +396,8 @@ def cached_pack_age(meta: Any, now: datetime) -> timedelta | None:
     return now - min(stamps)
 
 
-def read_cached_meta(pack_dir: Path = PACK_DIR) -> dict | None:
-    """The cached meta when the pack and its meta are both readable and agree on the pack's
-    ``generated_at``; None otherwise (missing, unreadable, or out of step after a crash)."""
+def read_cached_pack(pack_dir: Path = PACK_DIR) -> tuple[dict, dict] | None:
+    """The cached pack and its meta when both are readable and their generations agree."""
     try:
         meta = json.loads((pack_dir / META_FILE).read_text(encoding="utf-8"))
         pack = json.loads((pack_dir / PACK_FILE).read_text(encoding="utf-8"))
@@ -409,7 +408,12 @@ def read_cached_meta(pack_dir: Path = PACK_DIR) -> dict | None:
     generated = meta.get("generated_at")
     if not isinstance(generated, str) or generated != pack.get("generated_at"):
         return None
-    return meta
+    return pack, meta
+
+
+def read_cached_meta(pack_dir: Path = PACK_DIR) -> dict | None:
+    cached = read_cached_pack(pack_dir)
+    return None if cached is None else cached[1]
 
 
 # --- the scheduled pull's scope check -------------------------------------------------------

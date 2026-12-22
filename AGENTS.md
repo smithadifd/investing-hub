@@ -81,13 +81,16 @@ with `advisor:write`, and continues only on IC's exact missing-scope refusal (HT
 `refused (<reason>)`: `write-capable` (the read succeeded), `token-rejected` (401),
 `forbidden-other` (any other 403), `no-answer` (timeout, no connection, unreadable reply) or
 `unexpected-status`. It then needs a successful pack read. It needs an existing store with
-migration 0009 (`--db PATH`, default `data/hub.db`). One store transaction records the pack's
-generation and its observations, writes `pack-latest.json` and `pack-meta.json`, and commits
-last, so a crash at any point leaves the store at the previous generation and the next run
-records the pack again; a pack already recorded writes no observations, and a pack older than
-the newest recorded one is refused. It prints the stored line and one line of counts (items,
-changes, unchanged, baselines, rebaselined, unknown, ambiguous), never names or values.
-History is kept for `pack_pull.history_days` (default 60) days back from the newest generation.
+migration 0009 (`--db PATH`, default `data/hub.db`). It commits the generation, content digest and
+observations before publishing `pack-latest.json` and `pack-meta.json`. A stopped publication is
+repaired on retry without recording or reporting changes again; the cache is only fresh when it
+agrees with the newest committed generation and its digest. Publication holds a store writer lock
+and refuses to overwrite a newer concurrent generation. Conflicting content with the same
+`generated_at`, or a pack older than the newest recorded one, is refused without replacing the cache.
+It prints the stored line and one line of counts (items, changes, unchanged, baselines,
+rebaselined, unknown, ambiguous), never names or values. History is kept for
+`pack_pull.history_days` (default 60, maximum 999999) days back from the newest generation;
+an oversized setting is refused before fetching.
 `--max-age H` (both forms) does nothing when the cached pack, aged from the older of its
 `generated_at` and `fetched_at`, is younger than `H` hours and the pack file and its meta agree;
 the scheduled form also needs that generation recorded, and it still checks the token first.
