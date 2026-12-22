@@ -148,8 +148,9 @@ The stateful producer read is a library function, `hub.producers.consume(conn, s
 `hub sweep` runs it. It owns one transaction: accepted candidates become
 findings, the week-ahead beats are recorded in `beat_baseline`, and the triage cursor moves,
 all committed together or not at all. An optional `before_commit(conn, result)` hook runs after
-those writes, inside the transaction; any exception, including `BaseException`, rolls everything
-back. The sweep uses it to record coverage findings and its run before the cursor can commit.
+those writes, inside the transaction; any exception, including `BaseException` or a deferred
+constraint failure at commit, rolls everything back. The sweep uses it to append candidate
+outcomes to `sweep_reads`, record coverage findings and its run before the cursor can commit.
 After a commit, refused triage candidates are not re-read: the cursor moves past them too, so
 callers must treat `ConsumeResult.refused` as needing attention. A beat that merely exists is a
 silent baseline: it writes no `beats_proposals` row and the pulse composer never scores it.
@@ -186,16 +187,25 @@ Activity (`active` or `quiet`) is set by the read, never by the sweep, and the s
 `--titles`. A real run consumes the producers, records coverage gaps (an unmapped holding, a
 thesis document that gives no view or has malformed views, one that cannot be read, an
 `unknown` write) through `store.record_finding` with a low score, stores the run in
-`sweep_runs` as `sweep-<date>` with the observations and candidate evidence it used, all in
-the consume transaction. A store failure or a crash before commit rolls back the findings,
-beats, cursor and run, so a retry reads the same records and refusals. An unexpected producer
+`sweep_runs` as `sweep-<date>` with its observations, and candidate outcomes in append-only
+`sweep_reads`, all in the consume transaction. A store failure or a crash before commit rolls back
+the findings, beats, cursor, reads and run, so a retry reads the same records and refusals. An
+unexpected producer
 read or hook exception rolls back consume, then records an incomplete run with every producer
 `not-run` and its exception reason. If that fallback cannot be recorded, the sweep fails;
 process interruptions propagate after rollback without a run record. After commit it writes
 `out/sweep/<date>.md` and `<date>.json`; a stopped file write is repaired by a rerun.
-A rerun for the same date replaces the row and files, retains consumed candidate and refusal
-evidence, and adds no finding row; its comparison baseline stays the newest earlier run.
-`--dry-run` prints the same block and writes nothing: no consume, no finding, no run, no file.
+A rerun for the same date replaces the run row and files; its comparison baseline stays the
+newest earlier run. Candidate outcomes are immutable rows keyed by date, producer, outcome,
+reason and content-copy key. Refusal counts come only from these rows, so a same-day source fix
+does not erase earlier refusals. Summaries separate earlier refusals from this run's refusals.
+Counting measures content multiplicity, not arrivals: each date keeps the highest number of
+identical copies seen in a committed read. Queue keys use inbox basename, raw line bytes and
+whole-file copy number, not cursor position or inode; other producers use evidence without
+its timestamp, source id and copy number. An undetected queue rewrite remains an under-read;
+replays add no evidence. The fallback writes only the run row and preserves prior reads.
+`--dry-run` merges stored rows with preview outcomes by the same tuple in memory and writes
+nothing: no consume, no finding, no run, no file.
 
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming

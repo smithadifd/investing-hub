@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -422,7 +423,7 @@ def test_a_refused_producer_candidate_makes_coverage_incomplete(db, tmp_path, ro
     for result in (dry, real):
         check = result.check("producer:triage-queue")
         assert check.status == sweep.NOT_RUN
-        assert check.summary.startswith("reached, but 1 of 4 candidate(s) refused")
+        assert "refusing in this run: 1" in check.summary
         assert result.coverage == sweep.INCOMPLETE
     assert real.found["refused"] == 1
 
@@ -430,43 +431,30 @@ def test_a_refused_producer_candidate_makes_coverage_incomplete(db, tmp_path, ro
 def test_same_date_reruns_retain_refusals_and_consumed_candidate_evidence(db, tmp_path, roots):
     conn, _ = db
     _ready(conn, tmp_path)
-    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
-    with queue.open("a", encoding="utf-8") as fh:
-        fh.write(
-            '{"queued": "2026-03-01T00:00:00Z", "account": "synthetic",'
-            ' "subject": "Synthetic refused record"}\n'
-        )
+    _append_refused(roots)
     first = _run(conn, tmp_path, roots)
     assert first.coverage == sweep.INCOMPLETE
-    first_row = conn.execute("SELECT evidence FROM sweep_runs").fetchone()
-    evidence = json.loads(first_row["evidence"])
-    assert evidence["found"]["refused_lines"] == first.found["refused_lines"]
-    refused = [
-        c for c in evidence["candidates"] if c["producer"] == "triage-queue" and not c["source_id"]
-    ]
-    assert len(refused) == 1
-    assert refused[0]["evidence_identity"]
+    rows = sweep._read_rows(conn, DAY)
+    assert sum(r["outcome"] == "refused" for r in rows) == 1
+    assert first.candidates
     finding_count = _count(conn, "findings")
-
     for dry_run in (True, False, False):
         rerun = _run(conn, tmp_path, roots, dry_run=dry_run)
         assert rerun.coverage == sweep.INCOMPLETE
-        assert rerun.check("producer:triage-queue").status == sweep.NOT_RUN
-        assert rerun.check("producer:triage-queue").data["refused"] == 1
-        assert rerun.found["refused"] == 1
+        check = rerun.check("producer:triage-queue")
+        assert check.status == sweep.NOT_RUN
+        assert check.data["refused"] == rerun.found["refused"] == 1
         assert rerun.found["refused_lines"] == first.found["refused_lines"]
-        assert rerun.candidates == first.candidates
-        assert "earlier same-date consume refused 1" in sweep.render(rerun)
+        assert rerun.candidates == first.candidates, "accepted evidence must survive cursor advance"
+        assert "refused earlier on 2026-03-05: 1; refusing in this run: 0" in check.summary
         assert "Synthetic refused record" not in sweep.render(rerun)
         assert "Synthetic refused record" not in json.dumps(sweep.to_json(rerun))
         assert "Synthetic refused record" in json.dumps(sweep.to_json(rerun, titles=True))
-        row = conn.execute("SELECT coverage, evidence, runs FROM sweep_runs").fetchone()
-        assert row["coverage"] == sweep.INCOMPLETE
-        retained = json.loads(row["evidence"])
-        assert retained["candidates"] == evidence["candidates"]
-        assert retained["found"]["refused_lines"] == evidence["found"]["refused_lines"]
+        assert sweep._read_rows(conn, DAY) == rows
+        evidence = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
+        assert set(evidence) == {"gaps"}, "run JSON must not own candidate or refusal history"
         assert _count(conn, "findings") == finding_count
-    assert row["runs"] == 3
+    assert conn.execute("SELECT runs FROM sweep_runs").fetchone()[0] == 3
 
 
 def _append_refused(roots, subject="Synthetic refused record"):
@@ -486,14 +474,13 @@ def test_separate_same_date_refusals_are_all_counted(db, tmp_path, roots):
     assert second.check("producer:triage-queue").data["refused"] == 2
     assert len(second.found["refused_lines"]) == 2
     assert first.found["refused_lines"][0] in second.found["refused_lines"]
-    assert "Second synthetic refusal" in second.found["refused_lines"][1]
+    assert any("Second synthetic refusal" in line for line in second.found["refused_lines"])
     for dry_run in (True, False):
         rerun = _run(conn, tmp_path, roots, dry_run=dry_run)
         assert rerun.found["refused"] == 2
         assert rerun.check("producer:triage-queue").data["refused"] == 2
         assert rerun.coverage == sweep.INCOMPLETE
-    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
-    assert stored["found"]["refused"] == 2
+    assert len(_refused_rows(conn)) == 2
 
 
 def test_identical_refusal_lines_count_distinct_records_not_reruns(db, tmp_path, roots):
@@ -512,8 +499,8 @@ def test_identical_refusal_lines_count_distinct_records_not_reruns(db, tmp_path,
         rerun = _run(conn, tmp_path, roots)
         assert rerun.found["refused"] == expected, "distinct refusal records must survive retention"
         assert rerun.check("producer:triage-queue").data["refused"] == expected
-        records = rerun.found["refused_records"]
-        assert len({record["identity"] for record in records}) == expected
+        records = _refused_rows(conn)
+        assert len({record["record_key"] for record in records}) == expected
         assert len(rerun.found["refused_lines"]) == expected
         assert len(set(rerun.found["refused_lines"])) == 1
 
@@ -522,56 +509,7 @@ def test_identical_refusal_lines_count_distinct_records_not_reruns(db, tmp_path,
     replay = _run(conn, tmp_path, roots)
     assert replay.found["refused"] == 3
     assert replay.check("producer:triage-queue").data["refused"] == 3
-    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
-    assert stored["found"]["refused_records"] == replay.found["refused_records"]
-
-
-def test_legacy_refusal_lines_without_identities_are_retained_as_is(db, tmp_path, roots):
-    conn, _ = db
-    _ready(conn, tmp_path)
-    _append_refused(roots)
-    first = _run(conn, tmp_path, roots)
-    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
-    stored["found"].pop("refused_records", None)
-    stored["found"]["refused_lines"] *= 2
-    conn.execute("UPDATE sweep_runs SET evidence = ?", (json.dumps(stored),))
-    rerun = _run(conn, tmp_path, roots)
-    assert rerun.found["refused_lines"] == first.found["refused_lines"] * 2
-    assert rerun.found["refused"] == 2
-    assert rerun.check("producer:triage-queue").data["refused"] == 2
-
-
-@pytest.mark.parametrize(
-    "evidence",
-    [
-        "{",
-        "null",
-        "[]",
-        "{}",
-        '{"candidates": null, "found": {}}',
-        '{"candidates": [null], "found": {}}',
-        '{"candidates": [], "found": null}',
-        '{"candidates": [], "found": {"refused_lines": null}}',
-        '{"candidates": [], "found": {"refused_lines": [null]}}',
-    ],
-)
-@pytest.mark.parametrize("dry_run", [True, False])
-def test_unreadable_same_date_evidence_fails_closed(db, tmp_path, roots, evidence, dry_run):
-    conn, _ = db
-    _ready(conn, tmp_path)
-    _run(conn, tmp_path, roots)
-    conn.execute("PRAGMA ignore_check_constraints = ON")
-    conn.execute("UPDATE sweep_runs SET evidence = ?", (evidence,))
-    conn.execute("PRAGMA ignore_check_constraints = OFF")
-    result = _run(conn, tmp_path, roots, dry_run=dry_run)
-    assert result.coverage == sweep.INCOMPLETE
-    check = result.check("producer:triage-queue")
-    assert check.status == sweep.NOT_RUN
-    assert "stored same-date producer evidence unreadable" in check.summary
-    if dry_run:
-        assert conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0] == evidence
-    else:
-        assert _run(conn, tmp_path, roots).coverage == sweep.INCOMPLETE
+    assert len(_refused_rows(conn)) == 3
 
 
 def test_an_absent_producer_is_not_reached_and_makes_coverage_incomplete(db, tmp_path, roots):
@@ -908,7 +846,7 @@ def test_consume_hook_failure_rolls_back_and_default_call_still_commits(db, root
     assert result.findings_created == _count(conn, "findings") > 0
     assert _count(conn, "producer_cursors") > 0
     assert len(result.refused) == 1
-    assert "Synthetic refused record" in result.refused[0]
+    assert "Synthetic refused record" in result.refused[0].line
 
 
 def _assert_consume_rolled_back(conn):
@@ -917,6 +855,7 @@ def _assert_consume_rolled_back(conn):
     assert _count(conn, "findings") == 0
     assert _count(conn, "beat_baseline") == 0
     assert _count(conn, "sweep_runs") == 0
+    assert _count(conn, "sweep_reads") == 0
 
 
 def _assert_refusal_recorded(conn, result):
@@ -925,8 +864,7 @@ def _assert_refusal_recorded(conn, result):
     assert result.found["refused"] == 1
     assert "Synthetic refused record" in result.found["refused_lines"][0]
     assert _count(conn, "sweep_runs") == 1
-    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
-    assert stored["found"]["refused_lines"] == result.found["refused_lines"]
+    assert [r["line"] for r in _refused_rows(conn)] == result.found["refused_lines"]
 
 
 def test_a_stop_after_the_run_record_is_repaired_by_the_rerun(tmp_path, roots, monkeypatch, capsys):
@@ -1053,3 +991,465 @@ def _root_args(roots) -> list[str]:
         "--triage-queue-dir",
         str(roots["triage_queue_dir"]),
     ]
+
+
+def test_rename_replay_keeps_one_refusal(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    first = _run(conn, tmp_path, roots)
+    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
+    replacement = queue.with_suffix(".replacement")
+    replacement.write_bytes(queue.read_bytes())
+    replacement.replace(queue)
+    replay = _run(conn, tmp_path, roots)
+    assert replay.found["refused"] == first.found["refused"] == 1, (
+        "renaming unchanged content must not add a refusal"
+    )
+
+
+def _refused_rows(conn, on=DAY):
+    return [r for r in sweep._read_rows(conn, on) if r["outcome"] == "refused"]
+
+
+def _queue_bytes(*, subject="Refusal R", message_id=None):
+    record = {"queued": NOW.isoformat(), "subject": subject}
+    if message_id is not None:
+        record["message_id"] = message_id
+    return (json.dumps(record) + "\n").encode()
+
+
+def _rewrite(queue, content):
+    old = queue.stat().st_mtime_ns
+    queue.write_bytes(content)
+    os.utime(queue, ns=(old + 1_000_000, old + 1_000_000))
+
+
+@pytest.mark.parametrize(
+    "scenario,expected",
+    [
+        ("append", 3),
+        ("clear-cursor", 1),
+        ("edit-refusal", 2),
+        ("edit-accepted", 1),
+        ("shorten-accepted", 1),
+        ("replace-offset", 2),
+        ("truncate-append", 1),
+        ("drop-append-copy", 2),
+        ("edit-first-copy", 3),
+    ],
+)
+def test_queue_content_multiplicity(db, tmp_path, roots, scenario, expected):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
+    sentinel = _queue_bytes(subject="Unchanged sentinel", message_id="sentinel")
+    accepted = _queue_bytes(subject="Long accepted content", message_id="accepted")
+    r = _queue_bytes()
+    x = _queue_bytes(subject="Refusal X")
+    copies = 2 if scenario in ("drop-append-copy", "edit-first-copy") else 1
+    _rewrite(queue, sentinel + accepted + r * copies)
+    _run(conn, tmp_path, roots)
+    original_lines = [row["line"] for row in _refused_rows(conn)]
+    if scenario == "append":
+        for _ in range(2):
+            with queue.open("ab") as fh:
+                fh.write(r)
+            _run(conn, tmp_path, roots)
+    elif scenario == "clear-cursor":
+        conn.execute("DELETE FROM producer_cursors")
+    elif scenario == "edit-refusal":
+        # Line 1 is unchanged: a position key would collide on the edited third line.
+        _rewrite(queue, sentinel + accepted + x)
+    elif scenario == "edit-accepted":
+        _rewrite(queue, sentinel + accepted.replace(b"Long", b"New!") + r)
+    elif scenario == "shorten-accepted":
+        _rewrite(queue, sentinel + _queue_bytes(subject="a", message_id="accepted") + r)
+    elif scenario == "replace-offset":
+        _rewrite(queue, sentinel + accepted)
+        _run(conn, tmp_path, roots)  # Commit the truncated intermediate cursor.
+        with queue.open("ab") as fh:
+            fh.write(x)
+    elif scenario == "truncate-append":
+        _rewrite(queue, sentinel + accepted)
+        _run(conn, tmp_path, roots)
+        with queue.open("ab") as fh:
+            fh.write(r)
+    elif scenario == "drop-append-copy":
+        _rewrite(queue, sentinel + accepted + r)
+        _run(conn, tmp_path, roots)
+        with queue.open("ab") as fh:
+            fh.write(r)
+    elif scenario == "edit-first-copy":
+        _rewrite(queue, sentinel + accepted + x + r)
+    result = _run(conn, tmp_path, roots)
+    assert result.found["refused"] == expected, "content copies, not cursor positions or arrivals"
+    assert len(_refused_rows(conn)) == expected
+    assert all(line in result.found["refused_lines"] for line in original_lines)
+
+
+def test_changed_device_replay_keeps_one_refusal(db, tmp_path, roots, monkeypatch):
+    from hub.producers import triage_queue
+
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    _run(conn, tmp_path, roots)
+    real_stat = Path.stat
+    queue_root = roots["triage_queue_dir"]
+
+    class DeviceStat:
+        def __init__(self, stat):
+            self.stat = stat
+            self.st_dev = stat.st_dev + 1
+
+        def __getattr__(self, name):
+            return getattr(self.stat, name)
+
+    def device_stat(path, *args, **kwargs):
+        stat = real_stat(path, *args, **kwargs)
+        return DeviceStat(stat) if path.parent == queue_root else stat
+
+    monkeypatch.setattr(triage_queue.Path, "stat", device_stat)
+    result = _run(conn, tmp_path, roots)
+    assert result.check("producer:triage-queue").data["candidates"] > 0
+    assert result.found["refused"] == 1, "device changes must only replay, not add evidence"
+
+
+def test_refusals_are_scoped_to_sweep_date(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    _run(conn, tmp_path, roots)
+    tomorrow = DAY + timedelta(days=1)
+    next_day = _run(conn, tmp_path, roots, on=tomorrow)
+    assert next_day.coverage == sweep.COMPLETE
+    assert next_day.found["refused"] == 0
+    assert _run(conn, tmp_path, roots).found["refused"] == 1
+
+
+def _reread(monkeypatch, roots, producer="mv-analyst", *, status="ok", **fields):
+    candidate = producers.Candidate(
+        producer=producer,
+        kind="synthetic_candidate",
+        summary="Synthetic content",
+        source_path=str(roots["mv_analyst_root"] / "synthetic.md"),
+        as_of=NOW.isoformat(),
+        source_id="synthetic-source",
+        **fields,
+    )
+    candidates = [candidate]
+
+    def report(_root=None):
+        return producers.ProducerReport(producer, list(candidates), status)
+
+    if producer == "mv-analyst":
+        monkeypatch.setattr(producers, "mv_analyst_candidates", report)
+    else:
+        monkeypatch.setattr(producers, "read_week_ahead", lambda _root=None: (report(), []))
+        monkeypatch.setattr(producers, "week_ahead_candidates", report)
+    return candidates
+
+
+def test_reread_refusal_keys_cover_fields_not_timestamps(db, tmp_path, roots, monkeypatch):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    candidates = _reread(monkeypatch, roots, identity="fixed", theme="bad theme")
+    _run(conn, tmp_path, roots)
+    candidates[0] = replace(candidates[0], as_of="2026-03-06T00:00:00Z")
+    assert _run(conn, tmp_path, roots).found["refused"] == 1
+    candidates[0] = replace(candidates[0], theme="other bad theme")
+    assert _run(conn, tmp_path, roots).found["refused"] == 2
+    assert len(_refused_rows(conn)) == 2
+
+
+def test_reread_duplicate_copies_and_dry_overlap(db, tmp_path, roots, monkeypatch):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    candidates = _reread(monkeypatch, roots, theme="bad theme")
+    candidates.append(candidates[0])
+    _run(conn, tmp_path, roots)
+    before = sweep._read_rows(conn, DAY)
+    for dry_run in (True, False):
+        result = _run(conn, tmp_path, roots, dry_run=dry_run)
+        assert result.found["refused"] == 2, "unchanged re-read copies must not increase counts"
+    assert sweep._read_rows(conn, DAY) == before
+
+
+@pytest.mark.parametrize("degraded", [False, True])
+def test_week_ahead_refusals_keep_date_incomplete_after_fix(
+    db, tmp_path, roots, monkeypatch, degraded
+):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    candidates = _reread(monkeypatch, roots, "week-ahead", status="degraded" if degraded else "ok")
+    candidates[0] = replace(candidates[0], source_id="")
+    _run(conn, tmp_path, roots)
+    candidates[0] = replace(candidates[0], as_of="2026-03-06T00:00:00Z")
+    assert _run(conn, tmp_path, roots).found["refused"] == 1
+    tomorrow = DAY + timedelta(days=1)
+    assert _run(conn, tmp_path, roots, on=tomorrow).found["refused"] == 1
+    candidates[0] = replace(candidates[0], source_id="fixed")
+    result = _run(conn, tmp_path, roots)
+    assert result.coverage == sweep.INCOMPLETE
+    assert "refused earlier on 2026-03-05: 1; refusing in this run: 0" in (
+        result.check("producer:week-ahead").summary
+    )
+    if not degraded:
+        assert (
+            _run(conn, tmp_path, roots, on=tomorrow + timedelta(days=1)).coverage == sweep.COMPLETE
+        )
+
+
+def test_refusal_counts_group_by_producer(db, tmp_path, roots, monkeypatch):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _reread(monkeypatch, roots, theme="bad theme")
+    _append_refused(roots)
+    result = _run(conn, tmp_path, roots)
+    assert result.found["refused"] == 2
+    for name, expected in (("mv-analyst", 1), ("triage-queue", 1), ("week-ahead", 0)):
+        check = result.check(f"producer:{name}")
+        assert check.data["refused"] == expected, "counts must be grouped by producer"
+        assert check.status == (sweep.NOT_RUN if expected else sweep.OK)
+
+
+@pytest.mark.parametrize("first_refused", [False, True])
+def test_same_content_keeps_both_outcomes(db, tmp_path, roots, monkeypatch, first_refused):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _reread(monkeypatch, roots)
+    real = store.record_finding
+
+    def refuse(connection, **kwargs):
+        if kwargs["source_identity"] == "mv-analyst":
+            raise store.StoreError("synthetic changed rule")
+        return real(connection, **kwargs)
+
+    monkeypatch.setattr(store, "record_finding", refuse if first_refused else real)
+    _run(conn, tmp_path, roots)
+    monkeypatch.setattr(store, "record_finding", real if first_refused else refuse)
+    result = _run(conn, tmp_path, roots)
+    rows = [r for r in sweep._read_rows(conn, DAY) if r["producer"] == "mv-analyst"]
+    assert {r["outcome"] for r in rows} == {"recorded", "refused"}
+    assert len({r["record_key"] for r in rows}) == 1
+    assert result.coverage == sweep.INCOMPLETE, "later acceptance cannot erase a refusal"
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_same_key_retains_different_refusal_reasons(db, tmp_path, roots, monkeypatch, preview):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _reread(monkeypatch, roots)
+    real = store.validate_finding
+    reason = "reason A"
+
+    def changed_rule(**kwargs):
+        if kwargs["source_identity"] == "mv-analyst":
+            raise store.StoreError(reason)
+        return real(**kwargs)
+
+    monkeypatch.setattr(store, "validate_finding", changed_rule)
+    _run(conn, tmp_path, roots)
+    reason = "reason B"
+    result = _run(conn, tmp_path, roots, dry_run=preview)
+    assert result.found["refused"] == 2, "reason belongs in the outcome tuple"
+    assert any("reason A" in line for line in result.found["refused_lines"])
+    assert any("reason B" in line for line in result.found["refused_lines"])
+    assert len(_refused_rows(conn)) == (1 if preview else 2)
+
+
+@pytest.mark.parametrize(
+    "fields,reason",
+    [
+        ({"deadline": "not-a-date"}, "deadline not an ISO date"),
+        ({"theme": "not a slug"}, "theme not a slug"),
+    ],
+)
+def test_preview_uses_shared_finding_validation(db, tmp_path, roots, monkeypatch, fields, reason):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    candidates = _reread(monkeypatch, roots)
+    _run(conn, tmp_path, roots)
+    before = sweep._read_rows(conn, DAY)
+    candidates[0] = replace(candidates[0], **fields)
+    result = _run(conn, tmp_path, roots, dry_run=True)
+    assert result.found["refused"] == 1, "preview must validate all refusal-relevant fields"
+    assert reason in result.found["refused_lines"][0]
+    assert sweep._read_rows(conn, DAY) == before
+    assert _run(conn, tmp_path, roots).found["refused"] == 1
+
+
+def test_preview_preserves_recorded_and_refused_same_key(db, tmp_path, roots, monkeypatch):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _reread(monkeypatch, roots)
+    _run(conn, tmp_path, roots)
+    before = sweep._read_rows(conn, DAY)
+    real = store.validate_finding
+
+    def changed_rule(**kwargs):
+        if kwargs["source_identity"] == "mv-analyst":
+            raise store.StoreError("new refusal rule")
+        return real(**kwargs)
+
+    monkeypatch.setattr(store, "validate_finding", changed_rule)
+    result = _run(conn, tmp_path, roots, dry_run=True)
+    assert result.found["refused"] == 1
+    assert any(c["producer"] == "mv-analyst" for c in result.candidates)
+    assert sweep._read_rows(conn, DAY) == before
+
+
+def test_fallback_does_not_poison_repaired_run_or_erase_history(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
+    clean = queue.read_bytes()
+    queue.write_bytes(clean + b'{"queued": "2026-03-05", "subject": "\xff"}\n')
+    assert _run(conn, tmp_path, roots).coverage == sweep.INCOMPLETE
+    assert sweep._read_rows(conn, DAY) == []
+    queue.write_bytes(clean)
+    assert _run(conn, tmp_path, roots).coverage == sweep.COMPLETE
+    _append_refused(roots)
+    _run(conn, tmp_path, roots)
+    rows = sweep._read_rows(conn, DAY)
+    clean = queue.read_bytes()
+    queue.write_bytes(clean + b'{"queued": "2026-03-05", "subject": "\xff"}\n')
+    failed_read = _run(conn, tmp_path, roots)
+    assert failed_read.found["refused"] == 1, "fallback must derive history from sweep_reads"
+    assert "refused earlier on 2026-03-05: 1" in failed_read.check("producer:triage-queue").summary
+    assert sweep._read_rows(conn, DAY) == rows
+    queue.write_bytes(clean)
+    assert _run(conn, tmp_path, roots).coverage == sweep.INCOMPLETE
+    absent = dict(roots, triage_queue_dir=tmp_path / "absent")
+    result = _run(conn, tmp_path, absent)
+    assert "not reached" in result.check("producer:triage-queue").summary
+    assert "refused earlier on 2026-03-05: 1" in result.check("producer:triage-queue").summary
+    assert result.found["refused"] == 1
+
+
+def test_read_row_write_failure_rolls_back_consume(db, tmp_path, roots, monkeypatch):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    real = sweep._write_reads
+
+    def fail(*_args):
+        raise sqlite3.OperationalError("synthetic read row failure")
+
+    monkeypatch.setattr(sweep, "_write_reads", fail)
+    with pytest.raises(
+        sweep.SweepError, match="run record not written: synthetic read row failure"
+    ):
+        _run(conn, tmp_path, roots)
+    _assert_consume_rolled_back(conn)
+    monkeypatch.setattr(sweep, "_write_reads", real)
+    _assert_refusal_recorded(conn, _run(conn, tmp_path, roots))
+
+
+def test_deferred_commit_failure_rolls_back_consume(db, roots):
+    conn, _ = db
+
+    def orphan(connection, _result):
+        connection.execute(
+            "INSERT INTO sweep_reads VALUES"
+            " ('2026-03-05', 'triage-queue', 'triage_record', 'refused', 'no source id', ?,"
+            " '', 'evidence', 'Synthetic orphan', '2026-03-05')",
+            ("a" * 64,),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        producers.consume(conn, scorer=lambda _: 0.5, before_commit=orphan, **roots)
+    _assert_consume_rolled_back(conn)
+    result = producers.consume(conn, scorer=lambda _: 0.5, **roots)
+    assert result.findings_created > 0
+    assert _count(conn, "producer_cursors") > 0
+
+
+@pytest.mark.parametrize("old_store", [False, True])
+def test_dry_preview_merges_rows_without_writes(db, tmp_path, roots, old_store):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    if old_store:
+        conn.execute("DROP TABLE sweep_reads")
+        conn.execute("DROP TABLE sweep_runs")
+    else:
+        _run(conn, tmp_path, roots)
+    _append_refused(roots)
+    before = list(conn.iterdump())
+    result = _run(conn, tmp_path, roots, dry_run=True)
+    assert result.found["refused"] == 2, "preview merges stored and new content copies"
+    assert result.coverage == sweep.INCOMPLETE
+    assert list(conn.iterdump()) == before, "dry preview must never write"
+
+
+def test_read_writer_is_insert_only_and_idempotent(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    _run(conn, tmp_path, roots)
+    row = _refused_rows(conn)[0]
+    sweep._write_reads(conn, DAY, [row, row, dict(row, line="Changed text")], NOW)
+    assert _refused_rows(conn) == [row], "duplicate writes must preserve the first evidence"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE sweep_reads SET line = 'changed'",
+        "DELETE FROM sweep_reads",
+        "INSERT OR REPLACE INTO sweep_reads SELECT * FROM sweep_reads",
+        "INSERT OR IGNORE INTO sweep_reads SELECT * FROM sweep_reads",
+        "INSERT INTO sweep_reads SELECT * FROM sweep_reads WHERE true"
+        " ON CONFLICT DO UPDATE SET line = 'changed'",
+        "INSERT INTO sweep_reads SELECT * FROM sweep_reads WHERE true ON CONFLICT DO NOTHING",
+    ],
+)
+def test_schema_rejects_every_existing_tuple_write(db, tmp_path, roots, statement):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    _run(conn, tmp_path, roots)
+    rows = sweep._read_rows(conn, DAY)
+    assert conn.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+    with pytest.raises(sqlite3.IntegrityError, match="sweep read"):
+        conn.execute(statement)
+    assert sweep._read_rows(conn, DAY) == rows
+
+
+def test_schema_has_no_rowid_replace_collision(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    _run(conn, tmp_path, roots)
+    rows = _refused_rows(conn)
+    # An absent tuple cannot use an explicit rowid to replace an existing tuple.
+    with pytest.raises(sqlite3.OperationalError, match="rowid"):
+        conn.execute(
+            "INSERT OR REPLACE INTO sweep_reads"
+            " (rowid, sweep_date, producer, kind, outcome, reason, record_key, source_id,"
+            " evidence_identity, line, first_run_at)"
+            " VALUES (1, '2026-03-05', 'triage-queue', 'triage_record', 'refused',"
+            " 'new refusal', ?, '', 'evidence', 'New tuple', '2026-03-05')",
+            ("f" * 64,),
+        )
+    assert _refused_rows(conn) == rows, "a rowid collision must not erase refusal R"
+
+
+def test_parent_replace_preserves_children_and_delete_fails_at_commit(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots)
+    _run(conn, tmp_path, roots)
+    rows = sweep._read_rows(conn, DAY)
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("INSERT OR REPLACE INTO sweep_runs SELECT * FROM sweep_runs")
+    conn.execute("COMMIT")
+    assert sweep._read_rows(conn, DAY) == rows
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("DELETE FROM sweep_runs")
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        conn.execute("COMMIT")
+    conn.execute("ROLLBACK")
+    assert sweep._read_rows(conn, DAY) == rows

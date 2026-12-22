@@ -335,6 +335,33 @@ class _Txn:
             self.conn.execute("ROLLBACK")
 
 
+def validate_finding(
+    *,
+    kind: str,
+    subject_key: str,
+    source_identity: str,
+    score: float,
+    evidence: Mapping,
+    evidence_identity: str,
+    deadline: str | None = None,
+    theme: str | None = None,
+) -> str:
+    """Validate without writing; return the canonical evidence used by the writer."""
+    parts = (kind, subject_key, source_identity)
+    if any(not isinstance(p, str) or not p.strip() for p in parts):
+        raise _refuse("incomplete key")
+    body = _canonical_evidence(evidence)
+    if not isinstance(evidence_identity, str) or not evidence_identity.strip():
+        raise _refuse("empty evidence identity")
+    if deadline is not None and (not isinstance(deadline, str) or not _is_iso_date(deadline)):
+        raise _refuse("deadline not an ISO date")
+    if theme is not None and (not isinstance(theme, str) or _THEME_SLUG.fullmatch(theme) is None):
+        raise _refuse("theme not a slug")
+    if isinstance(score, bool) or not isinstance(score, int | float) or score != score:
+        raise _refuse("score not a number")
+    return body
+
+
 def record_finding(
     conn: sqlite3.Connection,
     *,
@@ -360,17 +387,16 @@ def record_finding(
     Runs in the caller's transaction when one is open, else in its own.
     """
     parts = (kind, subject_key, source_identity)
-    if any(not isinstance(p, str) or not p.strip() for p in parts):
-        raise _refuse("incomplete key")
-    body = _canonical_evidence(evidence)
-    if not isinstance(evidence_identity, str) or not evidence_identity.strip():
-        raise _refuse("empty evidence identity")
-    if deadline is not None and (not isinstance(deadline, str) or not _is_iso_date(deadline)):
-        raise _refuse("deadline not an ISO date")
-    if theme is not None and (not isinstance(theme, str) or _THEME_SLUG.fullmatch(theme) is None):
-        raise _refuse("theme not a slug")
-    if isinstance(score, bool) or not isinstance(score, int | float) or score != score:
-        raise _refuse("score not a number")
+    body = validate_finding(
+        kind=kind,
+        subject_key=subject_key,
+        source_identity=source_identity,
+        score=score,
+        evidence=evidence,
+        evidence_identity=evidence_identity,
+        deadline=deadline,
+        theme=theme,
+    )
     require_schema(conn, FINDINGS_SCHEMA_VERSION, "record finding")
     stamp = _timestamp(now)
     with _Txn(conn):

@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -87,8 +89,8 @@ class Candidate:
     source_id: str = ""
     deadline: str | None = None
     theme: str | None = None
-    # Queue record identity (file identity and byte position), independent of display text.
-    record_identity: str = ""
+    # Queue content key, including its copy number across the whole file.
+    record_key: str = ""
 
 
 def candidate_evidence(candidate: Candidate) -> dict[str, str]:
@@ -102,9 +104,9 @@ def candidate_evidence(candidate: Candidate) -> dict[str, str]:
     }
     if candidate.identity:
         evidence["identity"] = candidate.identity
-    if candidate.deadline:
+    if candidate.deadline is not None:
         evidence["deadline"] = candidate.deadline
-    if candidate.theme:
+    if candidate.theme is not None:
         evidence["theme"] = candidate.theme
     return evidence
 
@@ -142,3 +144,20 @@ class ProducerReport:
     @property
     def count(self) -> int:
         return len(self.candidates)
+
+
+def keyed_candidates(reports: list[ProducerReport]) -> Iterator[tuple[Candidate, str]]:
+    """Content multiplicity per read; timestamps and cursor positions are not record keys."""
+    copies: Counter[str] = Counter()
+    for report in reports:
+        for candidate in report.candidates:
+            if candidate.record_key:
+                yield candidate, candidate.record_key
+                continue
+            evidence = candidate_evidence(candidate)
+            del evidence["as_of"]
+            content = json.dumps([evidence, candidate.source_id], sort_keys=True, ensure_ascii=True)
+            n = copies[content]
+            copies[content] += 1
+            key = hashlib.sha256(json.dumps([content, n]).encode()).hexdigest()
+            yield candidate, key

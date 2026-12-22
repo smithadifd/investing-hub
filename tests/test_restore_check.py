@@ -250,8 +250,8 @@ def test_summary_counts_warnings(live, good_backup, capsys):
     # live store produces one PASS row in the restore-check output, so adding a
     # table bumps it. ic_writes (migration 0006) is the twelfth, beat_baseline (0008)
     # the thirteenth, pack_generations and pack_observations (0009) the next two, and
-    # sweep_runs (0010) the one after.
-    assert summary == "PASS: 18 passed, 2 warned, 0 failed"
+    # sweep_runs and sweep_reads (0010) the next two.
+    assert summary == "PASS: 19 passed, 2 warned, 0 failed"
 
 
 def test_summary_without_warnings_says_all_passed(live, good_backup, capsys):

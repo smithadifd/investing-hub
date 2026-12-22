@@ -27,6 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from hub import store
 from hub.producers.common import (
@@ -44,6 +45,7 @@ from hub.producers.common import (
     ProducerReport,
     candidate_evidence,
     candidate_evidence_identity,
+    keyed_candidates,
 )
 from hub.producers.mv_analyst import mv_analyst_candidates
 from hub.producers.triage_queue import read_triage_queue, triage_queue_candidates, write_cursor
@@ -94,6 +96,54 @@ def status_reports(
     ]
 
 
+class Refusal(NamedTuple):
+    """A refused content copy; the reason is part of its append-only sweep identity."""
+
+    producer: str
+    kind: str
+    key: str
+    reason: str
+    line: str
+
+
+def finding_fields(candidate: Candidate, score: float) -> dict:
+    """The same non-writing validation inputs for consume and sweep previews."""
+    return dict(
+        kind=candidate.kind,
+        subject_key=candidate.source_id,
+        source_identity=candidate.producer,
+        score=score,
+        evidence=candidate_evidence(candidate),
+        evidence_identity=candidate_evidence_identity(candidate),
+        deadline=candidate.deadline,
+        theme=candidate.theme,
+    )
+
+
+def validate_candidate(candidate: Candidate, key: str, score: float) -> Refusal | None:
+    """Return the refusal, if any, without opening a transaction or writing a finding."""
+    if not candidate.source_id.strip():
+        reason = "no source id"
+    else:
+        try:
+            store.validate_finding(**finding_fields(candidate, score))
+        except store.StoreError as exc:
+            reason = str(exc)
+        else:
+            return None
+    return refusal(candidate, key, reason)
+
+
+def refusal(candidate: Candidate, key: str, reason: str) -> Refusal:
+    return Refusal(
+        candidate.producer,
+        candidate.kind,
+        key,
+        reason,
+        f"{candidate.producer} {candidate.kind}: {reason} — {candidate.summary}",
+    )
+
+
 @dataclass(frozen=True)
 class ConsumeResult:
     """What one ``consume`` stored."""
@@ -103,11 +153,8 @@ class ConsumeResult:
     findings_updated: int
     findings_reopened: int
     beats_baselined: int
-    # One line per candidate whose finding was refused (no stable source id,
-    # or a field outside the finding grammar). Refused candidates write no row.
-    refused: tuple[str, ...]
-    # Aligned with refused; queue records use file/position, others use candidate evidence.
-    refused_identities: tuple[str, ...] = ()
+    # Refused candidates write no finding; the sweep records these in its pre-commit hook.
+    refused: tuple[Refusal, ...]
 
 
 def consume(
@@ -143,50 +190,33 @@ def consume(
     mv_report = mv_analyst_candidates(mv_analyst_root)
     wa_report, beats = read_week_ahead(week_ahead_root)
     created = updated = reopened = baselined = 0
-    refused: list[str] = []
-    refused_identities: list[str] = []
+    refused: list[Refusal] = []
     conn.execute("BEGIN IMMEDIATE")
     try:
         tq_report, cursor_updates = read_triage_queue(triage_queue_dir, conn)
         reports = [mv_report, wa_report, tq_report]
-        for report in reports:
-            for candidate in report.candidates:
-                if not candidate.source_id.strip():
-                    refused.append(
-                        f"{candidate.producer} {candidate.kind}: no source id — {candidate.summary}"
-                    )
-                    refused_identities.append(
-                        f"{candidate.producer}:{candidate.kind}:"
-                        f"{candidate.record_identity or candidate_evidence_identity(candidate)}"
-                    )
-                    continue
-                try:
-                    write = store.record_finding(
-                        conn,
-                        kind=candidate.kind,
-                        subject_key=candidate.source_id,
-                        source_identity=candidate.producer,
-                        subject=candidate.summary,
-                        score=scorer(candidate),
-                        evidence=candidate_evidence(candidate),
-                        evidence_identity=candidate_evidence_identity(candidate),
-                        deadline=candidate.deadline,
-                        theme=candidate.theme,
-                        now=now,
-                    )
-                except store.StoreError as exc:
-                    refused.append(f"{candidate.producer} {candidate.kind}: {exc}")
-                    refused_identities.append(
-                        f"{candidate.producer}:{candidate.kind}:"
-                        f"{candidate.record_identity or candidate_evidence_identity(candidate)}"
-                    )
-                    continue
-                if write.created:
-                    created += 1
-                else:
-                    updated += 1
-                if write.reopened:
-                    reopened += 1
+        for candidate, key in keyed_candidates(reports):
+            score = scorer(candidate)
+            rejected = validate_candidate(candidate, key, score)
+            if rejected is not None:
+                refused.append(rejected)
+                continue
+            try:
+                write = store.record_finding(
+                    conn,
+                    subject=candidate.summary,
+                    now=now,
+                    **finding_fields(candidate, score),
+                )
+            except store.StoreError as exc:
+                refused.append(refusal(candidate, key, str(exc)))
+                continue
+            if write.created:
+                created += 1
+            else:
+                updated += 1
+            if write.reopened:
+                reopened += 1
         for name, weight in beats:
             if store.record_beat_baseline(conn, name, weight, now=now):
                 baselined += 1
@@ -199,12 +229,12 @@ def consume(
             findings_reopened=reopened,
             beats_baselined=baselined,
             refused=tuple(refused),
-            refused_identities=tuple(refused_identities),
         )
         if before_commit is not None:
             before_commit(conn, result)
+        conn.execute("COMMIT")
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
     return result

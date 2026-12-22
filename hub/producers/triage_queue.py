@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -112,7 +113,10 @@ def _read_one(path: Path, conn: sqlite3.Connection | None) -> tuple[list[Candida
         identity = _file_identity(fh, stat)
         cursor = _read_cursor(conn, key) if conn is not None else None
         offset = 0 if _is_replacement(cursor, size, mtime, identity) else cursor[0]
-        fh.seek(offset)
+        fh.seek(0)
+        copies: Counter[bytes] = Counter()
+        while fh.tell() < offset:
+            copies[fh.readline().removesuffix(b"\n")] += 1
         tail = fh.read()
     # Only complete lines count: a final line without its newline is a record
     # still being written, and it is read next time once it completes.
@@ -125,7 +129,7 @@ def _read_one(path: Path, conn: sqlite3.Connection | None) -> tuple[list[Candida
         file_mtime=mtime,
         file_identity=identity,
     )
-    return _parse_records(complete, path, identity, offset), update
+    return _parse_records(complete, path, copies), update
 
 
 def _is_replacement(
@@ -170,12 +174,12 @@ def _file_identity(fh: BinaryIO, stat: os.stat_result) -> str:
     return f"{stat.st_dev}:{stat.st_ino}:{hashlib.sha256(fh.readline()).hexdigest()}"
 
 
-def _parse_records(data: bytes, path: Path, file_identity: str, offset: int) -> list[Candidate]:
-    """One candidate per complete JSON line in ``data``; ``message_id`` is its source id."""
+def _parse_records(data: bytes, path: Path, copies: Counter[bytes]) -> list[Candidate]:
+    """Keys hash inbox name, complete line bytes and copy number across the whole file."""
     out: list[Candidate] = []
-    for raw in data.splitlines(keepends=True):
-        position = offset
-        offset += len(raw)
+    for raw in data.split(b"\n")[:-1]:
+        n = copies[raw]
+        copies[raw] += 1
         if not raw.strip():
             continue
         try:
@@ -199,8 +203,10 @@ def _parse_records(data: bytes, path: Path, file_identity: str, offset: int) -> 
                 source_path=str(path.resolve()),
                 as_of=queued,
                 source_id=str(message_id).strip() if message_id is not None else "",
-                record_identity=hashlib.sha256(
-                    f"{path.resolve()}:{file_identity}:{position}".encode()
+                record_key=hashlib.sha256(
+                    json.dumps(
+                        [TRIAGE_QUEUE, path.name, hashlib.sha256(raw).hexdigest(), n]
+                    ).encode()
                 ).hexdigest(),
             )
         )

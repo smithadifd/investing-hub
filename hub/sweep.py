@@ -35,18 +35,21 @@ write id, so a rerun updates them and never adds a second row.
 Writes, in order (a real run; a dry run writes nothing at all):
 
 1. ``hub.producers.consume`` stores the producers' candidates as findings, the beats as a
-   baseline and moves the triage cursor. Its pre-commit hook stores the coverage findings and
-   the run record (``sweep_runs``, named ``sweep-<date>``, with the checks, pack observations and
-   candidate evidence it used). All these writes commit in the one transaction consume owns.
+   baseline and moves the triage cursor. Its pre-commit hook appends candidate outcomes to
+   ``sweep_reads`` and stores the coverage findings and run record (``sweep_runs``, named
+   ``sweep-<date>``). All these writes commit in the one transaction consume owns.
 2. ``out/sweep/<date>.json`` and ``out/sweep/<date>.md`` are written atomically after the commit.
 
 A failure or crash before step 1 commits rolls back the findings, beats, cursor and run record;
 the rerun reads the same queue records and reports their refusals again. A stop after the commit
 leaves the run recorded without its files; the rerun replaces the record and writes them.
-Same-date reruns retain consumed candidate fingerprints and refusal evidence; a refused consume
-keeps that producer ``not-run`` for the date, including dry-run previews. A second sweep waits
-on the store's writer lock or fails when it is not released in time. Retention reads the previous
-run under that same writer lock, so concurrent run records cannot erase its evidence.
+For each date, every distinct (producer, outcome, reason, content-copy key) is retained in
+append-only ``sweep_reads``. Counts measure content multiplicity, not arrivals: the highest
+number of identical copies seen in a committed read. Queue keys use inbox name, raw line bytes
+and whole-file copy number, never inode or offset. Re-read producers use evidence without its
+timestamp, source id and copy number. Refusals keep a date incomplete even after a same-day fix;
+summaries separate earlier refusals from this run. Previews merge by the same tuple in memory.
+A second sweep waits on the store's writer lock or fails; no writer can overwrite prior reads.
 
 The comparison baseline of a run is the newest stored run with an earlier date. A rerun for the
 same date replaces its own row and keeps that baseline, and a dry run stores nothing, so neither
@@ -81,6 +84,7 @@ from hub.producers.common import (
     ProducerReport,
     candidate_evidence_identity,
     file_mtime_iso,
+    keyed_candidates,
 )
 
 SCHEMA = "investing-hub.sweep.v1"
@@ -530,15 +534,11 @@ def _newest_artifact(report: ProducerReport, root: Path | None) -> str | None:
 def producer_checks(
     reports: list[ProducerReport],
     roots: dict[str, Path | None],
-    refused: dict[str, int] | None = None,
 ) -> list[Check]:
     """One check per producer: reached or not, and the date of its newest artifact.
 
-    A producer whose candidates were refused (no source id, or a field outside the finding
-    grammar) was read but not wholly recorded, and the triage cursor moves past refused records,
-    so it is ``not-run`` with the count.
+    Refusal history is applied from ``sweep_reads`` after the current read's checks are built.
     """
-    refused = refused or {}
     by_name = {r.producer: r for r in reports}
     out: list[Check] = []
     for name in PRODUCER_NAMES:
@@ -552,7 +552,6 @@ def producer_checks(
             "status": report.status,
             "candidates": report.count,
             "newest_artifact": newest,
-            "refused": refused.get(name, 0),
         }
         notes = tuple(report.notes)
         if report.status == STATUS_ABSENT:
@@ -561,12 +560,6 @@ def producer_checks(
             summary = (
                 f"reached but degraded: {len(notes)} source note(s); newest artifact"
                 f" {newest or 'none'}"
-            )
-            out.append(Check(check_name, NOT_RUN, summary, titled=notes, data=data))
-        elif refused.get(name):
-            summary = (
-                f"reached, but {refused[name]} of {report.count} candidate(s) refused and not"
-                f" recorded; newest artifact {newest or 'none'}"
             )
             out.append(Check(check_name, NOT_RUN, summary, titled=notes, data=data))
         else:
@@ -582,17 +575,26 @@ def _score(_candidate: Candidate) -> float:
     return PRODUCER_SCORE
 
 
-def _candidate_rows(reports: list[ProducerReport]) -> list[dict]:
-    return [
-        {
-            "producer": c.producer,
-            "kind": c.kind,
-            "source_id": c.source_id,
-            "evidence_identity": candidate_evidence_identity(c),
-        }
-        for r in reports
-        for c in r.candidates
-    ]
+def _outcome_rows(
+    reports: list[ProducerReport], refused: tuple[producers.Refusal, ...]
+) -> list[dict]:
+    rejected = {(r.producer, r.key): r for r in refused}
+    rows = []
+    for candidate, key in keyed_candidates(reports):
+        refusal = rejected.get((candidate.producer, key))
+        rows.append(
+            {
+                "producer": candidate.producer,
+                "kind": candidate.kind,
+                "outcome": "refused" if refusal else "recorded",
+                "reason": refusal.reason if refusal else "",
+                "record_key": key,
+                "source_id": candidate.source_id,
+                "evidence_identity": candidate_evidence_identity(candidate),
+                "line": refusal.line if refusal else "",
+            }
+        )
+    return rows
 
 
 def _guarded(name: str, run: Callable[[], tuple], fallback: tuple) -> tuple:
@@ -657,7 +659,7 @@ def run_sweep(
         triage_queue_dir=triage_queue_dir,
     )
 
-    def build_sweep(reports: list[ProducerReport], found: dict, refused: Counter) -> Sweep:
+    def build_sweep(reports: list[ProducerReport], found: dict) -> Sweep:
         found["candidates"] = sum(r.count for r in reports)
         result = Sweep(
             date=on,
@@ -668,13 +670,13 @@ def run_sweep(
                 holdings,
                 views_check,
                 limits,
-                *producer_checks(reports, roots, refused),
+                *producer_checks(reports, roots),
                 writes,
             ],
             gaps=[*thesis_gaps, *holding_gaps, *write_gaps],
             found=found,
             observations=dict(obs),
-            candidates=_candidate_rows(reports),
+            candidates=[],
         )
         if pack is not None and obs:
             try:
@@ -687,7 +689,7 @@ def run_sweep(
         return result
 
     def unread_sweep(exc: Exception) -> Sweep:
-        result = build_sweep([], {"consumed": False}, Counter())
+        result = build_sweep([], {"consumed": False})
         result.checks = [
             Check(c.name, NOT_RUN, f"not read: {type(exc).__name__}: {exc}")
             if c.name.startswith("producer:")
@@ -699,16 +701,25 @@ def run_sweep(
     if dry_run:
         try:
             reports = producers.status_reports(conn=conn, **reader)
-            refused = Counter(
-                c.producer for r in reports for c in r.candidates if not c.source_id.strip()
+            refused = tuple(
+                refusal
+                for candidate, key in keyed_candidates(reports)
+                if (refusal := producers.validate_candidate(candidate, key, _score(candidate)))
+                is not None
             )
-            sweep = build_sweep(reports, {"consumed": False}, refused)
+            preview = _outcome_rows(reports, refused)
+            sweep = build_sweep(reports, {"consumed": False})
         except Exception as exc:
             sweep = unread_sweep(exc)
+            preview, refused = [], ()
         sweep.found["coverage_findings"] = {"would_record": len(sweep.gaps)}
         try:
+            prior = _read_rows(conn, on)
+            merged = {_read_identity(row): row for row in prior}
+            for row in preview:
+                merged.setdefault(_read_identity(row), row)
+            _apply_reads(sweep, list(merged.values()), prior, refused)
             if _has_table(conn, "sweep_runs"):
-                _retain_consumed_evidence(conn, sweep)
                 sweep.baseline = _baseline(conn, sweep)
             else:
                 sweep.baseline = {
@@ -727,23 +738,19 @@ def run_sweep(
             "updated": consumed.findings_updated,
             "reopened": consumed.findings_reopened,
             "beats_baselined": consumed.beats_baselined,
-            "refused": len(consumed.refused),
-            "refused_lines": list(consumed.refused),
-            "refused_records": [
-                {"identity": identity, "line": line}
-                for identity, line in zip(
-                    consumed.refused_identities, consumed.refused, strict=True
-                )
-            ],
         }
-        # Each refused line starts with the producer's name.
-        refused = Counter(line.split(" ", 1)[0] for line in consumed.refused)
-        sweep = build_sweep(consumed.reports, found, refused)
-        persist(connection)
+        sweep = build_sweep(consumed.reports, found)
+        persist(connection, _outcome_rows(consumed.reports, consumed.refused), consumed.refused)
 
-    def persist(connection: sqlite3.Connection) -> None:
+    def persist(
+        connection: sqlite3.Connection,
+        rows: list[dict],
+        refused: tuple[producers.Refusal, ...],
+    ) -> None:
         try:
-            _retain_consumed_evidence(connection, sweep)
+            prior = _read_rows(connection, on)
+            _write_reads(connection, on, rows, now)
+            _apply_reads(sweep, _read_rows(connection, on), prior, refused)
             sweep.baseline = _baseline(connection, sweep)
             sweep.found["coverage_findings"] = _record_gaps(connection, sweep.gaps, now)
             _write_run(connection, sweep, now)
@@ -761,7 +768,7 @@ def run_sweep(
         sweep = unread_sweep(exc)
         try:
             conn.execute("BEGIN IMMEDIATE")
-            persist(conn)
+            persist(conn, [], ())
             conn.execute("COMMIT")
         except BaseException as error:
             if conn.in_transaction:
@@ -836,90 +843,93 @@ def _check_record(check: Check) -> dict:
     }
 
 
-def _refusal_records(found: dict) -> list[dict]:
-    """Legacy lines retain one record per entry; new records carry stable source identities."""
-    if "refused_records" in found:
-        return found["refused_records"]
+def _read_identity(row: dict) -> tuple[str, str, str, str]:
+    return row["producer"], row["outcome"], row["reason"], row["record_key"]
+
+
+def _read_rows(conn: sqlite3.Connection, on: _date) -> list[dict]:
+    if not _has_table(conn, "sweep_reads"):
+        return []
     return [
-        {"identity": f"legacy:{i}:{line}", "line": line}
-        for i, line in enumerate(found.get("refused_lines", []))
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM sweep_reads WHERE sweep_date = ?"
+            " ORDER BY first_run_at, producer, outcome, reason, record_key",
+            (on.isoformat(),),
+        )
     ]
 
 
-def _retain_consumed_evidence(conn: sqlite3.Connection, sweep: Sweep) -> None:
-    """Keep same-date consumed evidence and refusals that the cursor cannot replay."""
-    row = conn.execute(
-        "SELECT evidence FROM sweep_runs WHERE sweep_date = ?",
-        (sweep.date.isoformat(),),
-    ).fetchone()
-    if row is None:
-        return
-    try:
-        previous = json.loads(row["evidence"])
-    except (ValueError, TypeError):
-        previous = None
-    readable = (
-        isinstance(previous, dict)
-        and isinstance(previous.get("candidates"), list)
-        and all(isinstance(c, dict) for c in previous["candidates"])
-        and isinstance(previous.get("found"), dict)
-        and isinstance(previous["found"].get("refused_lines"), list)
-        and all(isinstance(line, str) for line in previous["found"]["refused_lines"])
-        and (
-            "refused_records" not in previous["found"]
-            or (
-                isinstance(previous["found"]["refused_records"], list)
-                and all(
-                    isinstance(record, dict)
-                    and isinstance(record.get("identity"), str)
-                    and isinstance(record.get("line"), str)
-                    for record in previous["found"]["refused_records"]
-                )
-            )
+def _write_reads(conn: sqlite3.Connection, on: _date, rows: list[dict], now: datetime) -> None:
+    """Plain conditional inserts under consume's write lock; existing tuples are untouched."""
+    stamp = now.astimezone(UTC).isoformat()
+    for row in rows:
+        conn.execute(
+            "INSERT INTO sweep_reads (sweep_date, producer, kind, outcome, reason, record_key,"
+            " source_id, evidence_identity, line, first_run_at)"
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS ("
+            " SELECT 1 FROM sweep_reads WHERE sweep_date = ? AND producer = ?"
+            " AND outcome = ? AND reason = ? AND record_key = ?)",
+            (
+                on.isoformat(),
+                row["producer"],
+                row["kind"],
+                row["outcome"],
+                row["reason"],
+                row["record_key"],
+                row["source_id"],
+                row["evidence_identity"],
+                row["line"],
+                stamp,
+                on.isoformat(),
+                *_read_identity(row),
+            ),
         )
-    )
-    if not readable or previous["found"].get("retention_unreadable"):
-        sweep.found["retention_unreadable"] = True
-        for i, check in enumerate(sweep.checks):
-            if check.name == f"producer:{TRIAGE_QUEUE}":
-                sweep.checks[i] = Check(
-                    check.name,
-                    NOT_RUN,
-                    f"{check.summary}; stored same-date producer evidence unreadable",
-                    check.lines,
-                    check.titled,
-                    check.data,
-                )
-        if not readable:
-            return
-    candidates = [*previous["candidates"], *sweep.candidates]
-    sweep.candidates = list(
-        {json.dumps(candidate, sort_keys=True): candidate for candidate in candidates}.values()
-    )
-    records = [*_refusal_records(previous["found"]), *_refusal_records(sweep.found)]
-    retained = list({record["identity"]: record for record in records}.values())
-    sweep.found["refused_records"] = retained
-    sweep.found["refused_lines"] = [record["line"] for record in retained]
-    sweep.found["refused"] = len(sweep.found["refused_lines"])
-    refused = Counter(line.split(" ", 1)[0] for line in sweep.found["refused_lines"])
-    prior_refused = Counter(line.split(" ", 1)[0] for line in previous["found"]["refused_lines"])
+
+
+def _apply_reads(
+    sweep: Sweep,
+    rows: list[dict],
+    prior: list[dict],
+    refused: tuple[producers.Refusal, ...],
+) -> None:
+    """Derive all refusal counts and accepted evidence from date-scoped outcome rows."""
+    refusals = [row for row in rows if row["outcome"] == "refused"]
+    totals = Counter(row["producer"] for row in refusals)
+    earlier = Counter(row["producer"] for row in prior if row["outcome"] == "refused")
+    current = Counter(row.producer for row in refused)
+    sweep.found["refused"] = len(refusals)
+    sweep.found["refused_lines"] = [row["line"] for row in refusals]
+    sweep.candidates = [
+        {key: row[key] for key in ("producer", "kind", "source_id", "evidence_identity")}
+        for row in rows
+        if row["outcome"] == "recorded"
+    ]
     for i, check in enumerate(sweep.checks):
-        name = check.name.removeprefix("producer:")
-        if not prior_refused[name]:
+        if not check.name.startswith("producer:"):
             continue
-        data = {**check.data, "refused": refused[name]}
-        summary = (
-            f"{check.summary}; earlier same-date consume refused {prior_refused[name]} candidate(s)"
-            " (evidence retained)"
+        name = check.name.removeprefix("producer:")
+        data = {**check.data, "refused": totals[name]}
+        summary = check.summary
+        if totals[name]:
+            summary += (
+                f"; refused earlier on {sweep.date}: {earlier[name]}"
+                f"; refusing in this run: {current[name]}"
+            )
+        sweep.checks[i] = Check(
+            check.name,
+            NOT_RUN if totals[name] else check.status,
+            summary,
+            check.lines,
+            check.titled,
+            data,
         )
-        sweep.checks[i] = Check(check.name, NOT_RUN, summary, check.lines, check.titled, data)
 
 
 def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     evidence = {
-        "found": sweep.found,
-        "candidates": sweep.candidates,
+        # Candidate outcomes live only in the append-only sweep_reads table.
         "gaps": [
             {"kind": g.kind, "subject_key": g.subject_key, "evidence_identity": g.evidence_identity}
             for g in sweep.gaps
@@ -965,11 +975,13 @@ def _found_lines(sweep: Sweep, titles: bool) -> Iterator[str]:
     if sweep.dry_run:
         yield (
             f"- producer candidates: {found.get('candidates', 0)} read (browsed, not consumed:"
-            " the triage cursor did not move)"
+            f" the triage cursor did not move); {found.get('refused', 0)} refused"
         )
         yield (
             f"- coverage findings: {found['coverage_findings']['would_record']} would be recorded"
         )
+        if titles:
+            yield from (f"  - refused: {line}" for line in found.get("refused_lines", ()))
     else:
         yield (
             f"- producer candidates: {found.get('candidates', 0)} read;"
@@ -1035,11 +1047,7 @@ def to_json(sweep: Sweep, *, titles: bool = False) -> dict:
         if titles:
             record["titled"] = list(check.titled)
         checks.append(record)
-    found = {
-        k: v
-        for k, v in sweep.found.items()
-        if titles or k not in ("refused_lines", "refused_records")
-    }
+    found = {k: v for k, v in sweep.found.items() if titles or k != "refused_lines"}
     return {
         "schema": SCHEMA,
         "name": sweep.name,

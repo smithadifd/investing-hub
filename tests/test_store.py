@@ -23,6 +23,7 @@ ROADMAP_TABLES = {
     "pack_generations",
     "pack_observations",
     "sweep_runs",
+    "sweep_reads",
 }
 T0 = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC)
 
