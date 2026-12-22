@@ -35,7 +35,7 @@ import sqlite3
 import subprocess
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date as _date
 from datetime import datetime
 from pathlib import Path
@@ -238,10 +238,10 @@ def _canon(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _change_key(subject: str, prior: object, current: object) -> str:
-    """A thesis change is a transition, not the theme or alert's entire lifetime."""
+def _change_key(subject: str, prior: object, current: object, on: _date) -> str:
+    """Separate transitions on different run dates, but not rereads of one transition."""
     transition = hashlib.sha256(_canon([prior, current]).encode("utf-8")).hexdigest()[:12]
-    return f"{subject}|{transition}"
+    return f"{subject}|{on.isoformat()}|{transition}"
 
 
 @dataclass(frozen=True)
@@ -270,7 +270,7 @@ class ReadFinding:
 
     @property
     def identity(self) -> str:
-        volatile = VOLATILE.get(self.kind, ())
+        volatile = (*VOLATILE.get(self.kind, ()), "sweep_date")
         stable = {k: v for k, v in self.evidence.items() if k not in volatile}
         return hashlib.sha256(_canon(stable).encode("utf-8")).hexdigest()[:12]
 
@@ -364,6 +364,7 @@ def derive_themes(
         for view in mapped:
             evidence = {
                 "view_id": view["id"],
+                "view": view,
                 "slug": slug,
                 "axis": now_state.get("title") or slug,
                 "prior": {
@@ -379,7 +380,7 @@ def derive_themes(
             found.append(
                 ReadFinding(
                     THEME_VS_THESIS,
-                    _change_key(f"{slug}|{view['id']}", then_state, now_state),
+                    _change_key(f"{slug}|{view['id']}", then_state, now_state, run.date),
                     f"theme {slug} moved; view {view['id']} maps it",
                     evidence,
                     theme=theme,
@@ -466,6 +467,7 @@ def derive_status_changes(
         for view in watching:
             evidence = {
                 "view_id": view["id"],
+                "view": view,
                 "alert": label,
                 "symbol": symbol,
                 "prior": {"state": change.before, "generation": change.before_generated},
@@ -478,6 +480,7 @@ def derive_status_changes(
                         f"alert:{change.key_scheme}:{change.item_key}|{view['id']}",
                         change.before,
                         change.after,
+                        run.date,
                     ),
                     f"alert {label} on {symbol} is {change.after}; view {view['id']} watches it",
                     evidence,
@@ -715,6 +718,56 @@ def _predicted_status(conn: sqlite3.Connection, finding: ReadFinding) -> str:
     return row["status"]
 
 
+def _carried_findings(conn: sqlite3.Connection, run: Run, settings: Settings) -> list[ReadFinding]:
+    """Recover queued revisions from their run snapshots, never from a later read."""
+    queued = {}
+    for row in conn.execute(
+        "SELECT kind, subject_key, subject, evidence, deadline, theme FROM findings"
+        " WHERE source_identity = ? AND status = 'queued'",
+        (SOURCE_IDENTITY,),
+    ):
+        if row["kind"] in GROUP_OF:
+            queued[(row["kind"], row["subject_key"])] = ReadFinding(
+                row["kind"],
+                row["subject_key"],
+                row["subject"],
+                json.loads(row["evidence"]),
+                theme=row["theme"],
+                deadline=row["deadline"],
+            )
+    if not queued:
+        return []
+    revisions = {}
+    for row in conn.execute(
+        "SELECT read_inputs FROM sweep_runs WHERE sweep_date <= ?"
+        " AND read_inputs IS NOT NULL ORDER BY sweep_date",
+        (run.date.isoformat(),),
+    ):
+        for saved in json.loads(row["read_inputs"]).get("read_findings", []):
+            finding = ReadFinding(**saved)
+            if finding.key in queued:
+                revisions[finding.key] = finding
+    # A sweep rerun replaces read_inputs. Its queued evidence still names the originating run.
+    for key, finding in queued.items():
+        recorded = _iso_date(finding.evidence.get("sweep_date"))
+        if recorded is not None and recorded <= run.date:
+            revisions.setdefault(key, finding)
+    current = []
+    for finding in revisions.values():
+        if finding.kind == EVENT_WINDOW:
+            when = _iso_date(finding.evidence.get("date"))
+            if when is None or not 0 <= (when - run.date).days <= settings.event_window_days:
+                continue
+            finding = replace(
+                finding, evidence={**finding.evidence, "days_out": (when - run.date).days}
+            )
+        elif finding.group == UPKEEP:
+            # Upkeep must qualify in this run's fresh pack; current derivation supplies it.
+            continue
+        current.append(finding)
+    return current
+
+
 def build_plan(conn: sqlite3.Connection, on: _date, settings: Settings) -> Plan:
     """Read the run and the store and work out the page. Writes nothing."""
     run = load_run(conn, on)
@@ -728,6 +781,7 @@ def build_plan(conn: sqlite3.Connection, on: _date, settings: Settings) -> Plan:
         lambda: derive_upkeep(run, settings),
     ):
         check, found = derive()
+        found = [replace(f, evidence={**f.evidence, "sweep_date": on.isoformat()}) for f in found]
         unique: dict[tuple[str, str], ReadFinding] = {}
         conflicts = set()
         for finding in sorted(found, key=lambda f: _canon(f.evidence)):
@@ -743,26 +797,9 @@ def build_plan(conn: sqlite3.Connection, on: _date, settings: Settings) -> Plan:
             )
         checks.append(check)
         findings.extend(unique.values())
-    # Pending delivery belongs on later reads even when today's inputs have no new change.
-    # Current evidence wins when the same key was derived again. Never backfill a later read
-    # into an earlier named run.
+    # Current derivation wins; historical carry-over comes only from this or earlier runs.
     by_key = {finding.key: finding for finding in findings}
-    for row in conn.execute(
-        "SELECT kind, subject_key, subject, evidence, deadline, theme FROM findings"
-        " WHERE source_identity = ? AND status = 'queued'"
-        " AND substr(first_seen_at, 1, 10) <= ?",
-        (SOURCE_IDENTITY, on.isoformat()),
-    ):
-        if row["kind"] not in GROUP_OF:
-            continue
-        finding = ReadFinding(
-            row["kind"],
-            row["subject_key"],
-            row["subject"],
-            json.loads(row["evidence"]),
-            theme=row["theme"],
-            deadline=row["deadline"],
-        )
+    for finding in _carried_findings(conn, run, settings):
         by_key.setdefault(finding.key, finding)
     findings = sorted(by_key.values(), key=_order)
     plan = Plan(run, settings, checks, findings)
@@ -895,8 +932,7 @@ def run_drafter(plan: Plan, model: str, drafter: DrafterFn | None) -> Draft:
 
 
 def _view_for(plan: Plan, finding: ReadFinding) -> dict | None:
-    view_id = finding.evidence.get("view_id")
-    return next((v for v in _views(plan.run) if v["id"] == view_id), None)
+    return finding.evidence.get("view")
 
 
 def _positions_text(positions: object) -> str:
@@ -1101,11 +1137,26 @@ def write_read(
     draft = run_drafter(plan, model, drafter)
     eligible = {f.key for f in plan.eligible}
     queued = 0
+    historical = set()
     conn.execute("BEGIN IMMEDIATE")
     try:
         if _run_stamp(conn, plan.run.name) != stamp:
             raise ReadError(f"{plan.run.name} changed while the read was composed; run it again")
         for finding in plan.findings:
+            current = conn.execute(
+                "SELECT evidence, status FROM findings"
+                " WHERE kind = ? AND subject_key = ? AND source_identity = ?",
+                (finding.kind, finding.subject_key, SOURCE_IDENTITY),
+            ).fetchone()
+            if current is not None and (
+                json.loads(current["evidence"]).get("sweep_date", "") > on.isoformat()
+            ):
+                if (current["status"] in store.ELIGIBLE_STATUSES) != (finding.key in eligible):
+                    raise ReadError(
+                        "a finding's status changed while the read was composed; run it again"
+                    )
+                historical.add(finding.key)
+                continue
             write = store.record_finding(
                 conn,
                 kind=finding.kind,
@@ -1125,7 +1176,13 @@ def write_read(
                 )
         if plan.writes_page:
             for finding in plan.eligible:
-                queued += _queue(conn, finding, now)
+                if finding.key not in historical:
+                    queued += _queue(conn, finding, now)
+        inputs = {**plan.run.inputs, "read_findings": [asdict(f) for f in plan.findings]}
+        conn.execute(
+            "UPDATE sweep_runs SET read_inputs = ? WHERE name = ?",
+            (_canon(inputs), plan.run.name),
+        )
         conn.execute(
             "UPDATE sweep_runs SET activity = ? WHERE name = ?", (plan.activity, plan.run.name)
         )

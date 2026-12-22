@@ -762,6 +762,209 @@ def test_a_new_pack_does_not_reopen_an_unchanged_dismissed_event(db, tmp_path, r
     assert status["status"] == "dismissed"
 
 
+@pytest.mark.parametrize(
+    ("offset", "window"),
+    [(4, 7), (1, 1)],
+    ids=["past-event", "outside-window"],
+)
+def test_queued_events_must_still_be_inside_the_read_window(db, tmp_path, roots, offset, window):
+    _two_days(db, tmp_path, roots)
+    _read(db, tmp_path)
+    later = NOW2 + timedelta(days=offset)
+    _sweep(db, tmp_path, roots, later.date(), later, _quiet_pack(later))
+    stub = Stub()
+    outcome = _read(
+        db,
+        tmp_path,
+        on=later.date(),
+        settings=read.Settings(event_window_days=window),
+        drafter=stub,
+    )
+    assert outcome.plan.coverage == sweep.COMPLETE
+    assert not outcome.plan.drafted, "an elapsed or out-of-window queued event is not current"
+    assert outcome.activity == "quiet" and not stub.calls
+    row = db.execute("SELECT status FROM findings WHERE kind = 'event_window'").fetchone()
+    assert row["status"] == "queued", "omitting stale evidence must not change its lifecycle"
+
+
+def test_queued_upkeep_must_still_qualify_in_the_named_runs_pack(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    later = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, later.date(), later, _quiet_pack(later))
+    outcome = _read(db, tmp_path, on=later.date())
+    assert outcome.activity == "active"
+    assert not any(f.group == read.UPKEEP for f in outcome.plan.eligible), (
+        "resolved upkeep must not survive merely because delivery is pending"
+    )
+    assert "fired at least" not in _section(outcome.text, "## Dashboard upkeep")
+
+
+def test_queued_event_days_out_tracks_the_named_read_date(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    first = _read(db, tmp_path)
+    original = next(f for f in first.plan.drafted if f.kind == read.EVENT_WINDOW)
+    later = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, later.date(), later, _quiet_pack(later))
+    outcome = _read(db, tmp_path, on=later.date())
+    carried = next(f for f in outcome.plan.drafted if f.kind == read.EVENT_WINDOW)
+    assert carried.evidence["days_out"] == 2, "calendar offset must use the named run's date"
+    assert carried.identity == original.identity
+    assert outcome.queued == 0
+
+
+def test_recomposing_a_b_a_b_keeps_each_runs_queued_evidence_revision(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    _read(db, tmp_path)
+    a = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, a.date(), a, _quiet_pack(a))
+    first_a = _read(db, tmp_path, on=a.date())
+    b = a + timedelta(days=1)
+    pack = _pack(b)
+    pack["upcoming_events"][0]["importance"] = "critical"
+    _sweep(db, tmp_path, roots, b.date(), b, pack)
+    first_b = _read(db, tmp_path, on=b.date())
+
+    def event(outcome):
+        return next(f for f in outcome.plan.drafted if f.kind == read.EVENT_WINDOW)
+
+    evidence_a, evidence_b = event(first_a).evidence, event(first_b).evidence
+    assert evidence_a["importance"] != evidence_b["importance"]
+    again_a = _read(db, tmp_path, on=a.date())
+    assert event(again_a).evidence == evidence_a, "an earlier read must not import later evidence"
+    stored = db.execute("SELECT evidence FROM findings WHERE kind = 'event_window'").fetchone()
+    assert json.loads(stored["evidence"]) == evidence_b, (
+        "historical composition must not roll the current evidence back"
+    )
+    again_b = _read(db, tmp_path, on=b.date())
+    assert event(again_b).evidence == evidence_b, "A to B to A to B must preserve both revisions"
+    assert again_a.queued == again_b.queued == 0
+
+
+def test_first_historical_composition_uses_an_earlier_saved_revision(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    original = _read(db, tmp_path)
+    earlier = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, earlier.date(), earlier, _quiet_pack(earlier))
+    later = earlier + timedelta(days=1)
+    pack = _pack(later)
+    pack["upcoming_events"][0]["importance"] = "critical"
+    _sweep(db, tmp_path, roots, later.date(), later, pack)
+    _read(db, tmp_path, on=later.date())
+    outcome = _read(db, tmp_path, on=earlier.date())
+    event = next(f for f in outcome.plan.drafted if f.kind == read.EVENT_WINDOW)
+    old = next(f for f in original.plan.drafted if f.kind == read.EVENT_WINDOW)
+    assert event.evidence["importance"] == old.evidence["importance"], (
+        "even a first historical composition must exclude a later revision"
+    )
+
+
+@pytest.mark.parametrize("kind", [read.THEME_VS_THESIS, read.STATUS_CHANGE_ON_THESIS])
+def test_carried_thesis_findings_keep_the_original_view_snapshot(db, tmp_path, roots, kind):
+    status = kind == read.STATUS_CHANGE_ON_THESIS
+    _two_days(
+        db,
+        tmp_path,
+        roots,
+        move=not status,
+        day2=_quiet_pack(NOW2, statuses={"ZZHELD level": "approaching"} if status else {}),
+    )
+    first = _read(db, tmp_path)
+    original = next(f for f in first.plan.drafted if f.kind == kind)
+    revised = MAPPED_VIEW.replace(
+        "A synthetic claim that the long end moves on term premium.",
+        "A revised synthetic claim that is not the prior view.",
+    )
+    _thesis(db, revised)
+    later = NOW2 + timedelta(days=1)
+    _sweep(
+        db,
+        tmp_path,
+        roots,
+        later.date(),
+        later,
+        _quiet_pack(later, statuses={"ZZHELD level": "approaching"} if status else {}),
+    )
+    stub = Stub()
+    outcome = _read(db, tmp_path, on=later.date(), drafter=stub)
+    carried = next(f for f in outcome.plan.drafted if f.kind == kind)
+    assert carried.evidence == original.evidence
+    assert "term premium." in _section(outcome.text, "## Thesis changes"), (
+        "the prior view must come from the finding's original view snapshot"
+    )
+    assert "A revised synthetic claim" not in outcome.text
+    assert "A revised synthetic claim" not in stub.calls[0][0]
+    assert "term premium." in stub.calls[0][0]
+
+
+@pytest.mark.parametrize("kind", [read.THEME_VS_THESIS, read.STATUS_CHANGE_ON_THESIS])
+def test_a_separate_repeat_transition_is_new_but_its_reread_is_not(db, tmp_path, roots, kind):
+    status = kind == read.STATUS_CHANGE_ON_THESIS
+    _two_days(
+        db,
+        tmp_path,
+        roots,
+        move=not status,
+        day2=_quiet_pack(NOW2, statuses={"ZZHELD level": "approaching"} if status else {}),
+    )
+
+    def deliver(outcome):
+        finding = next(f for f in outcome.plan.drafted if f.kind == kind)
+        row = db.execute(
+            "SELECT id FROM findings WHERE kind = ? AND subject_key = ?",
+            finding.key,
+        ).fetchone()
+        store.set_finding_status(
+            db, row["id"], "read", delivered_evidence_identity=finding.identity
+        )
+        return finding
+
+    first = deliver(_read(db, tmp_path))
+    assert _read(db, tmp_path).activity == "quiet", "rereading a delivered transition is quiet"
+    back = NOW2 + timedelta(days=1)
+    if not status:
+        _move_axis(roots, NEW_POSITION, OLD_POSITION)
+    _sweep(db, tmp_path, roots, back.date(), back, _quiet_pack(back))
+    back_read = _read(db, tmp_path, on=back.date())
+    if not status:
+        deliver(back_read)
+    again = back + timedelta(days=1)
+    if not status:
+        _move_axis(roots)
+    _sweep(
+        db,
+        tmp_path,
+        roots,
+        again.date(),
+        again,
+        _quiet_pack(again, statuses={"ZZHELD level": "approaching"} if status else {}),
+    )
+    outcome = _read(db, tmp_path, on=again.date())
+    changes = [f for f in outcome.plan.drafted if f.kind == kind]
+    assert len(changes) == 1, "a separate A to B transition must be eligible after delivery"
+    assert changes[0].subject_key != first.subject_key
+    deliver(outcome)
+    assert _read(db, tmp_path, on=again.date()).activity == "quiet"
+
+
+def test_carry_over_uses_run_date_not_the_compositions_utc_date(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True, day2=_quiet_pack(NOW2))
+    original = read.write_read(
+        db,
+        on=DAY2,
+        model=MODEL,
+        out_dir=tmp_path / "out" / "reads",
+        drafter=Stub(),
+        now=NOW2 + timedelta(days=3),
+    )
+    later = NOW2 + timedelta(days=1)
+    _sweep(db, tmp_path, roots, later.date(), later, _quiet_pack(later))
+    outcome = _read(db, tmp_path, on=later.date())
+    assert outcome.plan.drafted == original.plan.drafted, (
+        "carry-over admission must use the originating run date, not first_seen_at in UTC"
+    )
+
+
 # --- refusals and failure paths -----------------------------------------------------------------
 
 

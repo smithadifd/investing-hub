@@ -26,9 +26,14 @@ The read also uses the run's recorded pack generation and the one its baseline r
 earlier run) recorded, through the stored per-item observations. A missing run refuses with one
 line naming `hub sweep`; so does a run recorded before 0012 (it has no read inputs).
 
-Still-queued findings from earlier reads of these five kinds also remain eligible, using their
-stored evidence rather than rebuilding it from today's inputs. They never pull findings first
-recorded on a later date into an earlier named run.
+Queued findings use evidence saved with the originating sweep run, not a later revision of the
+mutable finding row. Each composition saves its findings in `read_inputs.read_findings` in the
+same transaction as queueing. Carry-over selects only snapshots from runs on or before the named
+run's date; recomposing an earlier date neither imports later evidence nor rolls the current
+finding or its queued evidence identity back. Admission uses the run date, never the UTC date of
+`first_seen_at`. A same-date sweep rerun replaces that snapshot; remaining queued evidence can
+still be carried when its recorded `sweep_date` is on or before the named run. Legacy evidence
+without a run date or saved snapshot cannot be carried.
 
 ## Finding kinds
 
@@ -38,8 +43,8 @@ group only.
 
 | Group | Kind | When | Subject key | Evidence |
 |---|---|---|---|---|
-| Thesis changes | `theme_vs_thesis` | a theme axis's position rows differ from the slug's newest earlier stored state, and a view's `Beats:` names the slug | `<slug>\|<view id>\|<transition hash>` | `view_id`, `slug`, `axis`, `prior` and `new` (each the position rows and the run date), `source_path`, `as_of` |
-| Thesis changes | `status_change_on_thesis` | an alert with a symbol moves to `approaching` or `triggered_recently` between the baseline run's pack generation and this run's, and a view's `Watching:` names the symbol | `alert:<key scheme>:<key>\|<view id>\|<transition hash>` | `view_id`, `alert`, `symbol`, `prior` and `new` (state and generation) |
+| Thesis changes | `theme_vs_thesis` | a theme axis's position rows differ from the slug's newest earlier stored state, and a view's `Beats:` names the slug | `<slug>\|<view id>\|<run date>\|<transition hash>` | `view_id`, `view` (the mapped view snapshot), `slug`, `axis`, `prior` and `new` (each the position rows and the run date), `source_path`, `as_of` |
+| Thesis changes | `status_change_on_thesis` | an alert with a symbol moves to `approaching` or `triggered_recently` between the baseline run's pack generation and this run's, and a view's `Watching:` names the symbol | `alert:<key scheme>:<key>\|<view id>\|<run date>\|<transition hash>` | `view_id`, `view` (the mapped view snapshot), `alert`, `symbol`, `prior` and `new` (state and generation) |
 | Calendar | `event_window` | an upcoming event for a held symbol, 0 to N days after the read's date (`read.event_window_days`, default 7) | `<symbol>\|<date>\|<title>` | `symbol`, `event`, `event_type`, `date`, `days_out`, `importance`, `pack_generated_at` |
 | Dashboard upkeep | `alert_noise` | one alert (name and symbol) listed M or more times in the pack's firings (`read.alert_noise_count`, default 3) | `<alert>\|<symbol>` | `alert`, `symbol`, `at_least`, `days` (7), `listed_firings`, `cap` (20) |
 | Dashboard upkeep | `nothing_watching` | a playbook trigger whose signal is `unwatched` or `disarmed` | `<trigger name>` | `trigger`, `signal`, `status`, `tier` |
@@ -51,11 +56,12 @@ Rules that hold for every kind:
   baseline, never a change.
 - An ambiguous name, an unknown state (an alert whose `last_checked_at` is missing, more than 24
   hours older than the pack or ahead of it) or a changed definition is never a change.
-- Thesis-change keys include a hash of the prior and new states, without generation dates.
-  A different transition remains eligible after delivery; composing that same transition again
-  does not repeat already-delivered evidence.
-- The evidence identity is a hash of the evidence, without `days_out` or `pack_generated_at`
-  for an event, so a new pack does not reopen an unchanged dismissed event.
+- Thesis-change keys include the transition's run date and a hash of the prior and new states.
+  A separate occurrence of the same transition remains eligible after delivery; recomposing
+  the original run does not repeat its already-delivered transition.
+- Every finding records its originating `sweep_date`, excluded from evidence identity. The
+  identity also excludes `days_out` and `pack_generated_at` for an event, so a new pack does not
+  reopen an unchanged dismissed event.
 - Identical derived keys retain one deterministic finding. Conflicting evidence for one key
   retains the canonical-first finding and marks its affected check `not-run`, with a reason.
 - `alert_noise` is a lower bound: the pack lists at most twenty firings across all alerts over
@@ -81,9 +87,14 @@ checked and every read day is incomplete (a page with no model call when no find
 
 ## When a page is written
 
-- A finding is on the page only while its status is `new` or `queued`. Queued evidence remains
-  on later reads until delivery or closure, even when the later day has no new change.
-  A finding already read, raised or closed stays off the page; a different thesis transition
+- A finding is on the page only while its status is `new` or `queued`. Queued thesis changes
+  remain historical evidence pending delivery or closure, even if today's view or state differs;
+  their prior view is always the stored view snapshot, never today's claim. Calendar carry-over
+  lasts only while the event date is on or after the named read date and inside its configured
+  window; `days_out` is recomputed for that date. Upkeep must qualify again in the named run's
+  fresh pack, so an old queued upkeep row alone is not carried. Omitting non-current evidence
+  leaves its lifecycle status unchanged.
+- A finding already read, raised or closed stays off the page; a separate thesis transition
   has a different key, while dismissed events reopen only on changed non-provenance evidence.
 - A page is written when the read's coverage is incomplete, or when a thesis-change or calendar
   finding is on it. Upkeep findings ride along on a page; on their own they do not make one.
@@ -132,8 +143,10 @@ checked and every read day is incomplete (a page with no model call when no find
 1. Read the run and the store (no lock), work out the findings and their statuses.
 2. Call the drafter outside any transaction.
 3. One `BEGIN IMMEDIATE` transaction: refuse if the run row changed since step 1 (a sweep rerun),
-   record every finding, queue the page's findings with the evidence identity they were composed
-   with (a finding already queued with that identity is not queued again), set `activity`.
+   record every current finding, queue the page's current evidence (a finding already queued
+   with that identity is not queued again), save the run's finding snapshots, set `activity`.
+   Historical evidence whose finding row now holds a later run's revision is rendered without
+   rewriting or requeueing that row.
 4. After the commit, write the page atomically (or remove a stale page on a quiet day).
 
 A stop before step 3 commits writes nothing. A stop after it leaves the findings queued and the
