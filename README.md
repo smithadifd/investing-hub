@@ -35,7 +35,7 @@ hub --help
 | `hub session-open` | Checks run when an advisor session opens |
 | `hub sweep` | Say what was checked (coverage first), then what was found; writes `out/sweep/<date>.md` and a JSON twin (`--dry-run` writes nothing) |
 | `hub read write` | At most one read a day, composed from that day's sweep run into `out/reads/<date>.md` (`--model` names the Claude model that drafts; a quiet, fully covered day writes nothing) |
-| `hub read send` / `send settle` | Send a day's read once, to one configured destination, through the sender your instance names (`HUB_READ_SEND_CMD`); settle a delivery whose outcome is unknown (sends nothing) |
+| `hub read send` / `send settle` | Send a day's read once, to one configured destination, through the sender your instance names (`HUB_READ_SEND_CMD`); retry a failed one by its date; settle a delivery whose outcome is unknown (sends nothing) |
 
 ### Custodian exports
 
@@ -108,20 +108,41 @@ in `config.yaml` (see `config.example.yaml`); the design is `docs/design/daily-r
 nothing. To mail it, write a small script that mails the file it is given and name it in
 `HUB_READ_SEND_CMD` (or `read.send_command` in `config.yaml`). It is run as
 `<command> --file <path>`, with no shell, and with `HUB_LETTER_SUBJECT`, `HUB_LETTER_RECIPIENT`
-and `HUB_READ_DELIVERY_ID` set by the hub over anything inherited. It should exit 0 only once the
-mail is accepted, and it can use the delivery id to drop a duplicate. Set the one destination in
+and `HUB_READ_DELIVERY_ID` set by the hub over anything inherited. Set the one destination in
 `read.destination` (or `HUB_READ_DESTINATION`): one address, no list; without it nothing is
 frozen or sent. The subject is the label, the tag (`[hub-read]` by default) and the date, never
 anything from the read. Another destination, such as Readwise, is another command on the same
 seam, chosen in your instance.
 
+The exit code is a contract, because a failed read is handed over again:
+
+- Exit 0 only once the mail is accepted.
+- Exit non-zero only when the mail was certainly not accepted.
+- A sender that cannot tell must drop a duplicate: the same delivery id (`HUB_READ_DELIVERY_ID`)
+  and the same recipient (`HUB_LETTER_RECIPIENT`). A read moved to a corrected address keeps its
+  delivery id, so matching on the id alone would drop it and the hub would record it as sent.
+
+A shell wrapper whose mailer is killed exits with a positive code (137, say), so the hub counts
+that read as failed even if the mail went out. The hub sees a signal, and records unknown, only
+when the command it started is the one killed.
+
 A read is sent once. The first send freezes the page (only the page `hub read write` recorded is
 accepted), and every retry sends those same bytes. A sender that exits non-zero leaves the read
-`failed`, and the next run retries it. A timeout, a signal, or a stop after the hand-off leaves it
-`unknown`, and no command sends it again: check your mailbox, then run
-`hub read send settle <date> --sent` (its findings are marked read) or `--not-sent` (the next run
-retries). `hub session-open` lists every delivery left pending or unknown. `--dry-run` shows the
-destination, subject, delivery id, size and sha256 and writes nothing. A read carries figures and
+`failed`; `hub read send --date <date>` retries it. A run for one date never sends another date's
+read, so a daily run does not pick up an older failure. A timeout, a signal, or a stop after the
+hand-off leaves it `unknown`, and no command sends it again: check your mailbox, then run
+`hub read send settle <date> --sent` (its findings are marked read) or `--not-sent` (it becomes
+failed, and `hub read send --date <date>` retries it). `hub session-open` lists every delivery
+left failed, pending or unknown, with the command for each. `--dry-run` shows the destination,
+subject, delivery id, size and sha256 and writes nothing; `settle` refuses it.
+
+A failed read stays bound to the address it was frozen for. After correcting a mistyped address,
+run `hub read send --date <date> --to-configured-destination`: it retries that failed read at the
+address configured now, with the same bytes, subject and delivery id, and keeps the earlier
+address on record. It refuses a read that is not failed. Sending needs migration 0014 (run
+`hub db migrate`).
+
+A read carries figures and
 goes to you only: before the first real send, make sure anything that summarises your inbox (a
 morning brief, say) skips mail tagged `[hub-read]`.
 

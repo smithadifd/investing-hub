@@ -1326,6 +1326,12 @@ def _read_send_args(parser: argparse.ArgumentParser) -> None:
         " write and send nothing",
     )
     parser.add_argument(
+        "--to-configured-destination",
+        action="store_true",
+        help="retry a failed delivery at the destination configured now (same bytes, subject and"
+        " delivery id; the earlier address is kept on record); refuses any other delivery",
+    )
+    parser.add_argument(
         "--out-dir",
         type=Path,
         default=read.DEFAULT_OUT_DIR,
@@ -1351,8 +1357,8 @@ def _read_send_args(parser: argparse.ArgumentParser) -> None:
         dest="outcome",
         action="store_const",
         const="not-sent",
-        help="it did not arrive: the delivery becomes failed and the next send retries the"
-        " frozen bytes",
+        help="it did not arrive: the delivery becomes failed, and `hub read send --date DATE`"
+        " sends the frozen bytes again",
     )
     settle.add_argument("--by", metavar="NAME", help="who checked (default: the login name)")
     settle.add_argument(
@@ -1366,6 +1372,14 @@ def _read_send_args(parser: argparse.ArgumentParser) -> None:
 def cmd_read_send(args: argparse.Namespace) -> int:
     """Send a day's read once through the instance's sender; `settle` records an outcome."""
     if getattr(args, "send_verb", None) == "settle":
+        for given, option in (
+            (args.dry_run, "--dry-run"),
+            (args.to_configured_destination, "--to-configured-destination"),
+        ):
+            if given:
+                return _fail(
+                    "read send settle", f"{option} does not apply to settle; nothing was written"
+                )
         return _read_send_settle(args)
     name = "read send"
     if args.date is None:
@@ -1383,12 +1397,24 @@ def cmd_read_send(args: argparse.Namespace) -> int:
         config = read_send.resolve_config(ic.CONFIG_FILE)
         if args.dry_run:
             with sweep.open_readonly(args.db) as conn:
-                lines = read_send.preview(conn, on=on, out_dir=args.out_dir, config=config)
+                lines = read_send.preview(
+                    conn,
+                    on=on,
+                    out_dir=args.out_dir,
+                    config=config,
+                    to_configured_destination=args.to_configured_destination,
+                )
             print("\n".join(lines))
             return 0
         conn = store.connect(args.db)
         try:
-            result = read_send.send(conn, on=on, out_dir=args.out_dir, config=config)
+            result = read_send.send(
+                conn,
+                on=on,
+                out_dir=args.out_dir,
+                config=config,
+                to_configured_destination=args.to_configured_destination,
+            )
         finally:
             conn.close()
     except (read_send.SendError, store.StoreError, sqlite3.Error, OSError) as exc:
@@ -1420,10 +1446,12 @@ def _read_send_settle(args: argparse.Namespace) -> int:
             conn.close()
     except (read_send.SendError, sqlite3.Error) as exc:
         return _fail(name, exc)
+    status = read_send.SETTLED_STATUS[args.outcome]
+    retry = f"; `{read_send.retry_command(on)}` sends it again" if status == "failed" else ""
     print(
         f"hub {name}: read {on} delivery {row['delivery_id']} settled as {args.outcome}"
-        f" (was {row['status']}; now {read_send.SETTLED_STATUS[args.outcome]});"
-        f" {moved} finding(s) marked read; nothing was sent"
+        f" (was {row['status']}; now {status});"
+        f" {moved} finding(s) marked read; nothing was sent{retry}"
     )
     return 0
 

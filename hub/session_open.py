@@ -286,7 +286,10 @@ def _legacy_handoffs_section(conn: sqlite3.Connection) -> list[str]:
 
 
 def _read_deliveries_section(conn: sqlite3.Connection) -> list[str]:
-    """Read deliveries a person must settle, however old: the date and delivery id, no content."""
+    """Read deliveries a person must settle or retry, however old, each with its command.
+
+    The date and delivery id only: no content, address or sender error.
+    """
     exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'read_deliveries'"
     ).fetchone()
@@ -294,14 +297,23 @@ def _read_deliveries_section(conn: sqlite3.Connection) -> list[str]:
         return []
     rows = conn.execute(
         "SELECT read_date, delivery_id, status, attempted_at FROM read_deliveries"
-        " WHERE status IN ('pending', 'unknown') ORDER BY read_date"
+        " WHERE status IN ('pending', 'unknown', 'failed') ORDER BY read_date"
     ).fetchall()
-    return [
-        f"WARN read delivery {r['read_date']} {r['delivery_id']}: {r['status']} since"
-        f" {r['attempted_at']}; check the mailbox, then"
-        f" `hub read send settle {r['read_date']} --sent|--not-sent`"
-        for r in rows
-    ]
+    lines = []
+    for r in rows:
+        line = f"WARN read delivery {r['read_date']} {r['delivery_id']}: {r['status']}"
+        if r["status"] == "failed":
+            line += (
+                f", last attempt {r['attempted_at']}; retry it with"
+                f" `hub read send --date {r['read_date']}`"
+            )
+        else:
+            line += (
+                f" since {r['attempted_at']}; check the mailbox, then"
+                f" `hub read send settle {r['read_date']} --sent|--not-sent`"
+            )
+        lines.append(line)
+    return lines
 
 
 def _stale_section(conn: sqlite3.Connection, now: datetime, stale_days: int) -> list[str]:

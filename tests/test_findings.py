@@ -636,6 +636,7 @@ def test_migration_moves_proposed_beats_to_the_baseline_and_maps_legacy_findings
         "0011_ic_write_visibility.sql",
         "0012_daily_read.sql",
         "0013_read_delivery.sql",
+        "0014_read_destination.sql",
     ]
     statuses = [r[0] for r in conn.execute("SELECT status FROM findings ORDER BY id")]
     assert statuses == ["new", "expired", "new", "expired", "settled"]
