@@ -1312,6 +1312,58 @@ def test_writes_the_pack_cannot_show_are_not_checkable(env, fake, capsys):
     ]
 
 
+def test_a_pack_row_carrying_none_of_the_written_fields_is_not_checkable(env, fake, capsys):
+    code, _, err = _hub(
+        capsys,
+        "watchlist",
+        "update-item",
+        "AAA",
+        "--watchlist",
+        "Theme One",
+        "--target-price",
+        "15",
+        "--yes",
+    )
+    assert code == 0, err
+    pack = _pack(5)
+    pack["watchlist_targets"] = [
+        {"symbol": "AAA", "watchlist": "Theme One", "thesis": "old thesis"}
+    ]
+    _check(env, pack)
+    assert _states(env) == [("not-checkable", "the pack row carries none of the written fields")]
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "state", "detail"),
+    [
+        ("8", "9", "visible", "shows entry_zones"),
+        ("10", "11", "mismatch", "differs on: entry_zones"),
+        ("6", "7", "not-visible-yet", "still shows the earlier value of: entry_zones"),
+    ],
+    ids=["same-zones", "different-zones", "before-zones"],
+)
+def test_entry_zone_write_is_checked_against_the_pack(env, fake, capsys, low, high, state, detail):
+    fake.watchlists[0]["items"][0]["entry_zones"] = [{"tier": "starter", "low": 6, "high": 7}]
+    code, _, err = _hub(
+        capsys,
+        "watchlist",
+        "update-item",
+        "AAA",
+        "--watchlist",
+        "Theme One",
+        "--entry-zone",
+        "starter:8:9",
+        "--yes",
+    )
+    assert code == 0, err
+    pack = _pack(5)
+    _target(pack)["entry_zones"] = [
+        {"tier": "starter", "low": low, "high": high, "status": "above", "distance_percent": None}
+    ]
+    _check(env, pack)
+    assert _states(env) == [(state, detail)]
+
+
 def test_alert_threshold_matches_by_name_and_numeric_value(env, fake, capsys):
     assert _hub(capsys, "alert", "modify", "BBB below 5", "--threshold", "6", "--yes")[0] == 0
     pack = _pack(5)
@@ -1385,6 +1437,16 @@ def test_pack_with_ids_matches_the_composite_item_id(env, fake, capsys):
     conn.close()
     _check(env, pack)
     assert _states(env) == [("not-checkable", "the write's IC id does not parse")]
+
+
+def test_pack_item_id_on_a_different_watchlist_is_not_checkable(env, fake, capsys):
+    _thesis(capsys)
+    pack = _pack(5)
+    for n, row in enumerate(pack["watchlist_targets"]):
+        row["id"] = 500 + n
+    _target(pack).update({"id": 11, "watchlist_id": 2, "thesis": "new thesis"})
+    _check(env, pack)
+    assert _states(env) == [("not-checkable", "not in the pack (an absence proves nothing)")]
 
 
 def test_an_older_pack_never_replaces_a_newer_check(env, fake, capsys):
