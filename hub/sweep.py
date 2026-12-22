@@ -32,19 +32,18 @@ write id, so a rerun updates them and never adds a second row.
 Writes, in order (a real run; a dry run writes nothing at all):
 
 1. ``hub.producers.consume`` stores the producers' candidates as findings, the beats as a
-   baseline and moves the triage cursor, in the one transaction it owns.
-2. One transaction stores the coverage findings and the run record (``sweep_runs``, named
-   ``sweep-<date>``, with the checks, the pack observations and the candidate evidence it used).
-3. ``out/sweep/<date>.json`` and ``out/sweep/<date>.md`` are written atomically.
+   baseline and moves the triage cursor. Its pre-commit hook stores the coverage findings and
+   the run record (``sweep_runs``, named ``sweep-<date>``, with the checks, pack observations and
+   candidate evidence it used). All these writes commit in the one transaction consume owns.
+2. ``out/sweep/<date>.json`` and ``out/sweep/<date>.md`` are written atomically after the commit.
 
-A stop after step 1 leaves the producers' findings and cursor committed and nothing else; the
-rerun reads nothing new from the queue and writes step 2 and 3. A stop after step 2 leaves the
-run recorded without its files; the rerun replaces the record and writes them. Either rerun
-updates the same finding rows (they are keyed). Same-date reruns retain consumed candidate
-fingerprints and refusal evidence; a refused consume keeps that producer ``not-run`` for the
-date, including dry-run previews. A second sweep at the same time waits on the store's writer
-lock at step 1 and step 2, or fails when the lock is not released in time. Retention reads the
-previous run under step 2's writer lock, so concurrent run records cannot erase that evidence.
+A failure or crash before step 1 commits rolls back the findings, beats, cursor and run record;
+the rerun reads the same queue records and reports their refusals again. A stop after the commit
+leaves the run recorded without its files; the rerun replaces the record and writes them.
+Same-date reruns retain consumed candidate fingerprints and refusal evidence; a refused consume
+keeps that producer ``not-run`` for the date, including dry-run previews. A second sweep waits
+on the store's writer lock or fails when it is not released in time. Retention reads the previous
+run under that same writer lock, so concurrent run records cannot erase its evidence.
 
 The comparison baseline of a run is the newest stored run with an earlier date. A rerun for the
 same date replaces its own row and keeps that baseline, and a dry run stores nothing, so neither
@@ -654,64 +653,51 @@ def run_sweep(
         week_ahead_root=week_ahead_root,
         triage_queue_dir=triage_queue_dir,
     )
-    found: dict = {"consumed": not dry_run}
-    try:
-        if dry_run:
+
+    def build_sweep(reports: list[ProducerReport], found: dict, refused: Counter) -> Sweep:
+        found["candidates"] = sum(r.count for r in reports)
+        result = Sweep(
+            date=on,
+            dry_run=dry_run,
+            checks=[
+                pack_check,
+                thesis,
+                holdings,
+                views_check,
+                limits,
+                *producer_checks(reports, roots, refused),
+                writes,
+            ],
+            gaps=[*thesis_gaps, *holding_gaps, *write_gaps],
+            found=found,
+            observations=dict(obs),
+            candidates=_candidate_rows(reports),
+        )
+        if pack is not None and obs:
+            try:
+                recorded = _has_table(conn, "pack_generations") and observations.has_generation(
+                    conn, pack
+                )
+            except sqlite3.Error:
+                recorded = False
+            result.observations["recorded"] = recorded
+        return result
+
+    if dry_run:
+        try:
             reports = producers.status_reports(conn=conn, **reader)
             refused = Counter(
                 c.producer for r in reports for c in r.candidates if not c.source_id.strip()
             )
-        else:
-            result = producers.consume(conn, scorer=_score, now=now, **reader)
-            reports = result.reports
-            found.update(
-                created=result.findings_created,
-                updated=result.findings_updated,
-                reopened=result.findings_reopened,
-                beats_baselined=result.beats_baselined,
-                refused=len(result.refused),
-            )
-            found["refused_lines"] = list(result.refused)
-            # Each refused line starts with the producer's name.
-            refused = Counter(line.split(" ", 1)[0] for line in result.refused)
-        producer_list = producer_checks(reports, roots, refused)
-    except (sqlite3.Error, store.StoreError) as exc:
-        if not dry_run:
-            raise SweepError(f"producers consume not recorded: {exc}") from None
-        reports, producer_list = (
-            [],
-            [Check(f"producer:{n}", NOT_RUN, f"not read: {exc}") for n in PRODUCER_NAMES],
-        )
-    except Exception as exc:
-        reports, producer_list = (
-            [],
-            [
-                Check(f"producer:{n}", NOT_RUN, f"not read: {type(exc).__name__}: {exc}")
-                for n in PRODUCER_NAMES
-            ],
-        )
-    found["candidates"] = sum(r.count for r in reports)
-
-    checks = [pack_check, thesis, holdings, views_check, limits, *producer_list, writes]
-    sweep = Sweep(
-        date=on,
-        dry_run=dry_run,
-        checks=checks,
-        gaps=[*thesis_gaps, *holding_gaps, *write_gaps],
-        found=found,
-        observations=dict(obs),
-        candidates=_candidate_rows(reports),
-    )
-    if pack is not None and obs:
-        try:
-            recorded = _has_table(conn, "pack_generations") and observations.has_generation(
-                conn, pack
-            )
-        except sqlite3.Error:
-            recorded = False
-        sweep.observations["recorded"] = recorded
-
-    if dry_run:
+            sweep = build_sweep(reports, {"consumed": False}, refused)
+        except Exception as exc:
+            sweep = build_sweep([], {"consumed": False}, Counter())
+            sweep.checks = [
+                Check(c.name, NOT_RUN, f"not read: {type(exc).__name__}: {exc}")
+                if c.name.startswith("producer:")
+                else c
+                for c in sweep.checks
+            ]
         sweep.found["coverage_findings"] = {"would_record": len(sweep.gaps)}
         try:
             if _has_table(conn, "sweep_runs"):
@@ -726,20 +712,32 @@ def run_sweep(
             sweep.baseline = {"sweep": None, "note": f"baseline not read: {exc}"}
         return sweep
 
-    # The coverage findings and the run record: one transaction, together or not at all.
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    def record_run(connection: sqlite3.Connection, consumed: producers.ConsumeResult) -> None:
+        nonlocal sweep
+        found = {
+            "consumed": True,
+            "created": consumed.findings_created,
+            "updated": consumed.findings_updated,
+            "reopened": consumed.findings_reopened,
+            "beats_baselined": consumed.beats_baselined,
+            "refused": len(consumed.refused),
+            "refused_lines": list(consumed.refused),
+        }
+        # Each refused line starts with the producer's name.
+        refused = Counter(line.split(" ", 1)[0] for line in consumed.refused)
+        sweep = build_sweep(consumed.reports, found, refused)
         try:
-            _retain_consumed_evidence(conn, sweep)
-            sweep.baseline = _baseline(conn, sweep)
-            sweep.found["coverage_findings"] = _record_gaps(conn, sweep.gaps, now)
-            _write_run(conn, sweep, now)
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        conn.execute("COMMIT")
+            _retain_consumed_evidence(connection, sweep)
+            sweep.baseline = _baseline(connection, sweep)
+            sweep.found["coverage_findings"] = _record_gaps(connection, sweep.gaps, now)
+            _write_run(connection, sweep, now)
+        except (sqlite3.Error, store.StoreError) as exc:
+            raise SweepError(f"run record not written: {exc}") from None
+
+    try:
+        producers.consume(conn, scorer=_score, now=now, before_commit=record_run, **reader)
     except (sqlite3.Error, store.StoreError) as exc:
-        raise SweepError(f"run record not written: {exc}") from None
+        raise SweepError(f"producers consume not recorded: {exc}") from None
     return sweep
 
 
@@ -810,30 +808,56 @@ def _check_record(check: Check) -> dict:
 def _retain_consumed_evidence(conn: sqlite3.Connection, sweep: Sweep) -> None:
     """Keep same-date consumed evidence and refusals that the cursor cannot replay."""
     row = conn.execute(
-        "SELECT checks, evidence FROM sweep_runs WHERE sweep_date = ?",
+        "SELECT evidence FROM sweep_runs WHERE sweep_date = ?",
         (sweep.date.isoformat(),),
     ).fetchone()
     if row is None:
         return
-    previous = json.loads(row["evidence"])
+    try:
+        previous = json.loads(row["evidence"])
+    except (ValueError, TypeError):
+        previous = None
+    readable = (
+        isinstance(previous, dict)
+        and isinstance(previous.get("candidates"), list)
+        and all(isinstance(c, dict) for c in previous["candidates"])
+        and isinstance(previous.get("found"), dict)
+        and isinstance(previous["found"].get("refused_lines"), list)
+        and all(isinstance(line, str) for line in previous["found"]["refused_lines"])
+    )
+    if not readable or previous["found"].get("retention_unreadable"):
+        sweep.found["retention_unreadable"] = True
+        for i, check in enumerate(sweep.checks):
+            if check.name == f"producer:{TRIAGE_QUEUE}":
+                sweep.checks[i] = Check(
+                    check.name,
+                    NOT_RUN,
+                    f"{check.summary}; stored same-date producer evidence unreadable",
+                    check.lines,
+                    check.titled,
+                    check.data,
+                )
+        if not readable:
+            return
     candidates = [*previous["candidates"], *sweep.candidates]
     sweep.candidates = list(
         {json.dumps(candidate, sort_keys=True): candidate for candidate in candidates}.values()
     )
     refused_lines = [
-        *previous["found"].get("refused_lines", []),
+        *previous["found"]["refused_lines"],
         *sweep.found.get("refused_lines", []),
     ]
     sweep.found["refused_lines"] = list(dict.fromkeys(refused_lines))
-    sweep.found["refused"] = max(previous["found"].get("refused", 0), sweep.found.get("refused", 0))
-    prior_checks = {c["name"]: c for c in json.loads(row["checks"])}
+    sweep.found["refused"] = len(sweep.found["refused_lines"])
+    refused = Counter(line.split(" ", 1)[0] for line in sweep.found["refused_lines"])
+    prior_refused = Counter(line.split(" ", 1)[0] for line in previous["found"]["refused_lines"])
     for i, check in enumerate(sweep.checks):
-        prior_refused = prior_checks.get(check.name, {}).get("data", {}).get("refused", 0)
-        if not prior_refused:
+        name = check.name.removeprefix("producer:")
+        if not prior_refused[name]:
             continue
-        data = {**check.data, "refused": max(prior_refused, check.data.get("refused", 0))}
+        data = {**check.data, "refused": refused[name]}
         summary = (
-            f"{check.summary}; earlier same-date consume refused {prior_refused} candidate(s)"
+            f"{check.summary}; earlier same-date consume refused {prior_refused[name]} candidate(s)"
             " (evidence retained)"
         )
         sweep.checks[i] = Check(check.name, NOT_RUN, summary, check.lines, check.titled, data)

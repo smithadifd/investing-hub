@@ -16,7 +16,8 @@ Two entry points:
 * ``consume`` is the stateful read, for the sweep to call. It owns one
   transaction in which it stores every candidate as a finding (through
   ``hub.store.record_finding``), records the producer's beats as a silent
-  baseline, and advances the triage cursor. Either all of it commits or none.
+  baseline, advances the triage cursor and calls an optional pre-commit hook.
+  Either all of it commits or none.
 """
 
 from __future__ import annotations
@@ -115,6 +116,7 @@ def consume(
     week_ahead_root: Path | str | None = None,
     triage_queue_dir: Path | str | None = None,
     now: datetime | None = None,
+    before_commit: Callable[[sqlite3.Connection, ConsumeResult], None] | None = None,
 ) -> ConsumeResult:
     """The stateful producer read: candidates, beats and the triage cursor in one transaction.
 
@@ -122,12 +124,13 @@ def consume(
     hub state). Then ``BEGIN IMMEDIATE`` takes the store's write lock, so a
     second consumer waits rather than reading the same cursor; the triage
     queue is read against the cursor, every candidate is recorded as a
-    finding, the beats are recorded as a baseline and the cursor moves; then
-    one ``COMMIT``. Any exception (a scorer failure, a locked store, a crash
-    before the commit) rolls all of it back, and a rerun reads the same
-    records again; recording is keyed, so a rerun after a commit never
-    duplicates a finding. The store must be at schema 0008 (``hub db
-    migrate``); nothing is migrated here.
+    finding, the beats are recorded as a baseline and the cursor moves.
+    ``before_commit(conn, result)``, if supplied, runs after those writes and
+    before the one ``COMMIT``, so a caller can record the result atomically.
+    Any exception, including ``BaseException`` from the hook, rolls all of it
+    back, and a rerun reads the same records again; recording is keyed, so a
+    rerun after a commit never duplicates a finding. The store must be at
+    schema 0008 (``hub db migrate``); nothing is migrated here.
 
     The cursor also advances past refused triage candidates: they are not
     re-read. Callers must treat ``ConsumeResult.refused`` as needing attention.
@@ -178,15 +181,18 @@ def consume(
                 baselined += 1
         for update in cursor_updates:
             write_cursor(conn, update)
+        result = ConsumeResult(
+            reports=reports,
+            findings_created=created,
+            findings_updated=updated,
+            findings_reopened=reopened,
+            beats_baselined=baselined,
+            refused=tuple(refused),
+        )
+        if before_commit is not None:
+            before_commit(conn, result)
     except BaseException:
         conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
-    return ConsumeResult(
-        reports=reports,
-        findings_created=created,
-        findings_updated=updated,
-        findings_reopened=reopened,
-        beats_baselined=baselined,
-        refused=tuple(refused),
-    )
+    return result

@@ -469,6 +469,66 @@ def test_same_date_reruns_retain_refusals_and_consumed_candidate_evidence(db, tm
     assert row["runs"] == 3
 
 
+def _append_refused(roots, subject="Synthetic refused record"):
+    queue = next(roots["triage_queue_dir"].glob("*.jsonl"))
+    with queue.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"queued": NOW.isoformat(), "subject": subject}) + "\n")
+
+
+def test_separate_same_date_refusals_are_all_counted(db, tmp_path, roots):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _append_refused(roots, "First synthetic refusal")
+    first = _run(conn, tmp_path, roots)
+    _append_refused(roots, "Second synthetic refusal")
+    second = _run(conn, tmp_path, roots)
+    assert second.found["refused"] == 2
+    assert second.check("producer:triage-queue").data["refused"] == 2
+    assert len(second.found["refused_lines"]) == 2
+    assert first.found["refused_lines"][0] in second.found["refused_lines"]
+    assert "Second synthetic refusal" in second.found["refused_lines"][1]
+    for dry_run in (True, False):
+        rerun = _run(conn, tmp_path, roots, dry_run=dry_run)
+        assert rerun.found["refused"] == 2
+        assert rerun.check("producer:triage-queue").data["refused"] == 2
+        assert rerun.coverage == sweep.INCOMPLETE
+    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
+    assert stored["found"]["refused"] == 2
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "{",
+        "null",
+        "[]",
+        "{}",
+        '{"candidates": null, "found": {}}',
+        '{"candidates": [null], "found": {}}',
+        '{"candidates": [], "found": null}',
+        '{"candidates": [], "found": {"refused_lines": null}}',
+        '{"candidates": [], "found": {"refused_lines": [null]}}',
+    ],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_unreadable_same_date_evidence_fails_closed(db, tmp_path, roots, evidence, dry_run):
+    conn, _ = db
+    _ready(conn, tmp_path)
+    _run(conn, tmp_path, roots)
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    conn.execute("UPDATE sweep_runs SET evidence = ?", (evidence,))
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+    result = _run(conn, tmp_path, roots, dry_run=dry_run)
+    assert result.coverage == sweep.INCOMPLETE
+    check = result.check("producer:triage-queue")
+    assert check.status == sweep.NOT_RUN
+    assert "stored same-date producer evidence unreadable" in check.summary
+    if dry_run:
+        assert conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0] == evidence
+    else:
+        assert _run(conn, tmp_path, roots).coverage == sweep.INCOMPLETE
+
+
 def test_an_absent_producer_is_not_reached_and_makes_coverage_incomplete(db, tmp_path, roots):
     conn, _ = db
     _ready(conn, tmp_path)
@@ -645,29 +705,100 @@ def test_a_dry_run_reads_a_store_below_0010_and_says_there_is_no_run_table(tmp_p
         conn.close()
 
 
-def test_a_stop_after_the_consume_leaves_no_run_and_the_rerun_neither_repeats_nor_loses(
+@pytest.mark.parametrize("via_cli", [False, True])
+def test_run_record_failure_rolls_back_consume_and_rerun_reports_refusal(
+    db, tmp_path, roots, monkeypatch, capsys, via_cli
+):
+    conn, path = db
+    _ready(conn, tmp_path, positions=("ZZHELD", "ZZLONE"))
+    _append_refused(roots)
+    real = sweep._write_run
+
+    def fail_once(connection, result, now):
+        assert connection.in_transaction
+        assert _count(connection, "producer_cursors") > 0
+        assert _count(connection, "findings") > 0
+        assert _count(connection, "beat_baseline") > 0
+        monkeypatch.setattr(sweep, "_write_run", real)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sweep, "_write_run", fail_once)
+    if via_cli:
+        monkeypatch.chdir(tmp_path)
+        args = ["sweep", "--date", DAY.isoformat(), "--db", str(path), *_root_args(roots)]
+        assert main(args) == 1
+        error = capsys.readouterr().err
+        assert "coverage failed: run record not written: database is locked" in error
+        assert not (tmp_path / "out").exists()
+    else:
+        with pytest.raises(sweep.SweepError, match="run record not written: database is locked"):
+            _run(conn, tmp_path, roots)
+    _assert_consume_rolled_back(conn)
+    result = _run(conn, tmp_path, roots)
+    _assert_refusal_recorded(conn, result)
+    assert _count(conn, "findings", "source_identity = 'sweep'") == 1
+
+
+def test_baseexception_before_run_record_rolls_back_consume_and_preserves_refusal(
     db, tmp_path, roots, monkeypatch
 ):
     conn, _ = db
-    _ready(conn, tmp_path, positions=("ZZHELD", "ZZLONE"))
+    _ready(conn, tmp_path)
+    _append_refused(roots)
     real = sweep._write_run
 
-    def crash(*_a, **_k):
-        raise sqlite3.OperationalError("disk I/O error (synthetic)")
+    def crash(connection, *_args):
+        assert _count(connection, "producer_cursors") > 0
+        monkeypatch.setattr(sweep, "_write_run", real)
+        raise KeyboardInterrupt("synthetic crash before run record")
 
     monkeypatch.setattr(sweep, "_write_run", crash)
-    with pytest.raises(sweep.SweepError, match="run record not written"):
+    with pytest.raises(KeyboardInterrupt, match="synthetic crash"):
         _run(conn, tmp_path, roots)
-    consumed = _count(conn, "findings")
-    assert consumed > 0  # the producers' consume committed on its own
-    assert _count(conn, "findings", "source_identity = 'sweep'") == 0  # rolled back together
+    _assert_consume_rolled_back(conn)
+    _assert_refusal_recorded(conn, _run(conn, tmp_path, roots))
+
+
+def test_consume_hook_failure_rolls_back_and_default_call_still_commits(db, roots):
+    conn, _ = db
+    _append_refused(roots)
+
+    def crash(connection, result):
+        assert connection is conn
+        assert connection.in_transaction
+        assert result.findings_created == _count(connection, "findings") > 0
+        assert result.beats_baselined == _count(connection, "beat_baseline") > 0
+        assert len(result.refused) == 1
+        assert _count(connection, "producer_cursors") > 0
+        raise RuntimeError("synthetic hook failure")
+
+    with pytest.raises(RuntimeError, match="synthetic hook failure"):
+        producers.consume(conn, scorer=lambda _: 0.5, before_commit=crash, **roots)
+    _assert_consume_rolled_back(conn)
+    result = producers.consume(conn, scorer=lambda _: 0.5, **roots)
+    assert not conn.in_transaction
+    assert result.findings_created == _count(conn, "findings") > 0
+    assert _count(conn, "producer_cursors") > 0
+    assert len(result.refused) == 1
+    assert "Synthetic refused record" in result.refused[0]
+
+
+def _assert_consume_rolled_back(conn):
+    assert not conn.in_transaction
+    assert _count(conn, "producer_cursors") == 0
+    assert _count(conn, "findings") == 0
+    assert _count(conn, "beat_baseline") == 0
     assert _count(conn, "sweep_runs") == 0
-    monkeypatch.setattr(sweep, "_write_run", real)
-    result = _run(conn, tmp_path, roots)
-    assert result.coverage == sweep.COMPLETE
-    assert _count(conn, "findings", "source_identity = 'sweep'") == 1
-    assert _count(conn, "findings") == consumed + 1
+
+
+def _assert_refusal_recorded(conn, result):
+    assert result.coverage == sweep.INCOMPLETE
+    assert result.check("producer:triage-queue").status == sweep.NOT_RUN
+    assert result.found["refused"] == 1
+    assert "Synthetic refused record" in result.found["refused_lines"][0]
     assert _count(conn, "sweep_runs") == 1
+    stored = json.loads(conn.execute("SELECT evidence FROM sweep_runs").fetchone()[0])
+    assert stored["found"]["refused_lines"] == result.found["refused_lines"]
 
 
 def test_a_stop_after_the_run_record_is_repaired_by_the_rerun(tmp_path, roots, monkeypatch, capsys):

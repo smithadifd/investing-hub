@@ -147,9 +147,12 @@ files are never written, moved or truncated.
 The stateful producer read is a library function, `hub.producers.consume(conn, scorer=...)`;
 `hub sweep` runs it. It owns one transaction: accepted candidates become
 findings, the week-ahead beats are recorded in `beat_baseline`, and the triage cursor moves,
-all committed together or not at all. Refused triage candidates are not re-read: the cursor moves
-past them too, so callers must treat `ConsumeResult.refused` as needing attention. A beat that merely
-exists is a silent baseline: it writes no `beats_proposals` row and the pulse composer never scores it.
+all committed together or not at all. An optional `before_commit(conn, result)` hook runs after
+those writes, inside the transaction; any exception, including `BaseException`, rolls everything
+back. The sweep uses it to record coverage findings and its run before the cursor can commit.
+After a commit, refused triage candidates are not re-read: the cursor moves past them too, so
+callers must treat `ConsumeResult.refused` as needing attention. A beat that merely exists is a
+silent baseline: it writes no `beats_proposals` row and the pulse composer never scores it.
 
 Findings (migration 0008): `store.record_finding` is the one writer. A finding's key is
 `(kind, subject_key, source_identity)`, where `subject_key` is the source's stable id (a message
@@ -183,9 +186,12 @@ Activity (`active` or `quiet`) is set by the read, never by the sweep, and the s
 `--titles`. A real run consumes the producers, records coverage gaps (an unmapped holding, a
 thesis document that gives no view or has malformed views, one that cannot be read, an
 `unknown` write) through `store.record_finding` with a low score, stores the run in
-`sweep_runs` as `sweep-<date>` with the observations and candidate evidence it used, then
-writes `out/sweep/<date>.md` and `<date>.json`. A rerun for the same date replaces the row and
-the files and adds no finding row; its comparison baseline stays the newest earlier run.
+`sweep_runs` as `sweep-<date>` with the observations and candidate evidence it used, all in
+the consume transaction. A failed run-record write or a crash before commit rolls back the
+findings, beats, cursor and run, so a retry reads the same records and refusals. After commit it
+writes `out/sweep/<date>.md` and `<date>.json`; a stopped file write is repaired by a rerun.
+A rerun for the same date replaces the row and files, retains consumed candidate and refusal
+evidence, and adds no finding row; its comparison baseline stays the newest earlier run.
 `--dry-run` prints the same block and writes nothing: no consume, no finding, no run, no file.
 
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
