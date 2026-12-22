@@ -462,7 +462,12 @@ def _producers_list_args(parser: argparse.ArgumentParser) -> None:
 
 
 def cmd_producers_list(args: argparse.Namespace) -> int:
-    """List the candidates the producers yield, advancing the hub store's read cursor."""
+    """Browse the candidates the producers yield. Writes nothing.
+
+    The store is opened only to read the triage cursor, so the queue shows what
+    has not been consumed yet; the cursor, findings and beats are left as they
+    are (``hub.producers.consume`` is the stateful read).
+    """
     name = "producers list"
     try:
         conn = _open_existing(name, args.db)
@@ -761,12 +766,16 @@ def _print_dry_run(result: pulse.PulseResult, model: str) -> None:
         print("  high-bar items:")
         for item in result.high_bar:
             print(f"    - {item.subject} ({item.detail}; score {item.score:.2f})")
+            if item.evidence:
+                print(f"      evidence: {item.evidence}")
     if result.worth_discussing:
         print("  worth-discussing items:")
         for item in result.worth_discussing:
             print(f"    - {item.subject} ({item.detail}; score {item.score:.2f})")
+            if item.evidence:
+                print(f"      evidence: {item.evidence}")
     if not result.high_bar and not result.worth_discussing:
-        print("  (no qualifying items)")
+        print("  (no findings recorded; not an all-clear)")
     print("Deterministic draft:")
     print(pulse.compose_deterministic(result))
 

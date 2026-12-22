@@ -82,16 +82,22 @@ fill-in-the-blanks kit into a working, cloneable companion.
 |---|---|
 | `documents`, `document_revisions` | Theses, principles, watchlist rationale, profile, off-book assets. Each revision records `source_kind` and `source_ref` (receipt, digest, session, import) |
 | `custodian_snapshots` | Raw positions and transactions imported from brokerage exports, kept as reconciliation evidence |
-| `findings` | Sweep output: kind, subject, score, evidence (JSON), status |
+| `findings` | Sweep output: one row per key (kind, the source's stable id, source), score, evidence (non-empty JSON) and its identity, deadline, theme, first and last seen, and a lifecycle status: new, queued, read, raised, settled, dismissed, expired |
 | `asks` | Pitched asks: options, default, deadline, answer, answered_at |
 | `briefs` | Session briefs: pending, accepted, consumed |
 | `ic_writes` | Every direct IC write and revert: action, target, request, before and after state, IC id, receipt id, provenance, and the revert that undid it |
 | `decisions` | Decision journal: subject, decision, rationale, links |
 | `calls` | The operator's own dated calls and how they resolved. Guests' calls stay in mv-analyst and are referenced, not copied |
-| `beats_proposals` | Proposed edits to the producers' shared interests file |
+| `beats_proposals` | Proposed edits to the producers' shared interests file. A beat that merely exists is never a proposal |
+| `beat_baseline` | The beats the producer already has, recorded silently by the stateful producer read |
 
 The `handoffs` table from migration 0001 is retired: existing rows are kept (migration 0007 changes
 nothing) but no command reads or writes it.
+
+Migration 0008 gives findings their identity and lifecycle and adds `beat_baseline`. Proposal
+rows written before it (by the old browse path, one per beat that existed) move into the
+baseline and keep their row with status `baseline`. Run `hub db migrate` after updating a
+checkout; nothing migrates on open.
 
 Live portfolio positions belong in IC's trade log, not here. The hub keeps only what IC doesn't
 model, such as off-book assets and account metadata.
@@ -156,12 +162,15 @@ model, such as off-book assets and account metadata.
 ### P2 — Producer integration and conversational surfaces
 - **Producer adapters:** The hub reads producer outputs (first adapter: `mv-analyst` episode
   analyses, calls, attention; next: `week-ahead` briefs and ledger calls/beats; feed-condenser
-  triage queue).
+  triage queue). Browsing them (`hub producers list`, session-open) writes nothing; the stateful
+  read (`hub.producers.consume`) stores candidates as findings and moves the triage cursor in one
+  transaction, for the sweep to call.
 - **No duplicate pings or alerts:** The hub never re-announces a producer's new artifact (producers
   already post their own embeds) and never duplicates IC's price/watchlist alerts. Asks and
   surfaced items key strictly on meaning for the operator's book.
 - **Daily pulse, low interruption:** A "Your book" section in the 07:45 morning brief, sized to the
-  day (one line on quiet days, more when things moved, plus a "worth discussing" line). Written
+  day (one line when no findings are recorded, which is not an all-clear, more when things
+  moved, plus a "worth discussing" line). Written
   into the hub's own instance (`out/book/<date>.md`) so the morning brief job reads it if present
   and fresh without cross-repo writes.
 - **Midweek letter:** A short midweek letter as living-desk's replacement (carrying forward

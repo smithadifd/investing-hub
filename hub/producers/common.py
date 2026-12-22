@@ -7,9 +7,11 @@ plus a status code session-open renders as one line.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 MV_ANALYST = "mv-analyst"
@@ -38,6 +40,10 @@ def as_iso_date(value: str) -> str | None:
         return None
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) is None:
         return None
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return None
     return f"{value}T00:00:00Z"
 
 
@@ -63,6 +69,13 @@ class Candidate:
     candidate was built from — empty when the summary already changes with the
     content. Stage 0 tells two reads apart by candidate equality, so a curated
     source that moved must move the candidate, not just its timestamps.
+
+    ``source_id`` is the stable id of the thing in its source (a message id, an
+    axis slug, an episode, a ledger row's date and text): it keys the finding,
+    and it never changes when the content does. ``identity`` (or, when empty, a
+    hash of the content) is the evidence identity instead. ``deadline`` is an
+    ISO date (``YYYY-MM-DD``) the source states as a field, and ``theme`` a
+    theme slug the source states as a field; both are None otherwise.
     """
 
     producer: str
@@ -71,6 +84,42 @@ class Candidate:
     source_path: str
     as_of: str
     identity: str = ""
+    source_id: str = ""
+    deadline: str | None = None
+    theme: str | None = None
+
+
+def candidate_evidence(candidate: Candidate) -> dict[str, str]:
+    """The evidence a finding built from ``candidate`` carries (never empty)."""
+    evidence = {
+        "producer": candidate.producer,
+        "kind": candidate.kind,
+        "summary": candidate.summary,
+        "source_path": candidate.source_path,
+        "as_of": candidate.as_of,
+    }
+    if candidate.identity:
+        evidence["identity"] = candidate.identity
+    if candidate.deadline:
+        evidence["deadline"] = candidate.deadline
+    if candidate.theme:
+        evidence["theme"] = candidate.theme
+    return evidence
+
+
+def candidate_evidence_identity(candidate: Candidate) -> str:
+    """The candidate's content fingerprint: ``identity`` when the adapter set one.
+
+    Otherwise a short hash of the content fields (summary, deadline, theme).
+    ``as_of`` is left out: for some sources it is a file mtime, and touching a
+    file must not reopen a dismissed finding.
+    """
+    if candidate.identity:
+        return candidate.identity
+    content = json.dumps(
+        [candidate.summary, candidate.deadline, candidate.theme], ensure_ascii=True
+    )
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
 
 
 @dataclass(frozen=True)

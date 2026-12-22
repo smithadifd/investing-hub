@@ -17,6 +17,7 @@ ROADMAP_TABLES = {
     "decisions",
     "calls",
     "beats_proposals",
+    "beat_baseline",
     "producer_cursors",
     "ic_writes",
     "pack_generations",
