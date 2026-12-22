@@ -32,6 +32,7 @@ hub --help
 | `hub custodian import` / `list` | Import a custodian positions or transactions CSV as one snapshot (dry run by default; `--apply` writes) and list the snapshots |
 | `hub letter midweek` | The weekly letter on the mechanical merit gate (silent unless something clears; `--deliver` hands it to `HUB_LETTER_SEND_CMD`) |
 | `hub session-open` | Checks run when an advisor session opens |
+| `hub sweep` | Say what was checked (coverage first), then what was found; writes `out/sweep/<date>.md` and a JSON twin (`--dry-run` writes nothing) |
 
 ### Custodian exports
 
@@ -75,6 +76,17 @@ unless `--force` is given. A quiet week prints one status line and writes no fil
 hands the written letter to the command in `HUB_LETTER_SEND_CMD` (unset means a clear refusal).
 A successful delivery is marked per issue date, so rerunning `--deliver` does not send twice; the
 repo itself schedules nothing and sends nothing.
+
+### Sweep
+
+`hub sweep` reads the cached pack, the store and the producers' files (no model, no network)
+and starts its output with a coverage block: the pack, the thesis documents, held symbols with no
+view, views with no visible held or watched item, the pack's own limits, each producer and IC
+writes left `unknown`. Coverage is `complete` only when every check ran, `incomplete` when one
+did not (the block says which and why) and `failed` when the sweep itself could not run (exit 1).
+A sweep never calls itself quiet: that is the read's call, and only beside complete coverage.
+Coverage gaps are recorded as low-score findings. Symbols, view ids and titles stay hidden unless
+you pass `--titles`. Run `hub db migrate` first: the sweep needs migration 0010.
 
 ## Onboarding
 

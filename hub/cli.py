@@ -23,6 +23,7 @@ from hub import (
     restore,
     session_open,
     store,
+    sweep,
 )
 from hub.producers.common import truncate
 
@@ -442,6 +443,10 @@ def _open_existing(name: str, db: Path) -> sqlite3.Connection | int:
 
 def _producers_list_args(parser: argparse.ArgumentParser) -> None:
     _db_path_arg(parser)
+    _producer_root_args(parser)
+
+
+def _producer_root_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--mv-analyst-root",
         type=Path,
@@ -1105,6 +1110,91 @@ def cmd_letter_midweek(args: argparse.Namespace) -> int:
             finish(0)
 
 
+def _sweep_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "--date",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="sweep date (default: today UTC)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the sweep and write nothing: no producer consume, no findings, no run"
+        " record, no files",
+    )
+    parser.add_argument(
+        "--titles",
+        action="store_true",
+        help="also show document titles, view ids and symbols (hidden by default)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=sweep.DEFAULT_OUT_DIR,
+        help="output directory (default: %(default)s, relative to the current directory)",
+    )
+    _producer_root_args(parser)
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    """Say what was checked, then what was found. Exit 1 only when the sweep failed.
+
+    Reads the cached pack (``data/ic``), the store and the producers' files; no model, no
+    network. A real run consumes the producers, records the coverage findings and the run, then
+    writes ``<out-dir>/<date>.md`` and its JSON twin. ``--dry-run`` writes nothing.
+    """
+    name = "sweep"
+    if args.date is None:
+        on = pulse.today_utc()
+    else:
+        try:
+            on = sweep.parse_date(args.date)
+        except ValueError:
+            return _fail(name, f"invalid --date {args.date!r} (expected YYYY-MM-DD)")
+    if args.db.is_dir():
+        return _fail(name, f"coverage failed: database path is a directory: {args.db}")
+    if not args.db.is_file():
+        return _fail(name, f"coverage failed: database not found: {args.db} (run `hub db init`)")
+    warn_hours, warning = session_open.resolve_pack_warn_hours(ic.CONFIG_FILE)
+    if warning:
+        print(f"hub {name}: WARN config: {warning}", file=sys.stderr)
+    options = dict(
+        on=on,
+        dry_run=args.dry_run,
+        pack_dir=ic.PACK_DIR,
+        now=datetime.now(UTC),
+        pack_warn_hours=warn_hours,
+        mv_analyst_root=args.mv_analyst_root,
+        week_ahead_root=args.week_ahead_root,
+        triage_queue_dir=args.triage_queue_dir,
+    )
+    try:
+        if args.dry_run:
+            with sweep.open_readonly(args.db) as conn:
+                result = sweep.run_sweep(conn, **options)
+        else:
+            conn = store.connect(args.db)
+            try:
+                result = sweep.run_sweep(conn, **options)
+            finally:
+                conn.close()
+    except (sweep.SweepError, sqlite3.Error, OSError) as exc:
+        return _fail(name, f"coverage failed: {exc}")
+    print(sweep.render(result, titles=args.titles), end="")
+    if args.dry_run:
+        return 0
+    try:
+        md_path, json_path = sweep.write_outputs(result, args.out_dir, titles=args.titles)
+    except OSError as exc:
+        return _fail(
+            name, f"coverage failed: the run is recorded but its files were not written: {exc}"
+        )
+    print(f"sweep written: {md_path} and {json_path}")
+    return 0
+
+
 def _letter_provenance(result: letter.LetterResult, *, model: str | None, scan_note: str) -> str:
     return (
         f"letter: model={model or 'none'}"
@@ -1166,6 +1256,7 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
     },
     None: {
         "session-open": ("run the session-open checks", cmd_session_open),
+        "sweep": ("say what was checked, then what was found (coverage first)", cmd_sweep),
     },
 }
 
@@ -1242,6 +1333,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "pulse write": _pulse_write_args,
     "letter midweek": _letter_midweek_args,
     "session-open": _session_open_args,
+    "sweep": _sweep_args,
     **ic_cli.ARGUMENTS,
 }
 

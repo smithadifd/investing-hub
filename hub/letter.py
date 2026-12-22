@@ -622,8 +622,35 @@ def parse_views_file(path: Path | str) -> list[View]:
     return _parse_views_text(text)
 
 
+# What became of one ``### `` view block: accepted as a view, skipped on purpose
+# (``Weight: skip``), or malformed (no ``Id:`` or no ``Weight:`` line the parser accepts).
+VIEW_ACCEPTED = "view"
+VIEW_SKIPPED = "skip"
+VIEW_MALFORMED = "malformed"
+
+
+@dataclass(frozen=True)
+class ViewOutcome:
+    """One ``### `` block of a views text and what the parser made of it."""
+
+    outcome: str  # VIEW_ACCEPTED | VIEW_SKIPPED | VIEW_MALFORMED
+    position: int  # 1-based order of the block's heading in the text
+    title: str
+    reason: str = ""  # "weight: skip", "no id", "no weight" or "no id, no weight"
+    view: View | None = None  # set only when the block was accepted
+
+
 def _parse_views_text(text: str) -> list[View]:
-    out: list[View] = []
+    return [block.view for block in classify_views_text(text) if block.view is not None]
+
+
+def classify_views_text(text: str) -> list[ViewOutcome]:
+    """Every ``### `` block of ``text`` in order, with what became of it.
+
+    The letter reads only the accepted views. The sweep counts the other two outcomes, so a
+    view skipped on purpose and a malformed one are told apart instead of dropped together.
+    """
+    out: list[ViewOutcome] = []
     current: dict | None = None
     for raw in text.splitlines():
         line = raw.rstrip()
@@ -632,7 +659,7 @@ def _parse_views_text(text: str) -> list[View]:
         m = _VIEW_HEADING_RE.match(line)
         if m:
             if current is not None:
-                _close_view(current, out)
+                out.append(_close_view(current, len(out) + 1))
             current = {"title": m.group("title").strip()}
             continue
         if current is None:
@@ -676,7 +703,7 @@ def _parse_views_text(text: str) -> list[View]:
             if current.get("collecting_claim"):
                 current.setdefault("claim_lines", []).append(line.strip())
     if current is not None:
-        _close_view(current, out)
+        out.append(_close_view(current, len(out) + 1))
     return out
 
 
@@ -684,25 +711,77 @@ def _split_csv(value: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in value.split(",") if part.strip())
 
 
-def _close_view(current: dict, out: list[View]) -> None:
+def _close_view(current: dict, position: int) -> ViewOutcome:
     if current.get("claim_lines"):
         current["claim"] = " ".join(current.pop("claim_lines")).strip()
     elif "claim" in current:
         current.pop("claim", None)
-    if not current.get("id") or not current.get("weight") or current["weight"].casefold() == "skip":
-        return
-    out.append(
-        View(
-            id=current["id"],
-            title=current.get("title", current["id"]),
-            weight=current["weight"].casefold(),
-            watching=tuple(current.get("watching") or ()),
-            beats=tuple(current.get("beats") or ()),
-            claim=current.get("claim", ""),
-            confirms_when=tuple(current.get("confirms_when") or ()),
-            contradicts_when=tuple(current.get("contradicts_when") or ()),
-        )
+    title = current.get("title", "")
+    missing = [name for name in ("id", "weight") if not current.get(name)]
+    if missing:
+        reason = ", ".join(f"no {name}" for name in missing)
+        return ViewOutcome(VIEW_MALFORMED, position, title, reason)
+    if current["weight"].casefold() == "skip":
+        return ViewOutcome(VIEW_SKIPPED, position, title, "weight: skip")
+    view = View(
+        id=current["id"],
+        title=current.get("title", current["id"]),
+        weight=current["weight"].casefold(),
+        watching=tuple(current.get("watching") or ()),
+        beats=tuple(current.get("beats") or ()),
+        claim=current.get("claim", ""),
+        confirms_when=tuple(current.get("confirms_when") or ()),
+        contradicts_when=tuple(current.get("contradicts_when") or ()),
     )
+    return ViewOutcome(VIEW_ACCEPTED, position, title, view=view)
+
+
+# What became of one thesis document: it gave at least one view (``parsed``), every block in it
+# was skipped on purpose (``skipped``), it gave no usable view (``malformed``: no ``### ``
+# headings, or only malformed blocks), or its body could not be read (``unavailable``).
+DOC_PARSED = "parsed"
+DOC_SKIPPED = "skipped"
+DOC_MALFORMED = "malformed"
+DOC_UNAVAILABLE = "unavailable"
+DOC_OUTCOMES = (DOC_PARSED, DOC_SKIPPED, DOC_MALFORMED, DOC_UNAVAILABLE)
+
+
+@dataclass(frozen=True)
+class DocumentViews:
+    """One thesis document and what the view parser made of it."""
+
+    slug: str
+    outcome: str  # one of DOC_OUTCOMES
+    reason: str = ""
+    blocks: tuple[ViewOutcome, ...] = ()
+
+    @property
+    def views(self) -> tuple[View, ...]:
+        return tuple(b.view for b in self.blocks if b.view is not None)
+
+    @property
+    def skipped(self) -> tuple[ViewOutcome, ...]:
+        return tuple(b for b in self.blocks if b.outcome == VIEW_SKIPPED)
+
+    @property
+    def malformed(self) -> tuple[ViewOutcome, ...]:
+        return tuple(b for b in self.blocks if b.outcome == VIEW_MALFORMED)
+
+
+def classify_thesis_document(slug: str, body: str | None) -> DocumentViews:
+    """Classify one thesis document; ``body is None`` means it could not be read."""
+    if body is None:
+        return DocumentViews(slug, DOC_UNAVAILABLE, "the document could not be read")
+    blocks = tuple(classify_views_text(body))
+    if not blocks:
+        return DocumentViews(slug, DOC_MALFORMED, "no view headings", blocks)
+    doc = DocumentViews(slug, DOC_PARSED, "", blocks)
+    if doc.views:
+        reason = f"{len(doc.malformed)} malformed view(s)" if doc.malformed else ""
+        return DocumentViews(slug, DOC_PARSED, reason, blocks)
+    if doc.malformed:
+        return DocumentViews(slug, DOC_MALFORMED, "no usable view", blocks)
+    return DocumentViews(slug, DOC_SKIPPED, "every view is weight: skip", blocks)
 
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ SURFACE_COMMANDS = [
     "pulse write",
     "letter midweek",
     "session-open",
+    "sweep",
 ]
 
 
