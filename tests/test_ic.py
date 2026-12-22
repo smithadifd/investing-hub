@@ -3,10 +3,12 @@
 import io
 import json
 import socket
+import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -1026,3 +1028,319 @@ def test_show_non_object_pack_exits_1(env, capsys):
     assert captured.out == ""
     assert captured.err.count("\n") == 1
     assert "not a JSON object" in captured.err
+
+
+# --- hub ic pull --scheduled ---------------------------------------------------------------
+
+PACK_TOKEN = "ict_SYNTHETIC0pack0read0only0000"
+LACKS_SCOPE = {"detail": ic.MISSING_SCOPE_DETAIL}
+
+
+def _sched_pack(hours_ago=1.0, status="armed", distance="5.00"):
+    generated = datetime.now(UTC) - timedelta(hours=hours_ago)
+    pack = json.loads(json.dumps(SYNTHETIC_PACK))
+    pack["generated_at"] = generated.isoformat(timespec="seconds")
+    pack["active_alerts"] = [
+        {
+            "name": "Synthetic rung",
+            "symbol": MARKER_SYMBOL,
+            "condition_type": "price_below",
+            "threshold_value": "10",
+            "comparison_period": None,
+            "last_checked_value": "10.5",
+            "last_checked_at": (generated - timedelta(minutes=5)).isoformat(timespec="seconds"),
+            "distance_percent": distance,
+            "status": status,
+            "last_triggered_at": None,
+            "notes": None,
+        }
+    ]
+    return pack
+
+
+@pytest.fixture
+def sched(tmp_path, monkeypatch, fake_ic, capsys):
+    """An instance directory with an initialised store, only the pack token in the env, and a
+    fake IC that answers the scope check with its exact missing-scope refusal."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(ic.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(ic.PACK_TOKEN_ENV, PACK_TOKEN)
+    monkeypatch.setenv(ic.BASE_URL_ENV, fake_ic.base_url)
+    assert main(["db", "init"]) == 0
+    capsys.readouterr()
+    fake_ic.route(ic.SCOPE_PROBE_PATH, status=403, body=LACKS_SCOPE)
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=_sched_pack())
+    return tmp_path
+
+
+def _paths(fake_ic):
+    return [path for path, _ in fake_ic.requests]
+
+
+def _generations(root):
+    conn = sqlite3.connect(root / "data" / "hub.db")
+    try:
+        return conn.execute("SELECT COUNT(*) FROM pack_generations").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _refused(capsys, root, reason):
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count("\n") == 1, captured.err
+    assert f"refused ({reason})" in captured.err
+    assert PACK_TOKEN not in captured.err and TOKEN not in captured.err
+    assert not (root / "data" / "ic").exists()
+    assert _generations(root) == 0
+    return captured.err
+
+
+def test_scheduled_read_only_token_pulls_and_records(sched, fake_ic, capsys):
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    assert _paths(fake_ic) == [ic.SCOPE_PROBE_PATH, ic.CONTEXT_PACK_PATH]
+    for _, headers in fake_ic.requests:
+        assert headers["Authorization"] == f"Bearer {PACK_TOKEN}"
+    out = capsys.readouterr()
+    assert out.err == ""
+    lines = out.out.splitlines()
+    assert lines[0].startswith("hub ic pull: stored data/ic/pack-latest.json")
+    assert lines[1].startswith("hub ic pull: observations: 1 items, 0 changes")
+    assert "1 baselines" in lines[1]
+    assert MARKER_SYMBOL not in out.out and MARKER_VALUE not in out.out
+    assert (sched / "data/ic/pack-latest.json").is_file()
+    assert _generations(sched) == 1
+    assert PACK_TOKEN not in _all_file_text(sched)
+
+
+def test_scheduled_refuses_a_write_capable_token(sched, fake_ic, capsys):
+    fake_ic.route(ic.SCOPE_PROBE_PATH, status=200, body={"data": []})
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    err = _refused(capsys, sched, "write-capable")
+    assert ic.PACK_TOKEN_ENV in err and "advisor:write" in err
+    assert _paths(fake_ic) == [ic.SCOPE_PROBE_PATH]
+
+
+def test_scheduled_refuses_a_write_capable_token_with_an_empty_reply(sched, fake_ic, capsys):
+    fake_ic.route(ic.SCOPE_PROBE_PATH, status=200, body=b"")
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    _refused(capsys, sched, "write-capable")
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "reason"),
+    [
+        (401, {"detail": "Invalid or expired token"}, "token-rejected"),
+        (401, LACKS_SCOPE, "token-rejected"),
+        (403, {"detail": "API tokens cannot access this endpoint"}, "forbidden-other"),
+        (403, {"detail": "User account is disabled"}, "forbidden-other"),
+        (403, {"detail": "api token lacks the required scope"}, "forbidden-other"),
+        (403, {"detail": "API token lacks the required scope."}, "forbidden-other"),
+        (403, {"detail": " API token lacks the required scope"}, "forbidden-other"),
+        (403, {"detail": "API token lacks the required scope "}, "forbidden-other"),
+        (403, {"detail": "API  token lacks the required scope"}, "forbidden-other"),
+        (403, {"detail": ["API token lacks the required scope"]}, "forbidden-other"),
+        (403, {"message": "API token lacks the required scope"}, "forbidden-other"),
+        (403, b"API token lacks the required scope", "forbidden-other"),
+        (403, {"detail": PACK_TOKEN}, "forbidden-other"),
+        (400, LACKS_SCOPE, "unexpected-status"),
+        (404, {"detail": "Not Found"}, "unexpected-status"),
+        (500, LACKS_SCOPE, "unexpected-status"),
+        (503, {}, "unexpected-status"),
+    ],
+)
+def test_scheduled_pulls_only_on_ics_exact_missing_scope_refusal(
+    sched, fake_ic, capsys, status, body, reason
+):
+    fake_ic.route(ic.SCOPE_PROBE_PATH, status=status, body=body)
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    _refused(capsys, sched, reason)
+    assert _paths(fake_ic) == [ic.SCOPE_PROBE_PATH]
+
+
+def test_scheduled_refuses_a_redirected_scope_check(sched, fake_ic, other_listener, capsys):
+    location = other_listener.base_url + ic.SCOPE_PROBE_PATH
+    fake_ic.route(ic.SCOPE_PROBE_PATH, status=302, body={}, headers={"Location": location})
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    _refused(capsys, sched, "unexpected-status")
+    assert other_listener.requests == []
+
+
+def test_scheduled_refuses_when_the_scope_check_times_out(sched, fake_ic, capsys, monkeypatch):
+    monkeypatch.setattr(ic, "TIMEOUT_SECONDS", 0.2)
+    fake_ic.route(ic.SCOPE_PROBE_PATH, status=403, body=LACKS_SCOPE, delay=1.0)
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    err = _refused(capsys, sched, "no-answer")
+    assert "(timeout)" in err
+
+
+def test_scheduled_refuses_when_ic_is_unreachable(sched, capsys, monkeypatch):
+    def refused(request, timeout):
+        raise urllib.error.URLError(ConnectionRefusedError())
+
+    _use_opener(monkeypatch, refused)
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    _refused(capsys, sched, "no-answer")
+
+
+def test_scheduled_refuses_when_the_interactive_token_is_in_its_environment(
+    sched, fake_ic, capsys, monkeypatch
+):
+    monkeypatch.setenv(ic.TOKEN_ENV, TOKEN)
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    err = _refused(capsys, sched, "interactive-token-present")
+    assert ic.TOKEN_ENV in err
+    assert fake_ic.requests == []
+
+
+def test_scheduled_never_falls_back_to_the_interactive_token(sched, fake_ic, capsys, monkeypatch):
+    monkeypatch.delenv(ic.PACK_TOKEN_ENV)
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    captured = capsys.readouterr()
+    assert f"{ic.PACK_TOKEN_ENV} is not set" in captured.err
+    assert fake_ic.requests == []
+
+
+def test_scheduled_needs_an_initialised_store(sched, fake_ic, capsys):
+    assert main(["ic", "pull", "--scheduled", "--db", "elsewhere/hub.db"]) == 1
+    assert "database not found" in capsys.readouterr().err
+    assert fake_ic.requests == []
+    assert not (sched / "elsewhere").exists()
+
+
+def test_scheduled_needs_the_observation_tables(sched, fake_ic, capsys):
+    from hub import store
+
+    conn = store.connect(sched / "old.db")
+    store.migrate(conn, [m for m in store.load_migrations() if m.version <= 7])
+    conn.close()
+    assert main(["ic", "pull", "--scheduled", "--db", "old.db"]) == 1
+    assert "hub db migrate" in capsys.readouterr().err
+    assert fake_ic.requests == []
+
+
+def test_scheduled_pack_read_failure_writes_nothing(sched, fake_ic, capsys):
+    fake_ic.route(ic.CONTEXT_PACK_PATH, status=503, body={})
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    assert "unavailable (503)" in capsys.readouterr().err
+    assert not (sched / "data" / "ic").exists()
+    assert _generations(sched) == 0
+
+
+def test_scheduled_two_packs_give_one_observed_change(sched, fake_ic, capsys):
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    assert "0 changes" in capsys.readouterr().out
+    fake_ic.route(
+        ic.CONTEXT_PACK_PATH, body=_sched_pack(0.5, status="approaching", distance="1.00")
+    )
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    assert "observations: 1 items, 1 changes" in capsys.readouterr().out
+
+
+def test_scheduled_same_pack_twice_records_nothing_new(sched, fake_ic, capsys):
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    assert "already recorded; nothing new" in capsys.readouterr().out
+    assert _generations(sched) == 1
+
+
+def test_scheduled_max_age_skips_a_fresh_recorded_pack(sched, fake_ic, capsys):
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    capsys.readouterr()
+    assert main(["ic", "pull", "--scheduled", "--max-age", "6"]) == 0
+    assert "nothing pulled" in capsys.readouterr().out
+    # the token is still checked; the pack is not fetched again
+    assert _paths(fake_ic) == [ic.SCOPE_PROBE_PATH, ic.CONTEXT_PACK_PATH, ic.SCOPE_PROBE_PATH]
+
+
+def test_scheduled_max_age_pulls_an_older_pack(sched, fake_ic, capsys):
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=_sched_pack(3))
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=_sched_pack(0.1))
+    assert main(["ic", "pull", "--scheduled", "--max-age", "2"]) == 0
+    assert "nothing pulled" not in capsys.readouterr().out
+    assert _generations(sched) == 2
+
+
+def test_scheduled_max_age_pulls_when_the_store_lacks_the_cached_generation(sched, capsys):
+    ic.store_cached_pack(_sched_pack(0.5))  # as an interactive pull would leave it
+    assert main(["ic", "pull", "--scheduled", "--max-age", "6"]) == 0
+    assert "nothing pulled" not in capsys.readouterr().out
+    assert _generations(sched) == 1
+
+
+def test_scheduled_max_age_pulls_when_pack_and_meta_disagree(sched, fake_ic, capsys):
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    meta_path = sched / "data/ic/pack-meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["generated_at"] = "2026-01-01T00:00:00+00:00"
+    meta_path.write_text(json.dumps(meta))
+    capsys.readouterr()
+    assert main(["ic", "pull", "--scheduled", "--max-age", "6"]) == 0
+    assert "already recorded" in capsys.readouterr().out
+    assert ic.read_cached_meta(sched / "data/ic") is not None
+
+
+def test_scheduled_crash_between_cache_writes_reports_the_change_once(
+    sched, fake_ic, capsys, monkeypatch
+):
+    assert main(["ic", "pull", "--scheduled"]) == 0
+    fake_ic.route(
+        ic.CONTEXT_PACK_PATH, body=_sched_pack(0.5, status="approaching", distance="1.00")
+    )
+    real_write = ic.write_json_atomic
+
+    def crash_on_meta(path, obj):
+        if path.name == ic.META_FILE:
+            raise OSError(5, "killed")
+        real_write(path, obj)
+
+    monkeypatch.setattr(ic, "write_json_atomic", crash_on_meta)
+    assert main(["ic", "pull", "--scheduled"]) == 1
+    assert _generations(sched) == 1
+    assert ic.read_cached_meta(sched / "data/ic") is None  # pack and meta out of step
+    monkeypatch.setattr(ic, "write_json_atomic", real_write)
+    capsys.readouterr()
+    assert main(["ic", "pull", "--scheduled", "--max-age", "24"]) == 0
+    assert "observations: 1 items, 1 changes" in capsys.readouterr().out
+    assert main(["ic", "pull", "--scheduled", "--max-age", "24"]) == 0
+    assert "nothing pulled" in capsys.readouterr().out
+    assert _generations(sched) == 2
+
+
+def test_interactive_pull_does_not_probe_or_record(env, fake_ic):
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=SYNTHETIC_PACK)
+    assert main(["ic", "pull"]) == 0
+    assert _paths(fake_ic) == [ic.CONTEXT_PACK_PATH]
+    assert not (env / "data" / "hub.db").exists()
+
+
+def test_interactive_max_age_skips_a_fresh_cache(env, fake_ic, capsys):
+    fake_ic.route(ic.CONTEXT_PACK_PATH, body=_sched_pack(0.5))
+    assert main(["ic", "pull"]) == 0
+    capsys.readouterr()
+    assert main(["ic", "pull", "--max-age", "6"]) == 0
+    assert "nothing pulled" in capsys.readouterr().out
+    assert _paths(fake_ic) == [ic.CONTEXT_PACK_PATH]
+    assert main(["ic", "pull", "--max-age", "0"]) == 0
+    assert _paths(fake_ic) == [ic.CONTEXT_PACK_PATH, ic.CONTEXT_PACK_PATH]
+
+
+def test_interactive_pull_refuses_db_without_scheduled(env, fake_ic, capsys):
+    assert main(["ic", "pull", "--db", "data/hub.db"]) == 1
+    assert "--db applies only with --scheduled" in capsys.readouterr().err
+    assert fake_ic.requests == []
+
+
+@pytest.mark.parametrize("value", ["-1", "soon", "nan", "inf"])
+def test_max_age_must_be_a_non_negative_number(env, capsys, value):
+    with pytest.raises(SystemExit) as exc:
+        main(["ic", "pull", "--max-age", value])
+    assert exc.value.code == 2
+
+
+def test_cached_pack_age_uses_the_older_stamp():
+    now = datetime(2026, 3, 2, 12, 0, tzinfo=UTC)
+    meta = {"generated_at": "2026-03-01T12:00:00Z", "fetched_at": "2026-03-02T11:00:00+00:00"}
+    assert ic.cached_pack_age(meta, now) == timedelta(days=1)
+    assert ic.cached_pack_age({"fetched_at": "2026-03-02T11:00:00+00:00"}, now) is None

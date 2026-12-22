@@ -109,7 +109,7 @@ def test_migrations_apply_in_order_and_keep_existing_handoffs(tmp_path):
     conn = store.connect(tmp_path / "hub.db")
     store.migrate(conn, [m for m in store.load_migrations() if m.version <= 5])
     conn.execute("INSERT INTO handoffs (body, status) VALUES ('kept row', 'draft')")
-    applied = store.migrate(conn)
+    applied = store.migrate(conn, [m for m in store.load_migrations() if m.version <= 7])
     assert applied == ["0006_ic_writes.sql", "0007_handoffs_retired.sql"]
     assert conn.execute("SELECT body FROM handoffs").fetchall()[0]["body"] == "kept row"
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(ic_writes)")]
@@ -117,7 +117,7 @@ def test_migrations_apply_in_order_and_keep_existing_handoffs(tmp_path):
         "id", "at", "action", "target", "method", "path", "request", "before", "after",
         "ic_id", "receipt_id", "receipt_error", "source_ref", "reverted_by", "status", "error",
     ]  # fmt: skip
-    assert store.migrate(conn) == []
+    assert store.migrate(conn, [m for m in store.load_migrations() if m.version <= 7]) == []
     conn.close()
 
 

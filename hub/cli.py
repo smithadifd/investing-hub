@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from datetime import date as _date
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from hub import (
     ic_cli,
     importer,
     letter,
+    observations,
     preflight,
     producers,
     pulse,
@@ -180,17 +182,121 @@ def _ic_fail(name: str, exc: ic.IcError) -> int:
     return 1
 
 
+def _stored_line(meta: dict) -> str:
+    return (
+        f"hub ic pull: stored {ic.PACK_DIR / ic.PACK_FILE}"
+        f" (schema {meta['schema_version']}, advisor-actions {meta['advisor_actions_version']},"
+        f" generated {meta['generated_at']}, fetched {meta['fetched_at']})"
+    )
+
+
+def _age_text(age: timedelta) -> str:
+    minutes = int(age.total_seconds()) // 60
+    return f"{minutes // 60}h {minutes % 60}m"
+
+
+def _fresh_cache(max_age: float, conn: sqlite3.Connection | None = None) -> timedelta | None:
+    """The cached pack's age when it is younger than ``max_age`` hours, else None.
+
+    The cache counts only when the pack and its meta agree and, for the scheduled pull, the
+    store has recorded that generation; anything out of step is pulled again.
+    """
+    meta = ic.read_cached_meta()
+    age = ic.cached_pack_age(meta, datetime.now(UTC))
+    if meta is None or age is None or age < timedelta(0) or age >= timedelta(hours=max_age):
+        return None
+    if conn is not None:
+        generated = observations.parse_time(meta.get("generated_at"))
+        if generated is None or not observations.has_generation(conn, generated):
+            return None
+    return age
+
+
 def cmd_ic_pull(args: argparse.Namespace) -> int:
+    if args.scheduled:
+        return _scheduled_pull(args)
+    if args.db is not None:
+        return _fail("ic pull", "--db applies only with --scheduled")
+    if args.max_age is not None:
+        age = _fresh_cache(args.max_age)
+        if age is not None:
+            print(
+                f"hub ic pull: cached pack is {_age_text(age)} old"
+                f" (under --max-age {args.max_age:g}h); nothing pulled"
+            )
+            return 0
     try:
         token = ic.read_token()
         meta = ic.pull_pack(ic.load_base_url(), token)
     except ic.IcError as exc:
         return _ic_fail("ic pull", exc)
-    print(
-        f"hub ic pull: stored {ic.PACK_DIR / ic.PACK_FILE}"
-        f" (schema {meta['schema_version']}, advisor-actions {meta['advisor_actions_version']},"
-        f" generated {meta['generated_at']}, fetched {meta['fetched_at']})"
+    print(_stored_line(meta))
+    return 0
+
+
+def _scheduled_fail(exc: Exception | str) -> int:
+    text = ic.redact(str(exc), os.environ.get(ic.PACK_TOKEN_ENV, "").strip() or None)
+    print(f"hub ic pull --scheduled: {text}", file=sys.stderr)
+    return 1
+
+
+def _scheduled_pull(args: argparse.Namespace) -> int:
+    """The unattended pull: pack:read token only, confirmed by IC before anything is pulled.
+
+    Order: refuse a write token in the environment, read the pack token, open the store, ask
+    IC whether the token can write (refuse unless IC says it lacks the scope), honour
+    ``--max-age``, fetch the pack, then record its observations and write the cache in one
+    store transaction that commits last.
+    """
+    if os.environ.get(ic.TOKEN_ENV, "").strip():
+        return _scheduled_fail(
+            f"refused (interactive-token-present): {ic.TOKEN_ENV} is set in this environment;"
+            f" the scheduled pull runs with {ic.PACK_TOKEN_ENV} only, and the write token stays"
+            " out of the job's environment"
+        )
+    db = store.DEFAULT_DB_PATH if args.db is None else args.db
+    if not db.is_file():
+        return _scheduled_fail(f"database not found: {db} (run `hub db init`)")
+    try:
+        token = ic.read_token(var=ic.PACK_TOKEN_ENV)
+        conn = store.connect(db)
+    except (ic.IcError, sqlite3.Error, OSError) as exc:
+        return _scheduled_fail(exc)
+    try:
+        return _scheduled_pull_with(args, token, conn)
+    except (ic.IcError, observations.ObservationError, sqlite3.Error, OSError) as exc:
+        return _scheduled_fail(exc)
+    finally:
+        conn.close()
+
+
+def _scheduled_pull_with(args: argparse.Namespace, token, conn: sqlite3.Connection) -> int:
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "pack_generations" not in tables:
+        return _scheduled_fail("the store has no observation tables (run `hub db migrate`)")
+    base_url = ic.load_base_url()
+    ic.check_read_only_token(base_url, token)
+    if args.max_age is not None:
+        age = _fresh_cache(args.max_age, conn)
+        if age is not None:
+            print(
+                f"hub ic pull: cached pack is {_age_text(age)} old"
+                f" (under --max-age {args.max_age:g}h); nothing pulled"
+            )
+            return 0
+    pack = ic.fetch_context_pack(base_url, token)
+    history_days, warning = observations.resolve_history_days(ic.CONFIG_FILE)
+    if warning:
+        print(f"hub ic pull: WARN config: {warning}")
+    written: list[dict] = []
+    recorded = observations.record_generation(
+        conn,
+        pack,
+        history_days=history_days,
+        write_cache=lambda: written.append(ic.store_cached_pack(pack)),
     )
+    print(_stored_line(written[0]))
+    print(f"hub ic pull: {observations.summary(recorded)}")
     return 0
 
 
@@ -1072,6 +1178,37 @@ def _ic_show_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _hours(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid hours value: {text!r}") from None
+    if not value >= 0 or value == float("inf"):
+        raise argparse.ArgumentTypeError("must be a non-negative number of hours")
+    return value
+
+
+def _ic_pull_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help=f"unattended pull: reads {ic.PACK_TOKEN_ENV} (a pack:read token), refuses unless IC"
+        " confirms that token cannot write, and records per-item observations in the store",
+    )
+    parser.add_argument(
+        "--max-age",
+        type=_hours,
+        metavar="HOURS",
+        help="do nothing when the cached pack is younger than HOURS",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help=f"database file for --scheduled (default: {store.DEFAULT_DB_PATH})",
+    )
+
+
 def _ic_preflight_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", type=Path, help="write the redacted report to this file")
 
@@ -1083,6 +1220,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "db backup": _backup_args,
     "db restore-check": _restore_check_args,
     "import claude-export": _import_args,
+    "ic pull": _ic_pull_args,
     "ic preflight": _ic_preflight_args,
     "ic show": _ic_show_args,
     "doc list": _doc_list_args,

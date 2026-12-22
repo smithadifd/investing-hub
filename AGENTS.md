@@ -51,6 +51,8 @@ hub doc revise SLUG --source-ref HANDLE [--body-file F] [--kind K] [--title T]  
 hub custodian import FILE --custodian NAME --kind positions|transactions [--account L] [--as-of D] [--map H=F ...] [--apply]  # one CSV -> one custodian_snapshots row; dry run by default
 hub custodian list         # snapshots: custodian, account, kind, as_of, imported_at, row count
 hub producers list [--db PATH] [--mv-analyst-root R] [--week-ahead-root R] [--triage-queue-dir D]  # stage-0 candidates; stateful: advances the triage cursor and writes beat proposals
+hub ic pull [--max-age H]  # fetch the context pack into data/ic/ (IC_API_TOKEN); no-op if the cache is younger than H hours
+hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TOKEN only, refuses a write-capable token, records observations
 hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
 hub ic alert add|modify|remove ...            # IC alerts (thresholds, --inactive and remove need --yes)
@@ -70,6 +72,37 @@ them from the instance directory (the working directory that holds data/, backup
 contract docs), keys each document by its relative path, and only adds documents not yet
 stored, so re-running changes nothing; a file whose content changed is reported, never
 re-imported. Its default is a dry run that writes nothing. `hub ic pull` calls the live IC API.
+
+`hub ic pull --scheduled` is the pull for an unattended job. It reads its token from
+`IC_PACK_TOKEN` (a `pack:read`-only token) and never from `IC_API_TOKEN`; if `IC_API_TOKEN` is set
+in its environment it refuses. Before pulling it sends `GET /api/v1/alerts`, a read IC allows only
+with `advisor:write`, and continues only on IC's exact missing-scope refusal (HTTP 403 with
+`detail` `API token lacks the required scope`). Every other answer stops the run with
+`refused (<reason>)`: `write-capable` (the read succeeded), `token-rejected` (401),
+`forbidden-other` (any other 403), `no-answer` (timeout, no connection, unreadable reply) or
+`unexpected-status`. It then needs a successful pack read. It needs an existing store with
+migration 0009 (`--db PATH`, default `data/hub.db`). One store transaction records the pack's
+generation and its observations, writes `pack-latest.json` and `pack-meta.json`, and commits
+last, so a crash at any point leaves the store at the previous generation and the next run
+records the pack again; a pack already recorded writes no observations, and a pack older than
+the newest recorded one is refused. It prints the stored line and one line of counts (items,
+changes, unchanged, baselines, rebaselined, unknown, ambiguous), never names or values.
+History is kept for `pack_pull.history_days` (default 60) days back from the newest generation.
+`--max-age H` (both forms) does nothing when the cached pack, aged from the older of its
+`generated_at` and `fetched_at`, is younger than `H` hours and the pack file and its meta agree;
+the scheduled form also needs that generation recorded, and it still checks the token first.
+
+Observation rules (`hub/observations.py`): one row per alert and playbook trigger (keyed by
+name) and per watchlist item (keyed by watchlist and symbol), or by the pack's `id` when a row
+carries one. A change is reported only when the same key's previous-generation and current
+observations are both known and differ. A first sighting, or a first sighting after a gap, is a
+baseline. An item missing from a pack is not a removal. A key that occurs twice in one pack is
+ambiguous and never compared. A changed definition (an alert's symbol, condition, threshold or
+comparison period; a trigger's rule, action, tier or status; a watchlist item's target or zones)
+is a new baseline, and so is the first pack that carries ids. Unknown, never a change: an alert
+whose `last_checked_at` is missing, more than 24h older than the pack, or ahead of it; `armed`
+with no `distance_percent`; a trigger signal of `armed` or none; zone statuses when
+`latest_close` is missing, and a zone whose status is `unknown`.
 
 `hub custodian import` takes `--db PATH`, reads `.csv` only (anything else exits 1; PDFs are not
 parsed), skips lines above the header row, and matches headers case- and punctuation-insensitively
@@ -92,9 +125,13 @@ is refused. Unknown slugs or revisions and other failures exit 1 with one line o
 weekday, date, time and zone), pack age and versions, contract drift against IC's contract docs
 (or `contract: in sync`), pending briefs, `recent IC writes (last 24h): N` with one line each,
 documents not revised for `--stale-days` (default `session_open.stale_days`
-in `config.yaml`, else 30), and one `WARN` line per problem. It never writes anything and always
-exits 0. `.claude/settings.json` runs it as the `SessionStart` hook, so its output opens every
-session; the hook falls back to `python3 -m hub` and never fails the session if `hub` is absent.
+in `config.yaml`, else 30), and one `WARN` line per problem. It warns when the cached pack is
+older than `session_open.pack_warn_hours` (default 24), aged from the older of its
+`generated_at` and `fetched_at`, and when `IC_PACK_TOKEN` is set in the session. It never writes
+anything and always exits 0. `.claude/settings.json` runs it as the `SessionStart` hook, so its
+output opens every session; the hook falls back to `python3 -m hub` and never fails the session
+if `hub` is absent. The hook does not pull the pack: it reports the age of the cached one. A
+fresh pack comes from `hub ic pull` in the session or from a scheduled `hub ic pull --scheduled`.
 
 `hub producers list` takes `--db PATH` (an existing store, so run `hub db init` first) plus
 root overrides for the three producer data homes (`~/mv-analyst`, `~/week-ahead`,
@@ -110,7 +147,8 @@ hub/cli.py       argparse entry point; one function per subcommand
 hub/importer.py  claude.ai export reader behind `hub import claude-export`
 hub/custodian.py custodian CSV reader behind `hub custodian import` (synonym maps, preamble skip)
 hub/producers/   read-only producer adapters (mv-analyst index/analyses, week-ahead ledger/beats, triage queue)
-hub/ic.py        IC adapter: pack read path plus the write client (`IcClient.call`, name resolution)
+hub/ic.py        IC adapter: pack read path, the scheduled token's scope check, and the write client (`IcClient.call`, name resolution)
+hub/observations.py per-item pack observations (`pack_generations`, `pack_observations`) and the change rules
 hub/ic_writes.py the advisor-action planners, the `ic_writes` log, receipts and revert
 hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
@@ -221,6 +259,7 @@ database mid-write. Backups are `backups/hub-<UTC timestamp>.db`; a copy that fa
 | Variable | Purpose |
 |---|---|
 | `IC_API_TOKEN` | IC API token carrying both `pack:read` and `advisor:write` (the pack reads and the `hub ic` write verbs), resolved at call time from a credential manager; never stored in the repo |
+| `IC_PACK_TOKEN` | IC API token carrying `pack:read` only, for `hub ic pull --scheduled`. Set it in the scheduled job's environment and nowhere else: not in `.env.local`, not in the session (`hub session-open` warns if it is there). The scheduled pull refuses to run if IC says this token can write, and if `IC_API_TOKEN` is also set |
 | `TABLE_BIN` | Optional; the kitchen-table `table` binary used to record follow-ups (default `table`). Absent is fine: skip with a note |
 | `HUB_IC_BASE_URL` | Optional; overrides `ic.base_url` from `config.yaml` (see `config.example.yaml`) |
 | `MASSIVE_API_KEY` | Massive market-data key, read by the `massive` MCP server declared in `.mcp.json`, either via `${MASSIVE_API_KEY}` expansion (resolved from `.env.local` at launch) or resolved by the server itself from a gitignored `.env.massive` (README "Resolving the key per server"); never commit it |

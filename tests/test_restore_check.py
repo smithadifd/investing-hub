@@ -248,8 +248,9 @@ def test_summary_counts_warnings(live, good_backup, capsys):
     assert "all" not in summary
     # The number of passed checks tracks the table count: each table in the
     # live store produces one PASS row in the restore-check output, so adding a
-    # table bumps it. ic_writes (migration 0006) is the twelfth.
-    assert summary == "PASS: 14 passed, 2 warned, 0 failed"
+    # table bumps it. ic_writes (migration 0006) is the twelfth; pack_generations and
+    # pack_observations (migration 0009) are the thirteenth and fourteenth.
+    assert summary == "PASS: 16 passed, 2 warned, 0 failed"
 
 
 def test_summary_without_warnings_says_all_passed(live, good_backup, capsys):

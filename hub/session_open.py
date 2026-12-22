@@ -23,8 +23,10 @@ from hub import ic, ic_writes, producers, store
 from hub.producers.common import truncate
 
 DEFAULT_STALE_DAYS = 30
+DEFAULT_PACK_WARN_HOURS = 24
 CONFIG_SECTION = "session_open"
 CONFIG_STALE_KEY = "stale_days"
+CONFIG_PACK_WARN_KEY = "pack_warn_hours"
 # Which contract doc carries which pack version (IC's contract-docs response: the handoff
 # schema doc is stamped with schema_version, the advisor-actions doc with its own version).
 DOC_VERSION_KEY = {"handoff_schema": "schema_version", "advisor_actions": "advisor_actions_version"}
@@ -119,6 +121,29 @@ def resolve_stale_days(flag: int | None, config_path: Path = ic.CONFIG_FILE) -> 
     )
 
 
+def resolve_pack_warn_hours(config_path: Path = ic.CONFIG_FILE) -> tuple[float, str]:
+    """``session_open.pack_warn_hours`` in config.yaml, else the default; plus a warning text."""
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except OSError:
+        return DEFAULT_PACK_WARN_HOURS, ""
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return DEFAULT_PACK_WARN_HOURS, (
+            f"{config_path} cannot be decoded; ignoring {CONFIG_SECTION}.{CONFIG_PACK_WARN_KEY}"
+            f" and using {DEFAULT_PACK_WARN_HOURS}"
+        )
+    section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
+    if not isinstance(section, dict) or CONFIG_PACK_WARN_KEY not in section:
+        return DEFAULT_PACK_WARN_HOURS, ""
+    value = section[CONFIG_PACK_WARN_KEY]
+    if isinstance(value, int | float) and not isinstance(value, bool) and 0 < value < 1e6:
+        return value, ""
+    return DEFAULT_PACK_WARN_HOURS, (
+        f"{CONFIG_SECTION}.{CONFIG_PACK_WARN_KEY} in {config_path} must be a positive number;"
+        f" using {DEFAULT_PACK_WARN_HOURS}"
+    )
+
+
 @contextmanager
 def _open_readonly(db: Path) -> Iterator[sqlite3.Connection]:
     """Open without creating or changing any file next to the database.
@@ -144,6 +169,21 @@ def _open_readonly(db: Path) -> Iterator[sqlite3.Connection]:
             yield conn
         finally:
             conn.close()
+
+
+def _pack_age_warning(meta: dict, now: datetime, warn_hours: float) -> list[str]:
+    """One WARN line when the cached pack is older than ``warn_hours`` or its age is unknown.
+
+    The age runs from the older of the pack's ``generated_at`` and its ``fetched_at``.
+    """
+    age = ic.cached_pack_age(meta, now)
+    if age is None:
+        return ["WARN pack: age unknown (generated_at or fetched_at missing); run `hub ic pull`"]
+    if age > timedelta(hours=warn_hours):
+        return [
+            f"WARN pack: older than {warn_hours:g}h (age {_age(now - age, now)}); run `hub ic pull`"
+        ]
+    return []
 
 
 def _pack_section(meta_path: Path, now: datetime) -> tuple[list[str], dict | None]:
@@ -294,9 +334,21 @@ def build_block(
     days, config_warning = resolve_stale_days(stale_days, config_path)
     if config_warning:
         lines.append(f"WARN config: {config_warning}")
+    warn_hours, warn_hours_warning = resolve_pack_warn_hours(config_path)
+    # One undecodable config.yaml is one warning, not one per setting read from it.
+    if warn_hours_warning and "cannot be decoded" not in config_warning:
+        lines.append(f"WARN config: {warn_hours_warning}")
+    env = os.environ if environ is None else environ
+    if env.get(ic.PACK_TOKEN_ENV, "").strip():
+        lines.append(
+            f"WARN env: {ic.PACK_TOKEN_ENV} is set in this session; it belongs to the scheduled"
+            " pull's environment only"
+        )
 
     try:
         pack_lines, meta = _pack_section(pack_dir / ic.META_FILE, now)
+        if meta is not None:
+            pack_lines += _pack_age_warning(meta, now, warn_hours)
     except Exception as exc:
         pack_lines, meta = [f"WARN pack: unexpected {type(exc).__name__}"], None
     lines += pack_lines
@@ -320,8 +372,9 @@ def build_block(
         ),
     )
 
-    # Last line of defence: nothing token-shaped or equal to the live token leaves this block.
-    return ic.redact("\n".join(lines), os.environ.get(ic.TOKEN_ENV, "").strip() or None)
+    # Last line of defence: nothing token-shaped or equal to a live token leaves this block.
+    block = ic.redact("\n".join(lines), os.environ.get(ic.TOKEN_ENV, "").strip() or None)
+    return ic.redact(block, os.environ.get(ic.PACK_TOKEN_ENV, "").strip() or None)
 
 
 def _store_sections(conn: sqlite3.Connection, now: datetime, days: int) -> list[str]:

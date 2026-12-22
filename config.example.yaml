@@ -2,3 +2,14 @@
 ic:
   # Investing Companion API on the LAN. HUB_IC_BASE_URL overrides this.
   base_url: http://<ic-host>:8000
+
+# Optional. hub session-open: list documents older than stale_days; warn when the cached pack is
+# older than pack_warn_hours.
+# session_open:
+#   stale_days: 30
+#   pack_warn_hours: 24
+
+# Optional. hub ic pull --scheduled: days of per-item observation history to keep, counted back
+# from the newest pack.
+# pack_pull:
+#   history_days: 60

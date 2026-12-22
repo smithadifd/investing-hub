@@ -689,7 +689,7 @@ def test_migration_0003_adds_account_and_list_derives_it_for_older_rows(tmp_path
         ("testco", "transactions", "2026-01-31", "x/testco/2026-01-31/legacy/t.csv", TRANSACTIONS),
     )
     conn.commit()
-    assert store.migrate(conn) == [
+    assert store.migrate(conn, [m for m in store.load_migrations() if m.version <= 7]) == [
         "0003_custodian_account.sql",
         "0004_producer_cursors.sql",
         "0005_producer_cursor_identity.sql",
