@@ -22,6 +22,7 @@ from hub import (
     producers,
     pulse,
     read,
+    read_send,
     restore,
     session_open,
     store,
@@ -1310,6 +1311,123 @@ def cmd_read_write(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_send_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "--date",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="the read to send, <out-dir>/<date>.md (default: today UTC)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the destination, subject, delivery id, size and sha256 it would send;"
+        " write and send nothing",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=read.DEFAULT_OUT_DIR,
+        help="the reads directory (default: %(default)s, relative to the current directory)",
+    )
+    verbs = parser.add_subparsers(dest="send_verb", metavar="settle")
+    settle = verbs.add_parser(
+        "settle",
+        help="record by hand whether a pending or unknown delivery arrived (check the mailbox"
+        " first); changes only the local record and sends nothing",
+    )
+    settle.add_argument("settle_date", metavar="DATE", help="the read's date (YYYY-MM-DD)")
+    outcome = settle.add_mutually_exclusive_group(required=True)
+    outcome.add_argument(
+        "--sent",
+        dest="outcome",
+        action="store_const",
+        const="sent",
+        help="it arrived: the delivery becomes sent and its findings are marked read",
+    )
+    outcome.add_argument(
+        "--not-sent",
+        dest="outcome",
+        action="store_const",
+        const="not-sent",
+        help="it did not arrive: the delivery becomes failed and the next send retries the"
+        " frozen bytes",
+    )
+    settle.add_argument("--by", metavar="NAME", help="who checked (default: the login name)")
+    settle.add_argument(
+        "--db",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help=f"database file (default: {store.DEFAULT_DB_PATH})",
+    )
+
+
+def cmd_read_send(args: argparse.Namespace) -> int:
+    """Send a day's read once through the instance's sender; `settle` records an outcome."""
+    if getattr(args, "send_verb", None) == "settle":
+        return _read_send_settle(args)
+    name = "read send"
+    if args.date is None:
+        on = pulse.today_utc()
+    else:
+        try:
+            on = sweep.parse_date(args.date)
+        except ValueError:
+            return _fail(name, f"invalid --date {args.date!r} (expected YYYY-MM-DD)")
+    if args.db.is_dir():
+        return _fail(name, f"database path is a directory: {args.db}")
+    if not args.db.is_file():
+        return _fail(name, f"database not found: {args.db} (run `hub db init`)")
+    try:
+        config = read_send.resolve_config(ic.CONFIG_FILE)
+        if args.dry_run:
+            with sweep.open_readonly(args.db) as conn:
+                lines = read_send.preview(conn, on=on, out_dir=args.out_dir, config=config)
+            print("\n".join(lines))
+            return 0
+        conn = store.connect(args.db)
+        try:
+            result = read_send.send(conn, on=on, out_dir=args.out_dir, config=config)
+        finally:
+            conn.close()
+    except (read_send.SendError, store.StoreError, sqlite3.Error, OSError) as exc:
+        return _fail(name, exc)
+    for line in result.lines:
+        if result.exit_code == 0:
+            print(line)
+        else:
+            print(f"hub {name}: {line}", file=sys.stderr)
+    return result.exit_code
+
+
+def _read_send_settle(args: argparse.Namespace) -> int:
+    name = "read send settle"
+    try:
+        on = sweep.parse_date(args.settle_date)
+    except ValueError:
+        return _fail(name, f"invalid date {args.settle_date!r} (expected YYYY-MM-DD)")
+    by = args.by if args.by is not None else read_send.login_name()
+    if by is None:
+        return _fail(name, "no login name found; pass --by NAME")
+    if not args.db.is_file():
+        return _fail(name, f"database not found: {args.db} (run `hub db init`)")
+    try:
+        conn = store.connect(args.db)
+        try:
+            row, moved = read_send.settle(conn, on, args.outcome, by)
+        finally:
+            conn.close()
+    except (read_send.SendError, sqlite3.Error) as exc:
+        return _fail(name, exc)
+    print(
+        f"hub {name}: read {on} delivery {row['delivery_id']} settled as {args.outcome}"
+        f" (was {row['status']}; now {read_send.SETTLED_STATUS[args.outcome]});"
+        f" {moved} finding(s) marked read; nothing was sent"
+    )
+    return 0
+
+
 def _letter_provenance(result: letter.LetterResult, *, model: str | None, scan_note: str) -> str:
     return (
         f"letter: model={model or 'none'}"
@@ -1367,6 +1485,11 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
         "write": (
             "compose at most one read a day from its sweep run into out/reads/<date>.md",
             cmd_read_write,
+        ),
+        "send": (
+            "send a day's read once through the instance's sender (HUB_READ_SEND_CMD);"
+            " `send settle` records a hand-checked outcome",
+            cmd_read_send,
         ),
     },
     "letter": {
@@ -1454,6 +1577,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "producers list": _producers_list_args,
     "pulse write": _pulse_write_args,
     "read write": _read_write_args,
+    "read send": _read_send_args,
     "letter midweek": _letter_midweek_args,
     "session-open": _session_open_args,
     "sweep": _sweep_args,

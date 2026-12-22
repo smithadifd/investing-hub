@@ -57,6 +57,8 @@ hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
 hub sweep [--date D] [--dry-run] [--titles]  # coverage first, then findings; out/sweep/<date>.md
 hub read write [--date D] --model M [--dry-run]  # at most one read a day from sweep-<date>; out/reads/<date>.md
+hub read send [--date D] [--dry-run]  # send out/reads/<date>.md once through the instance's sender (HUB_READ_SEND_CMD)
+hub read send settle DATE --sent|--not-sent [--by NAME]  # record by hand whether a pending or unknown read arrived; sends nothing
 hub ic alert add|modify|remove ...            # IC alerts (thresholds, --inactive and remove need --yes)
 hub ic watchlist add-item|update-item|create ...  # watchlists and items
 hub ic event add|update|remove ...            # calendar events
@@ -133,7 +135,9 @@ weekday, date, time and zone), pack age and versions, contract drift against IC'
 documents not revised for `--stale-days` (default `session_open.stale_days`
 in `config.yaml`, else 30), and one `WARN` line per problem. It warns when the cached pack is
 older than `session_open.pack_warn_hours` (default 24), aged from the older of its
-`generated_at` and `fetched_at`, and when `IC_PACK_TOKEN` is set in the session. It never writes
+`generated_at` and `fetched_at`, and when `IC_PACK_TOKEN` is set in the session. It prints one
+`WARN read delivery` line (date and delivery id, no content) for each read delivery left
+`pending` or `unknown`, however old. It never writes
 anything and always exits 0. `.claude/settings.json` runs it as the `SessionStart` hook, so its
 output opens every session; the hook falls back to `python3 -m hub` and never fails the session
 if `hub` is absent. The hook does not pull the pack: it reports the age of the cached one. A
@@ -230,13 +234,46 @@ Claude model (`claude-...`) before anything runs; the drafter is the `claude` co
 only for thesis-change and calendar findings, and its lines sit between deterministic ones (an
 empty or failed answer leaves `(not drafted)`). A quiet day with complete coverage writes no
 page, makes no model call and sets the run's `activity` to `quiet`; a page sets `active` and
-queues its findings (only delivery marks them read). A rerun rewrites the same page and queues
-nothing twice; a sweep rerun while composing makes it refuse. `--dry-run` writes nothing.
+queues its findings, recording the page's sha256 and its findings in `read_inputs.page` (only a
+sent delivery marks them read). A rerun rewrites the same page and queues nothing twice; a sweep
+rerun while composing makes it refuse. `--dry-run` writes nothing.
+
+`hub read send` (`--db PATH`, `--date D` default today, `--dry-run`, `--out-dir DIR` default
+`out/reads`) sends a day's page once through a sender the instance names; the repository ships
+none and schedules nothing. The seam is the command in `HUB_READ_SEND_CMD`, else
+`read.send_command` in `config.yaml`, run with `--file <path>` and no shell; unset refuses. One
+destination is required (`HUB_READ_DESTINATION`, else `read.destination`: one address, no list);
+without it the command refuses before anything is frozen or sent. The command sets
+`HUB_LETTER_SUBJECT` (`read.subject_label`, default `Daily read`, then `read.subject_tag`,
+default `[hub-read]`, then the date: nothing from the read), `HUB_LETTER_RECIPIENT` (the
+destination) and `HUB_READ_DELIVERY_ID` (stable per read, so a sender can drop a duplicate) over
+anything inherited, and withholds the IC tokens. To mail the read, point the seam at a script
+that mails the file; any other destination (Readwise, for one) is another command on the same
+seam, chosen in the instance. The first send freezes the page: only a page whose sha256 is the
+one `hub read write` recorded is accepted, its bytes are copied to
+`out/reads/frozen/<delivery id>.md`, and a `read_deliveries` row (migration 0013) records the
+date, delivery id, sha256, destination, subject and the findings with the evidence identity each
+was queued with. Every attempt hands over the frozen bytes, never a page composed again (a page
+changed since is noted). A delivery is `pending` (recorded before the hand-off), `sent` (a zero
+exit; its findings move from `queued` to `read` in the same transaction), `failed` (a non-zero
+exit or a sender that could not start; the next run retries the frozen bytes to the same
+destination) or `unknown` (a timeout, a signal, an interruption, or found still `pending` by a
+later run; never handed over again by any command, and the store refuses it too). A late
+non-zero exit cannot make an unknown delivery retryable; only a person's settlement can.
+A sent read is a no-op on rerun (exit 0); failed and unknown exit 1; a quiet day exits 0 and
+sends nothing.
+`hub read send settle DATE --sent|--not-sent [--by NAME]` records what a person found for a
+pending or unknown delivery (`--sent` also marks its findings read; `--not-sent` makes it failed,
+so the next run retries), refuses any other status and sends nothing. `--dry-run` prints the
+destination, subject, delivery id, size and sha256 and writes nothing. It never posts to Discord
+and never calls a model. Pointing the seam at a mailer and scheduling the send are operator
+steps outside this repository, and the first real send waits until the morning brief's inbox
+rule that skips `[hub-read]` mail is live. Design: `docs/design/daily-read.md` "Delivery".
 
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
 `hub db migrate`, `hub sweep` refuses one below 0012 (`--dry-run` reads either) and
-`hub read write` refuses one below 0012;
+`hub read write` refuses one below 0012 and `hub read send` one below 0013;
 `hub producers list` and `hub session-open` still work on it. Below 0011 a pull still pulls but
 skips the IC write check with one line naming `hub db migrate`, and `hub ic writes settle` refuses.
 
@@ -255,6 +292,7 @@ hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
 hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
 hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
+hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states and settle
 docs/design/     design pages (the daily read)
 hub/restore.py   backup restore check (integrity, tables, row counts)
 hub/migrations/  numbered SQL migrations (NNNN_name.sql), shipped as package data
@@ -393,6 +431,8 @@ database mid-write. Backups are `backups/hub-<UTC timestamp>.db`; a copy that fa
 | `IC_PACK_TOKEN` | IC API token carrying `pack:read` only, for `hub ic pull --scheduled`. Set it in the scheduled job's environment and nowhere else: not in `.env.local`, not in the session (`hub session-open` warns if it is there). The scheduled pull refuses to run if IC says this token can write, and if `IC_API_TOKEN` is also set |
 | `TABLE_BIN` | Optional; the kitchen-table `table` binary used to record follow-ups (default `table`). Absent is fine: skip with a note |
 | `HUB_IC_BASE_URL` | Optional; overrides `ic.base_url` from `config.yaml` (see `config.example.yaml`) |
+| `HUB_READ_SEND_CMD` | Optional; the sender `hub read send` runs with `--file <frozen page>` (overrides `read.send_command`). With neither set the send refuses; the repository ships no sender |
+| `HUB_READ_DESTINATION` | Optional; the one address a read goes to (overrides `read.destination`). One of the two is required |
 | `MASSIVE_API_KEY` | Massive market-data key, read by the `massive` MCP server declared in `.mcp.json`, either via `${MASSIVE_API_KEY}` expansion (resolved from `.env.local` at launch) or resolved by the server itself from a gitignored `.env.massive` (README "Resolving the key per server"); never commit it |
 | `OP_CONNECT_HOST` | 1Password Connect URL (`http://<connect-host>:8090`); selects the `connect` path of `scripts/hub-session.sh`, which resolves `.env.local` via `~/.claude/scripts/op-resolve.py` and starts `claude` so `MASSIVE_API_KEY` and `IC_API_TOKEN` reach the session |
 | `HUB_INSTANCE_DIR` | Optional; the directory `scripts/hub-session.sh` works in and reads `.env.local` from. Unset, it is the current directory, so run the script from the instance directory |

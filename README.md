@@ -35,6 +35,7 @@ hub --help
 | `hub session-open` | Checks run when an advisor session opens |
 | `hub sweep` | Say what was checked (coverage first), then what was found; writes `out/sweep/<date>.md` and a JSON twin (`--dry-run` writes nothing) |
 | `hub read write` | At most one read a day, composed from that day's sweep run into `out/reads/<date>.md` (`--model` names the Claude model that drafts; a quiet, fully covered day writes nothing) |
+| `hub read send` / `send settle` | Send a day's read once, to one configured destination, through the sender your instance names (`HUB_READ_SEND_CMD`); settle a delivery whose outcome is unknown (sends nothing) |
 
 ### Custodian exports
 
@@ -100,6 +101,29 @@ the thesis changes, the calendar, dashboard upkeep, and the shadow asks it would
 (listed, never sent). A Claude model drafts two lines per finding; everything else on the page
 is deterministic. `--dry-run` prints the page and writes nothing. Settings live under `read:`
 in `config.yaml` (see `config.example.yaml`); the design is `docs/design/daily-read.md`.
+
+### Sending the read
+
+`hub read send` hands a day's page to a sender you choose; the repo ships none and schedules
+nothing. To mail it, write a small script that mails the file it is given and name it in
+`HUB_READ_SEND_CMD` (or `read.send_command` in `config.yaml`). It is run as
+`<command> --file <path>`, with no shell, and with `HUB_LETTER_SUBJECT`, `HUB_LETTER_RECIPIENT`
+and `HUB_READ_DELIVERY_ID` set by the hub over anything inherited. It should exit 0 only once the
+mail is accepted, and it can use the delivery id to drop a duplicate. Set the one destination in
+`read.destination` (or `HUB_READ_DESTINATION`): one address, no list; without it nothing is
+frozen or sent. The subject is the label, the tag (`[hub-read]` by default) and the date, never
+anything from the read. Another destination, such as Readwise, is another command on the same
+seam, chosen in your instance.
+
+A read is sent once. The first send freezes the page (only the page `hub read write` recorded is
+accepted), and every retry sends those same bytes. A sender that exits non-zero leaves the read
+`failed`, and the next run retries it. A timeout, a signal, or a stop after the hand-off leaves it
+`unknown`, and no command sends it again: check your mailbox, then run
+`hub read send settle <date> --sent` (its findings are marked read) or `--not-sent` (the next run
+retries). `hub session-open` lists every delivery left pending or unknown. `--dry-run` shows the
+destination, subject, delivery id, size and sha256 and writes nothing. A read carries figures and
+goes to you only: before the first real send, make sure anything that summarises your inbox (a
+morning brief, say) skips mail tagged `[hub-read]`.
 
 ## Onboarding
 

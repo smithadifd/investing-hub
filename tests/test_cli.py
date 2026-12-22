@@ -37,6 +37,7 @@ SURFACE_COMMANDS = [
     "producers list",
     "pulse write",
     "read write",
+    "read send",
     "letter midweek",
     "session-open",
     "sweep",

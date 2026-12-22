@@ -141,10 +141,12 @@ checked and every read day is incomplete (a page with no model call when no find
 ## Writes, failure paths and other writers
 
 1. Read the run and the store (no lock), work out the findings and their statuses.
-2. Call the drafter outside any transaction.
+2. Call the drafter outside any transaction, then render the page.
 3. One `BEGIN IMMEDIATE` transaction: refuse if the run row changed since step 1 (a sweep rerun),
    record every current finding, queue the page's current evidence (a finding already queued
-   with that identity is not queued again), save the run's finding snapshots, set `activity`.
+   with that identity is not queued again), save the run's finding snapshots and the page record
+   (`read_inputs.page`: the page's sha256 and its findings with their evidence identities; none
+   on a quiet day), set `activity`.
    Historical evidence whose finding row now holds a later run's revision is rendered without
    rewriting or requeueing that row.
 4. After the commit, write the page atomically (or remove a stale page on a quiet day).
@@ -153,13 +155,67 @@ A stop before step 3 commits writes nothing. A stop after it leaves the findings
 activity set without the page; the rerun records the same evidence, queues nothing twice and
 writes the page. A sweep rerun while the read was composed makes the read refuse; run it again.
 A second read of the same date waits for the store's writer lock, then rewrites the same page.
-Only delivery (not built here) marks a finding `read`.
+Only a sent delivery (below) marks a finding `read`.
 
 `--dry-run` prints the page it would write (or says the day is quiet) and writes nothing: no
 finding, no queue, no activity, no file, no model call.
+
+## Delivery
+
+`hub read send` hands one page to a sender the instance names and records the outcome; it is the
+only path that marks findings `read`. Invariant: a read is handed to the sender at most once
+unless its last attempt failed, the bytes handed over are always the frozen bytes, and findings
+move from `queued` to `read` only when a delivery is sent. It never posts to Discord and never
+calls a model.
+
+- Freeze. The first send of a date accepts only a page whose bytes have the sha256 in
+  `read_inputs.page`, copies them to `out/reads/frozen/<delivery id>.md`, checks the copy, then
+  records a `read_deliveries` row (migration 0013) as `pending`, attempt 1, before the hand-off.
+  The delivery id is `read-<date>-<first 16 hex digits of the sha256>`. The row keeps the page's
+  findings with the evidence identity each was queued with.
+- Hand-off. The command in `HUB_READ_SEND_CMD` (else `read.send_command`) runs with
+  `--file <frozen path>`, no shell and a 60-second timeout. `HUB_LETTER_SUBJECT`,
+  `HUB_LETTER_RECIPIENT` and `HUB_READ_DELIVERY_ID` are set over the inherited environment, and
+  the IC tokens are withheld. The frozen file's sha256 is checked again before every hand-off.
+- Outcomes. A zero exit is `sent`: the row and the findings (each still `queued` with the frozen
+  identity; any other finding is left alone) change in one transaction. A non-zero exit, or a
+  sender that cannot start, is `failed`: nothing is marked, and the next run claims it (`failed`
+  to `pending`, one more attempt) and hands over the same frozen file to the same destination. A
+  timeout, a sender killed by a signal, or an interruption during the hand-off is `unknown`.
+  If a later run already recorded `unknown`, a late non-zero exit leaves it unknown and reports
+  a conflict; only a person's settlement can make it retryable.
+- Unknown is never handed over again by any command, and the store refuses it too: a trigger
+  allows `pending` only from `failed` and never lets `sent` change. `hub session-open` lists
+  every `pending` or `unknown` delivery, however old, with its date and delivery id.
+  `hub read send settle DATE --sent|--not-sent` records a person's check of the mailbox:
+  `--sent` marks it sent and moves its findings, `--not-sent` makes it `failed` so the next run
+  retries. It refuses any other status and sends nothing.
+- Subject and destination. The subject is `<read.subject_label> <read.subject_tag> <date>`
+  (`Daily read [hub-read] 2026-03-05` by default); the label and tag each have a fixed grammar,
+  and nothing from the read can reach the subject. The destination is exactly one address,
+  required before anything is frozen.
+
+Failure paths and other writers:
+
+| Stop or race | State left | The next run |
+|---|---|---|
+| before the freeze commits | nothing recorded (an unrecorded frozen copy may be left; it is never sent) | freezes and sends |
+| after the freeze, before the outcome is recorded | `pending` | records `unknown`, sends nothing |
+| an interruption the command catches during the hand-off | `unknown` | sends nothing |
+| after `sent` commits | `sent` | says it was sent, exits 0 |
+| two sends of one date at once | the store's writer lock lets one freeze or claim; the other refuses, or finds it `pending` and records `unknown` without sending | the first hand-off can still record `sent` or `unknown`; a late failure leaves `unknown` and reports a conflict |
+| `hub read write` reruns after a failed send | the page on disk changes | sends the frozen bytes and says the page changed |
+| `hub sweep` reruns the date before the first send | the run no longer records the page | refuses until `hub read write` runs again |
+| a person settles while a sender runs | the person's status stands | the sender's outcome is reported, not recorded |
+
+Pointing the seam at a mailer and scheduling the send are operator steps outside this
+repository. The first real send waits until the morning brief's inbox rule that skips
+`[hub-read]` mail is live.
 
 ## Settings
 
 A `read:` block in `config.yaml`, resolved the way `session_open` resolves its settings (an
 unusable value is a warning and the default): `event_window_days` (default 7, 0 to 365; the pack
-shows fourteen days) and `alert_noise_count` (default 3, at least 2).
+shows fourteen days) and `alert_noise_count` (default 3, at least 2). `hub read send` reads
+`send_command`, `destination`, `subject_label` and `subject_tag` from the same block; an unusable
+one refuses the send rather than fall back.

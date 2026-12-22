@@ -285,6 +285,25 @@ def _legacy_handoffs_section(conn: sqlite3.Connection) -> list[str]:
     return [f"WARN {n} legacy handoffs unapplied (handoffs retired; apply or ignore)"]
 
 
+def _read_deliveries_section(conn: sqlite3.Connection) -> list[str]:
+    """Read deliveries a person must settle, however old: the date and delivery id, no content."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'read_deliveries'"
+    ).fetchone()
+    if exists is None:  # a store below migration 0013
+        return []
+    rows = conn.execute(
+        "SELECT read_date, delivery_id, status, attempted_at FROM read_deliveries"
+        " WHERE status IN ('pending', 'unknown') ORDER BY read_date"
+    ).fetchall()
+    return [
+        f"WARN read delivery {r['read_date']} {r['delivery_id']}: {r['status']} since"
+        f" {r['attempted_at']}; check the mailbox, then"
+        f" `hub read send settle {r['read_date']} --sent|--not-sent`"
+        for r in rows
+    ]
+
+
 def _stale_section(conn: sqlite3.Connection, now: datetime, stale_days: int) -> list[str]:
     stale = []
     for doc in store.list_documents(conn):
@@ -395,6 +414,7 @@ def _store_sections(conn: sqlite3.Connection, now: datetime, days: int) -> list[
         ("briefs", lambda: _briefs_section(conn)),
         ("ic_writes", lambda: _ic_writes_section(conn, now)),
         ("handoffs", lambda: _legacy_handoffs_section(conn)),
+        ("read deliveries", lambda: _read_deliveries_section(conn)),
         ("documents", lambda: _stale_section(conn, now, days)),
     ):
         try:

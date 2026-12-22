@@ -24,6 +24,7 @@ ROADMAP_TABLES = {
     "pack_observations",
     "sweep_runs",
     "sweep_reads",
+    "read_deliveries",
 }
 T0 = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC)
 
@@ -75,7 +76,7 @@ def test_packaged_migrations_are_found_in_order():
     assert migrations[0].name == "0001_initial.sql"
     versions = [m.version for m in migrations]
     assert versions == sorted(set(versions))
-    assert versions == list(range(1, 13))
+    assert versions == list(range(1, 14))
 
 
 def test_migrate_creates_the_roadmap_tables(conn):
@@ -111,6 +112,29 @@ def test_failing_migration_rolls_back_and_is_not_recorded(conn):
         store.migrate(conn, [bad])
     assert "half_done" not in _tables(conn)
     assert 98 not in store.applied_versions(conn)
+
+
+def test_a_sent_read_delivery_requires_sent_at(conn):
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        conn.execute(
+            "INSERT INTO read_deliveries"
+            " (read_date, delivery_id, sha256, byte_count, frozen_path, destination, subject,"
+            " findings, status, attempts, frozen_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "2026-03-05",
+                "synthetic-delivery",
+                "a" * 64,
+                1,
+                "out/reads/frozen/synthetic.md",
+                "reader@example.com",
+                "Daily read [hub-read] 2026-03-05",
+                "[]",
+                "sent",
+                1,
+                T0.isoformat(),
+            ),
+        )
 
 
 # --- documents -----------------------------------------------------------------------------
