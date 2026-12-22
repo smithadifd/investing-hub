@@ -535,7 +535,7 @@ def _hand_off(
                     _, stderr = proc.communicate(timeout=timeout_s)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.communicate()
+                    proc.wait()
                     status = UNKNOWN
                     error = f"the sender timed out after {timeout_s:g}s; the read may have gone"
                 except BaseException:

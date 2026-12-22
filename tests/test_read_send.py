@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -591,6 +592,18 @@ def test_a_timeout_leaves_the_read_unknown_and_a_second_run_does_not_send(
     assert again.status == read_send.UNKNOWN and again.exit_code == 1
     assert "hub read send settle 2026-03-05 --sent|--not-sent" in again.lines[-1]
     assert len(sender.calls()) == 1 and _row(db)["attempts"] == 1
+
+
+def test_a_timeout_does_not_wait_for_a_descendant_holding_the_output_pipe(
+    db, tmp_path, page, sender
+):
+    sender.command.write_text("#!/bin/sh\nsleep 5\nprintf 'finished\\n'\n", encoding="utf-8")
+    started = time.monotonic()
+    result = _send(db, tmp_path, _config(sender), timeout_s=0.2)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 4, f"sender timeout waited {elapsed:.2f}s for the descendant's output pipe"
+    assert result.status == _row(db)["status"] == read_send.UNKNOWN
 
 
 def test_a_sender_killed_by_a_signal_is_unknown(db, tmp_path, page, sender):
