@@ -5,6 +5,7 @@ seam (``fetch_contract_docs``), never over the network.
 """
 
 import json
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -101,6 +102,52 @@ def test_session_open_cli_keeps_exit_zero(env, capsys, monkeypatch):
 
 def producers_obj():
     return ProducerReport(producer="triage-queue", candidates=[], status=STATUS_ABSENT)
+
+
+def test_session_open_writes_nothing_to_the_store(env, tmp_path):
+    """The session-open producer lines are a browse: no cursor, finding or beat is written."""
+    db = env / "data" / "hub.db"
+    queue = tmp_path / "triage-queue"
+    shutil.copytree(FIXTURES / "triage-queue", queue)
+    first = _build(env, triage_queue_dir=queue)
+    second = _build(env, triage_queue_dir=queue)
+    assert "producer triage-queue: ok — 3 candidate" in first
+    assert second.count("producer triage-queue: ok — 3 candidate") == 1
+    conn = store.connect(db)
+    try:
+        for table in ("producer_cursors", "findings", "beats_proposals", "beat_baseline"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
+    finally:
+        conn.close()
+
+
+def test_session_open_on_a_store_still_at_0007_degrades_cleanly(tmp_path, monkeypatch):
+    """A store not yet migrated to 0008 still opens a session: at most one WARN line."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ic.TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(ic.BASE_URL_ENV, "http://ic.invalid:8000")
+    monkeypatch.setattr(ic, "fetch_contract_docs", lambda base, token, timeout=None: [])
+    db = tmp_path / "data" / "hub.db"
+    conn = store.connect(db)
+    store.migrate(conn, [m for m in store.load_migrations() if m.version < 8])
+    conn.close()
+    (tmp_path / "data" / "ic").mkdir()
+    meta = {
+        "fetched_at": _iso(timedelta(hours=5)),
+        "generated_at": "2026-01-02T03:04:05Z",
+        "schema_version": "1.7",
+        "advisor_actions_version": "1.4",
+    }
+    (tmp_path / "data" / "ic" / "pack-meta.json").write_text(json.dumps(meta))
+    block = session_open.build_block(
+        db,
+        mv_analyst_root=FIXTURES / "mv-analyst",
+        week_ahead_root=FIXTURES / "week-ahead",
+        triage_queue_dir=FIXTURES / "triage-queue",
+    )
+    assert "producer triage-queue: ok" in block
+    assert sum(1 for line in block.splitlines() if line.startswith("WARN")) <= 1
+    assert main(["session-open"]) == 0
 
 
 def test_session_open_still_exits_zero_with_no_producer_root_overrides(env, capsys):

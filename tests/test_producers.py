@@ -47,6 +47,35 @@ def copy_fixtures(tmp_path):
     return roots
 
 
+def _flat_score(_candidate) -> float:
+    return 0.5
+
+
+def _consume_tq(queue_dir: Path, conn):
+    """The stateful read with only the triage queue present; returns the queue's report."""
+    absent = Path(queue_dir).parent / "absent-producer"
+    result = producers.consume(
+        conn,
+        scorer=_flat_score,
+        mv_analyst_root=absent,
+        week_ahead_root=absent,
+        triage_queue_dir=queue_dir,
+    )
+    return result.reports[2]
+
+
+def _consume_wa(root: Path, conn):
+    """The stateful read with only week-ahead present."""
+    absent = Path(root).parent / "absent-producer"
+    return producers.consume(
+        conn,
+        scorer=_flat_score,
+        mv_analyst_root=absent,
+        week_ahead_root=root,
+        triage_queue_dir=absent,
+    )
+
+
 def _write_records(path: Path, records: list[dict]) -> None:
     """Append one JSON line per record to ``path``."""
     with open(path, "a", encoding="utf-8") as fh:
@@ -289,60 +318,76 @@ def test_week_ahead_open_call_as_of_is_the_made_date(copy_fixtures):
     assert by_summary["Synthetic call C — also open"] == "2026-01-14T00:00:00Z"
 
 
-def test_week_ahead_writes_one_beat_proposal_per_beat_when_conn_supplied(copy_fixtures, fresh_db):
+def test_week_ahead_call_keeps_its_resolve_by_date(copy_fixtures):
+    report = producers.week_ahead_candidates(copy_fixtures["week_ahead_root"])
+    by_summary = {c.summary: c for c in report.candidates}
+    call_a = by_summary["Synthetic call A — threshold for fixture"]
+    assert call_a.deadline == "2026-01-20"
+    assert call_a.as_of == "2026-01-12T00:00:00Z"  # the deadline is not the provenance
+    assert by_summary["Synthetic call C — also open"].deadline == "2026-01-30"
+    assert call_a.source_id == "2026-01-12 Synthetic call A — threshold for fixture"
+
+
+def test_week_ahead_call_with_an_undated_resolve_by_has_no_deadline(copy_fixtures):
+    calls = copy_fixtures["week_ahead_root"] / "ledger" / "calls.md"
+    calls.write_text(
+        calls.read_text(encoding="utf-8").replace(
+            "| 2026-01-14 | Synthetic call C — also open | 2026-01-30 |",
+            "| 2026-01-14 | Synthetic call C — also open | late Q1 |",
+        )
+    )
+    report = producers.week_ahead_candidates(copy_fixtures["week_ahead_root"])
+    by_summary = {c.summary: c for c in report.candidates}
+    assert by_summary["Synthetic call C — also open"].deadline is None
+
+
+def test_week_ahead_beats_become_a_silent_baseline_not_proposals(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
-    report = producers.week_ahead_candidates(copy_fixtures["week_ahead_root"], conn=conn)
-    assert report.status == producers.STATUS_OK
-    rows = list(conn.execute("SELECT proposal, rationale FROM beats_proposals ORDER BY proposal"))
+    result = _consume_wa(copy_fixtures["week_ahead_root"], conn)
+    assert result.reports[1].status == producers.STATUS_OK
+    assert result.beats_baselined == 3
+    rows = list(conn.execute("SELECT name, weight FROM beat_baseline ORDER BY name"))
     assert [tuple(r) for r in rows] == [
         ("Energy", "standing"),
         ("Rates and the curve", "lead"),
         ("Volatility", "watch"),
     ]
+    assert list(conn.execute("SELECT * FROM beats_proposals")) == []
+    # A beat is not a finding either: only the two open calls are.
+    assert {r[0] for r in conn.execute("SELECT kind FROM findings")} == {"open_call"}
 
 
-def test_week_ahead_repeat_write_does_not_duplicate(copy_fixtures, fresh_db):
+def test_week_ahead_repeat_consume_does_not_duplicate_the_baseline(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
-    producers.week_ahead_candidates(copy_fixtures["week_ahead_root"], conn=conn)
-    producers.week_ahead_candidates(copy_fixtures["week_ahead_root"], conn=conn)
-    rows = list(conn.execute("SELECT proposal FROM beats_proposals ORDER BY proposal"))
-    assert [r[0] for r in rows] == [
-        "Energy",
-        "Rates and the curve",
-        "Volatility",
-    ]
+    _consume_wa(copy_fixtures["week_ahead_root"], conn)
+    again = _consume_wa(copy_fixtures["week_ahead_root"], conn)
+    assert again.beats_baselined == 0
+    rows = list(conn.execute("SELECT name FROM beat_baseline ORDER BY name"))
+    assert [r[0] for r in rows] == ["Energy", "Rates and the curve", "Volatility"]
 
 
-def test_week_ahead_beat_without_weight_inserts_once_across_two_reads(copy_fixtures, fresh_db):
+def test_week_ahead_beat_without_weight_baselines_once_across_two_reads(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
     beats_path = copy_fixtures["week_ahead_root"] / "beats.md"
     beats_path.write_text(
         beats_path.read_text(encoding="utf-8") + "\n### Unweighted fixture beat\n"
         "What I care about: a synthetic beat with no Weight line.\n"
     )
-    producers.week_ahead_candidates(copy_fixtures["week_ahead_root"], conn=conn)
-    producers.week_ahead_candidates(copy_fixtures["week_ahead_root"], conn=conn)
+    _consume_wa(copy_fixtures["week_ahead_root"], conn)
+    _consume_wa(copy_fixtures["week_ahead_root"], conn)
     rows = list(
-        conn.execute(
-            "SELECT proposal, rationale FROM beats_proposals"
-            " WHERE proposal = 'Unweighted fixture beat'"
-        )
+        conn.execute("SELECT weight FROM beat_baseline WHERE name = 'Unweighted fixture beat'")
     )
-    # A NULL rationale must still dedup: `= NULL` never matches an existing row.
-    assert len(rows) == 1
-    assert rows[0]["rationale"] is None
+    assert [r[0] for r in rows] == [""]
 
 
-def test_week_ahead_beats_are_read_via_the_reference_reader_not_parsed_locally(
-    copy_fixtures, fresh_db
-):
-    """The proposals come from ``scripts/read_beats.py`` output across the boundary.
+def test_week_ahead_beats_are_read_via_the_reference_reader_not_parsed_locally(copy_fixtures):
+    """The beats come from ``scripts/read_beats.py`` output across the boundary.
 
     The stub reader emits a beat that exists nowhere in ``beats.md``: only a
-    hub that consumes the reader's output can store it, and a hub with its own
-    parser cannot.
+    hub that consumes the reader's output can return it, and a hub with its
+    own parser cannot.
     """
-    conn, _db_path = fresh_db
     root = copy_fixtures["week_ahead_root"]
     reader = root / "scripts" / "read_beats.py"
     reader.write_text(
@@ -351,10 +396,9 @@ def test_week_ahead_beats_are_read_via_the_reference_reader_not_parsed_locally(
         ' "weight_raw": "watch"}], "warnings": []}))\n',
         encoding="utf-8",
     )
-    report = producers.week_ahead_candidates(root, conn=conn)
+    report, beats = producers.week_ahead.read_week_ahead(root)
     assert report.status == producers.STATUS_OK
-    rows = list(conn.execute("SELECT proposal, rationale FROM beats_proposals"))
-    assert [tuple(r) for r in rows] == [("Reader-side beat", "watch")]
+    assert beats == [("Reader-side beat", "watch")]
 
 
 def test_week_ahead_reader_warnings_surface_in_the_status_notes(copy_fixtures):
@@ -366,11 +410,12 @@ def test_week_ahead_reader_warnings_surface_in_the_status_notes(copy_fixtures):
     assert sum("duplicate name" in note for note in report.notes) == 3
 
 
-def test_week_ahead_missing_reader_script_is_degraded_with_no_proposals(copy_fixtures, fresh_db):
+def test_week_ahead_missing_reader_script_is_degraded_with_no_beats(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
     root = copy_fixtures["week_ahead_root"]
     (root / "scripts" / "read_beats.py").unlink()
-    report = producers.week_ahead_candidates(root, conn=conn)
+    result = _consume_wa(root, conn)
+    report = result.reports[1]
     assert report.status == producers.STATUS_DEGRADED
     assert report.notes and "reader missing" in report.notes[0]
     # The ledger candidates still ship; only the beats read failed.
@@ -378,34 +423,40 @@ def test_week_ahead_missing_reader_script_is_degraded_with_no_proposals(copy_fix
         "Synthetic call A — threshold for fixture",
         "Synthetic call C — also open",
     }
-    rows = list(conn.execute("SELECT proposal FROM beats_proposals"))
-    assert rows == []
+    assert list(conn.execute("SELECT name FROM beat_baseline")) == []
 
 
-def test_week_ahead_failing_reader_is_degraded_with_no_proposals(copy_fixtures, fresh_db):
+def test_week_ahead_failing_reader_is_degraded_with_no_beats(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
     root = copy_fixtures["week_ahead_root"]
     (root / "scripts" / "read_beats.py").write_text(
         "import sys\nsys.stderr.write('beats: MALFORMED - synthetic failure\\n')\nsys.exit(4)\n",
         encoding="utf-8",
     )
-    report = producers.week_ahead_candidates(root, conn=conn)
+    result = _consume_wa(root, conn)
+    report = result.reports[1]
     assert report.status == producers.STATUS_DEGRADED
     assert "beats reader exit 4" in report.notes[0]
     assert "synthetic failure" in report.notes[0]
-    rows = list(conn.execute("SELECT proposal FROM beats_proposals"))
-    assert rows == []
+    assert list(conn.execute("SELECT name FROM beat_baseline")) == []
 
 
-def test_week_ahead_does_not_write_beats_md():
-    """The contract says beats proposals go to ``beats_proposals`` and nowhere else."""
+def test_week_ahead_does_not_write_beats_md(tmp_path):
+    """Neither a browse nor a consume writes week-ahead's ``beats.md``."""
     beats_path = WA_TEMPLATE / "beats.md"
     before = beats_path.read_bytes()
     before_mtime = beats_path.stat().st_mtime_ns
     conn = store.connect(":memory:")
     store.migrate(conn)
     try:
-        producers.week_ahead_candidates(WA_TEMPLATE, conn=conn)
+        producers.week_ahead_candidates(WA_TEMPLATE)
+        producers.consume(
+            conn,
+            scorer=_flat_score,
+            mv_analyst_root=tmp_path / "absent",
+            week_ahead_root=WA_TEMPLATE,
+            triage_queue_dir=tmp_path / "absent",
+        )
     finally:
         conn.close()
     assert beats_path.read_bytes() == before
@@ -442,16 +493,16 @@ def test_triage_queue_first_read_returns_every_record(copy_fixtures):
 
 def test_triage_queue_second_read_without_new_lines_yields_no_repeats(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
-    first = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    first = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert len(first.candidates) == 3
-    second = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    second = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert second.candidates == []
 
 
 def test_triage_queue_advances_after_appending_new_lines(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
     path = copy_fixtures["triage_queue_dir"] / "primary.jsonl"
-    initial = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    initial = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert len(initial.candidates) == 3
     _write_records(
         path,
@@ -466,7 +517,7 @@ def test_triage_queue_advances_after_appending_new_lines(copy_fixtures, fresh_db
             }
         ],
     )
-    after = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    after = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert len(after.candidates) == 1
     assert after.candidates[0].summary == "primary — Synthetic triage record D"
 
@@ -474,7 +525,7 @@ def test_triage_queue_advances_after_appending_new_lines(copy_fixtures, fresh_db
 def test_triage_queue_partial_final_line_is_read_once_completed(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
     path = copy_fixtures["triage_queue_dir"] / "primary.jsonl"
-    producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     # Append a record without its newline — the writer is mid-append.
     with open(path, "ab") as fh:
         fh.write(
@@ -489,21 +540,21 @@ def test_triage_queue_partial_final_line_is_read_once_completed(copy_fixtures, f
                 }
             ).encode()
         )
-    mid_append = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    mid_append = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert mid_append.candidates == []  # a partial line is never consumed
     # The newline lands; the completed record is read exactly once.
     with open(path, "ab") as fh:
         fh.write(b"\n")
-    completed = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    completed = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert [c.summary for c in completed.candidates] == ["primary — Synthetic partial record"]
-    again = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    again = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert again.candidates == []
 
 
 def test_triage_queue_same_size_rotation_yields_new_records(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
     path = copy_fixtures["triage_queue_dir"] / "primary.jsonl"
-    producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     # Rewrite the file in place to the exact same byte size — a rotation that
     # neither grows nor shrinks the file. Only a content identity catches it.
     size = path.stat().st_size
@@ -521,7 +572,7 @@ def test_triage_queue_same_size_rotation_yields_new_records(copy_fixtures, fresh
     assert padding >= 0
     path.write_bytes(line + b" " * padding + b"\n")
     assert path.stat().st_size == size
-    second = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    second = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert [c.summary for c in second.candidates] == ["primary — Rotated record"]
 
 
@@ -536,7 +587,7 @@ def test_triage_queue_same_size_rewrite_keeping_line_1_yields_changed_records(
     """
     conn, _db_path = fresh_db
     path = copy_fixtures["triage_queue_dir"] / "primary.jsonl"
-    first = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    first = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert len(first.candidates) == 3
     lines = path.read_bytes().splitlines(keepends=True)
     replacement = json.dumps(
@@ -557,7 +608,7 @@ def test_triage_queue_same_size_rewrite_keeping_line_1_yields_changed_records(
     # any real rewrite does, deterministically rather than at ns resolution.
     stat = path.stat()
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
-    second = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    second = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert [c.summary for c in second.candidates] == [
         "primary — Synthetic triage record A",
         "primary — Rewritten record B",
@@ -570,7 +621,7 @@ def test_triage_queue_never_modifies_the_jsonl_files(copy_fixtures, fresh_db):
     path = copy_fixtures["triage_queue_dir"] / "primary.jsonl"
     before_bytes = path.read_bytes()
     before_mtime = path.stat().st_mtime_ns
-    producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert path.read_bytes() == before_bytes
     assert path.stat().st_mtime_ns == before_mtime
 
@@ -592,7 +643,7 @@ def test_triage_queue_empty_dir_is_empty(tmp_path):
 def test_triage_queue_reset_when_file_shrinks(copy_fixtures, fresh_db):
     conn, _db_path = fresh_db
     path = copy_fixtures["triage_queue_dir"] / "primary.jsonl"
-    producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     # Truncate the file to one line and rewrite — simulates a rolled-over file.
     new_text = (
         json.dumps(
@@ -608,7 +659,7 @@ def test_triage_queue_reset_when_file_shrinks(copy_fixtures, fresh_db):
         + "\n"
     )
     path.write_text(new_text)
-    second = producers.triage_queue_candidates(copy_fixtures["triage_queue_dir"], conn=conn)
+    second = _consume_tq(copy_fixtures["triage_queue_dir"], conn)
     assert [c.summary for c in second.candidates] == ["primary — Rollover record"]
 
 
@@ -671,10 +722,9 @@ def test_hub_producers_list_prints_every_candidate(copy_fixtures, fresh_db, caps
     assert "primary — Synthetic triage record A" in out
 
 
-def test_hub_producers_list_is_stateful_across_runs(copy_fixtures, fresh_db, capsys):
-    """The CLI path persists: a second run yields no repeat triage candidates."""
+def test_hub_producers_list_is_a_browse_that_writes_nothing(copy_fixtures, fresh_db, capsys):
+    """Two runs print the same items; no cursor, finding, beat or proposal is written."""
     conn, db_path = fresh_db
-    conn.close()
     argv = [
         "producers",
         "list",
@@ -692,15 +742,9 @@ def test_hub_producers_list_is_stateful_across_runs(copy_fixtures, fresh_db, cap
     assert "triage-queue: ok — 3 candidate(s)" in first
     assert main(argv) == 0
     second = capsys.readouterr().out
-    assert "triage-queue: empty — 0 candidate(s)" in second
-    assert "triage-queue: ok — 3 candidate(s)" not in second
-    # The beat proposals were written once, not re-inserted by the second run.
-    conn = store.connect(db_path)
-    try:
-        proposals = [row[0] for row in conn.execute("SELECT proposal FROM beats_proposals")]
-    finally:
-        conn.close()
-    assert sorted(proposals) == ["Energy", "Rates and the curve", "Volatility"]
+    assert second == first
+    for table in ("producer_cursors", "findings", "beats_proposals", "beat_baseline"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
 
 
 def test_hub_producers_list_reports_absent_producers(tmp_path, capsys, fresh_db):

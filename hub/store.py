@@ -1,9 +1,11 @@
-"""SQLite knowledge store: connection, migrations, document revisions and backups."""
+"""SQLite knowledge store: connection, migrations, documents, findings and backups."""
 
+import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from importlib import resources
 from pathlib import Path
 
@@ -231,6 +233,295 @@ def list_custodian_snapshots(conn: sqlite3.Connection) -> list[dict]:
         " FROM custodian_snapshots ORDER BY as_of, custodian, account, kind, id"
     )
     return [dict(row) for row in rows]
+
+
+# --- findings -------------------------------------------------------------------------------
+
+# The lifecycle, in order: new (recorded, not yet surfaced), queued (composed into a read, with
+# the evidence identity it was composed with), read (delivered), raised (became an ask), and
+# the three closed states.
+FINDING_STATUSES = ("new", "queued", "read", "raised", "settled", "dismissed", "expired")
+# Statuses eligible for the next read: not yet surfaced, or composed into a read that has not
+# been delivered (a failed delivery leaves a finding queued; so does evidence that changed while
+# it was queued).
+ELIGIBLE_STATUSES = ("new", "queued")
+# Closed states a finding leaves only when its evidence identity changes.
+REOPENABLE_STATUSES = ("settled", "dismissed", "expired")
+# The schema version that carries the finding identity and lifecycle (migration 0008).
+FINDINGS_SCHEMA_VERSION = 8
+
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_THEME_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+@dataclass(frozen=True)
+class FindingWrite:
+    """What `record_finding` did: the row id, whether it was new, reopened, and its status."""
+
+    id: int
+    created: bool
+    reopened: bool
+    status: str
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    """The highest applied migration version (0 for an empty store). Reads only."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+    ).fetchone()
+    if exists is None:
+        return 0
+    row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()
+    return int(row[0])
+
+
+def require_schema(conn: sqlite3.Connection, version: int, what: str) -> None:
+    """Refuse with one clear line when the store predates `version` (nothing is migrated here)."""
+    current = schema_version(conn)
+    if current < version:
+        raise StoreError(
+            f"{what}: store is at schema {current:04d}, needs {version:04d}; run `hub db migrate`"
+        )
+
+
+def _timestamp(now: datetime | None) -> str:
+    moment = (now or datetime.now(UTC)).astimezone(UTC)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond:06d}Z"
+
+
+def _refuse(reason: str) -> StoreError:
+    return StoreError(f"finding refused: {reason}")
+
+
+def _is_iso_date(value: str) -> bool:
+    if _ISO_DATE.fullmatch(value) is None:
+        return False
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _canonical_evidence(evidence: object) -> str:
+    if not isinstance(evidence, Mapping):
+        raise _refuse("evidence not a JSON object")
+    if not evidence:
+        raise _refuse("empty evidence")
+    try:
+        return json.dumps(dict(evidence), sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise _refuse("evidence not a JSON object") from exc
+
+
+class _Txn:
+    """BEGIN IMMEDIATE ... COMMIT unless the caller already holds a transaction it owns."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.owned = False
+
+    def __enter__(self) -> sqlite3.Connection:
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.owned = True
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self.owned:
+            return
+        if exc_type is None:
+            self.conn.execute("COMMIT")
+        else:
+            self.conn.execute("ROLLBACK")
+
+
+def record_finding(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    subject_key: str,
+    source_identity: str,
+    subject: str,
+    score: float,
+    evidence: Mapping,
+    evidence_identity: str,
+    deadline: str | None = None,
+    theme: str | None = None,
+    now: datetime | None = None,
+) -> FindingWrite:
+    """Write one finding: the one store function that does.
+
+    The key is `(kind, subject_key, source_identity)`; the same key updates its row (evidence,
+    score, subject, deadline, theme and `last_seen_at`) and never adds a second one. A settled,
+    dismissed or expired finding reopens as `new` only when `evidence_identity` changes; every
+    other status is left as it is. A key that cannot be formed, empty evidence, a deadline that
+    is not an ISO date or a theme that is not a slug refuses the write: no row, a `StoreError`.
+
+    Runs in the caller's transaction when one is open, else in its own.
+    """
+    parts = (kind, subject_key, source_identity)
+    if any(not isinstance(p, str) or not p.strip() for p in parts):
+        raise _refuse("incomplete key")
+    body = _canonical_evidence(evidence)
+    if not isinstance(evidence_identity, str) or not evidence_identity.strip():
+        raise _refuse("empty evidence identity")
+    if deadline is not None and (not isinstance(deadline, str) or not _is_iso_date(deadline)):
+        raise _refuse("deadline not an ISO date")
+    if theme is not None and (not isinstance(theme, str) or _THEME_SLUG.fullmatch(theme) is None):
+        raise _refuse("theme not a slug")
+    if isinstance(score, bool) or not isinstance(score, int | float) or score != score:
+        raise _refuse("score not a number")
+    require_schema(conn, FINDINGS_SCHEMA_VERSION, "record finding")
+    stamp = _timestamp(now)
+    with _Txn(conn):
+        row = conn.execute(
+            "SELECT id, status, evidence_identity FROM findings"
+            " WHERE kind = ? AND subject_key = ? AND source_identity = ?",
+            parts,
+        ).fetchone()
+        if row is None:
+            finding_id = conn.execute(
+                "INSERT INTO findings (kind, subject, subject_key, source_identity, score,"
+                " evidence, evidence_identity, deadline, theme, status, created_at,"
+                " first_seen_at, last_seen_at, status_changed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?)",
+                (
+                    kind,
+                    subject,
+                    subject_key,
+                    source_identity,
+                    float(score),
+                    body,
+                    evidence_identity,
+                    deadline,
+                    theme,
+                    stamp,
+                    stamp,
+                    stamp,
+                    stamp,
+                ),
+            ).lastrowid
+            return FindingWrite(finding_id, True, False, "new")
+        status = row["status"]
+        reopened = status in REOPENABLE_STATUSES and row["evidence_identity"] != evidence_identity
+        new_status = "new" if reopened else status
+        conn.execute(
+            "UPDATE findings SET subject = ?, score = ?, evidence = ?, evidence_identity = ?,"
+            " deadline = ?, theme = ?, last_seen_at = ?, status = ?,"
+            " status_changed_at = CASE WHEN ? THEN ? ELSE status_changed_at END"
+            " WHERE id = ?",
+            (
+                subject,
+                float(score),
+                body,
+                evidence_identity,
+                deadline,
+                theme,
+                stamp,
+                new_status,
+                reopened,
+                stamp,
+                row["id"],
+            ),
+        )
+        return FindingWrite(row["id"], False, reopened, new_status)
+
+
+def queue_finding(
+    conn: sqlite3.Connection,
+    finding_id: int,
+    *,
+    evidence_identity: str,
+    now: datetime | None = None,
+) -> None:
+    """Mark a finding `queued`, recording the evidence identity it was composed with.
+
+    Allowed from `new`, and again from `queued`: a failed delivery leaves a finding queued and
+    the next read composes it again, with whatever evidence it then holds. Refused unless
+    `evidence_identity` is the finding's current one, so a read can never claim evidence the
+    store no longer holds.
+    """
+    require_schema(conn, FINDINGS_SCHEMA_VERSION, "queue finding")
+    stamp = _timestamp(now)
+    with _Txn(conn):
+        row = conn.execute(
+            "SELECT status, evidence_identity FROM findings WHERE id = ?", (finding_id,)
+        ).fetchone()
+        if row is None:
+            raise _refuse("no such finding")
+        if row["status"] not in ELIGIBLE_STATUSES:
+            raise _refuse("queue needs status new or queued")
+        if row["evidence_identity"] != evidence_identity:
+            raise _refuse("stale evidence")
+        conn.execute(
+            "UPDATE findings SET status = 'queued', queued_evidence_identity = ?,"
+            " status_changed_at = ? WHERE id = ?",
+            (evidence_identity, stamp, finding_id),
+        )
+
+
+def set_finding_status(
+    conn: sqlite3.Connection,
+    finding_id: int,
+    status: str,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Move a finding along its lifecycle.
+
+    `status` must be one of `FINDING_STATUSES`, exactly. `queued` goes through `queue_finding`
+    and `new` only through a reopen in `record_finding`; `read` needs the finding to be
+    `queued` (a read is recorded only after delivery).
+    """
+    if status not in FINDING_STATUSES:
+        raise _refuse("unknown status")
+    if status in ("new", "queued"):
+        raise _refuse(f"status {status} is set by the store, not directly")
+    require_schema(conn, FINDINGS_SCHEMA_VERSION, "set finding status")
+    stamp = _timestamp(now)
+    with _Txn(conn):
+        row = conn.execute("SELECT status FROM findings WHERE id = ?", (finding_id,)).fetchone()
+        if row is None:
+            raise _refuse("no such finding")
+        if status == "read" and row["status"] != "queued":
+            raise _refuse("read needs status queued")
+        conn.execute(
+            "UPDATE findings SET status = ?, status_changed_at = ? WHERE id = ?",
+            (status, stamp, finding_id),
+        )
+
+
+def record_beat_baseline(
+    conn: sqlite3.Connection,
+    name: str,
+    weight: str | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Record a beat the producer already has, silently; returns True when it was new.
+
+    The same `(name, weight)` only moves `last_seen_at`. No proposal and no finding is written.
+    Runs in the caller's transaction when one is open, else in its own.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise StoreError("beat refused: empty name")
+    require_schema(conn, FINDINGS_SCHEMA_VERSION, "record beat baseline")
+    stamp = _timestamp(now)
+    with _Txn(conn):
+        row = conn.execute(
+            "SELECT id FROM beat_baseline WHERE name = ? AND weight = ?", (name, weight or "")
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "UPDATE beat_baseline SET last_seen_at = ? WHERE id = ?", (stamp, row["id"])
+            )
+            return False
+        conn.execute(
+            "INSERT INTO beat_baseline (name, weight, first_seen_at, last_seen_at)"
+            " VALUES (?, ?, ?, ?)",
+            (name, weight or "", stamp, stamp),
+        )
+        return True
 
 
 def integrity_check(path: Path) -> str:

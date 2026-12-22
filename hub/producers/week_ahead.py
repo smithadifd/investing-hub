@@ -1,23 +1,24 @@
 """week-ahead adapter — read-only against ``ledger/calls.md`` and ``beats.md``.
 
-Open call rows in the ledger become candidates. ``beats.md`` is read through
+Open call rows in the ledger become candidates, each keeping its ``Resolves
+by`` date as the candidate's ``deadline``. ``beats.md`` is read through
 week-ahead's own reference reader (``scripts/read_beats.py --json``; the read
 contract is that repo's ``docs/beats-schema.md``) rather than parsed here —
 beats.md is hand-written prose with a convention, and two parsers of
 hand-written prose disagree eventually, so the hub calls the one shipped
-reader across the repo boundary. Each beat the reader returns becomes a
-``beats_proposals`` row when a database connection is supplied, and the
-reader's warnings and duplicate-name ambiguities surface in the producer
-status line rather than being dropped. Week-ahead's own ``beats.md`` is never
-written by this adapter — the proposal table is the only place a proposed
-beat lives, exactly as the row contract says.
+reader across the repo boundary. The reader's warnings and duplicate-name
+ambiguities surface in the producer status line rather than being dropped.
+
+This module writes nothing. The beats it reads are returned to the caller:
+``hub.producers.consume`` records them as a silent baseline (a beat that
+merely exists is not a proposal), in the transaction it owns. Week-ahead's own
+``beats.md`` is never written.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -51,39 +52,39 @@ _RESOLVED_STATES = {"hit", "miss", "mixed", "not-triggered"}
 _TABLE_HEADERS = re.compile(r"^\|\s*Made\s*\|", re.IGNORECASE)
 _HEADER_SEPARATOR = re.compile(r"^\|[\s:|-]+\|\s*$")
 
+# One beat the reader returned: ``(name, weight)``; weight is None when absent.
+Beat = tuple[str, str | None]
 
-def week_ahead_candidates(
-    root: Path | str | None = None,
-    *,
-    conn: sqlite3.Connection | None = None,
-) -> ProducerReport:
-    """Read week-ahead's open calls as candidates; write beat proposals when ``conn`` given."""
+
+def week_ahead_candidates(root: Path | str | None = None) -> ProducerReport:
+    """Read week-ahead's open calls as candidates. Writes nothing."""
+    report, _beats = read_week_ahead(root)
+    return report
+
+
+def read_week_ahead(root: Path | str | None = None) -> tuple[ProducerReport, list[Beat]]:
+    """The open-call report plus the beats the reference reader returned. Writes nothing."""
     base = Path(root) if root is not None else DEFAULT_WEEK_AHEAD_ROOT
     if not base.is_dir():
-        return ProducerReport(producer=WEEK_AHEAD, candidates=[], status=STATUS_ABSENT)
+        return ProducerReport(producer=WEEK_AHEAD, candidates=[], status=STATUS_ABSENT), []
     ledger = base / "ledger"
     if not ledger.is_dir():
-        return ProducerReport(producer=WEEK_AHEAD, candidates=[], status=STATUS_EMPTY)
+        return ProducerReport(producer=WEEK_AHEAD, candidates=[], status=STATUS_EMPTY), []
     candidates: list[Candidate] = []
-    notes: list[str] = []
-    degraded = False
     calls_path = ledger / "calls.md"
     if calls_path.is_file():
         candidates.extend(_read_calls(calls_path))
-    proposals, reader_notes, reader_degraded = _read_beats(base)
-    notes.extend(reader_notes)
-    degraded = degraded or reader_degraded
-    if conn is not None and proposals:
-        _write_beat_proposals(conn, proposals)
+    beats, notes, degraded = _read_beats(base)
     if degraded:
         status = STATUS_DEGRADED
     elif not candidates:
         status = STATUS_EMPTY
     else:
         status = STATUS_OK
-    return ProducerReport(
+    report = ProducerReport(
         producer=WEEK_AHEAD, candidates=candidates, status=status, notes=tuple(notes)
     )
+    return report, beats
 
 
 def _read_calls(path: Path) -> list[Candidate]:
@@ -103,7 +104,8 @@ def _read_calls(path: Path) -> list[Candidate]:
                 continue
             made, call, resolves_by, status_value = cells[0], cells[1], cells[2], cells[3]
             made_iso = as_iso_date(made)
-            if made_iso is None and as_iso_date(resolves_by) is None:
+            resolves_iso = as_iso_date(resolves_by)
+            if made_iso is None and resolves_iso is None:
                 continue
             # Open calls are the ones the ledger says are not yet resolved.
             if status_value.strip().lower() in _RESOLVED_STATES:
@@ -118,6 +120,10 @@ def _read_calls(path: Path) -> list[Candidate]:
                     # mtime when the row carries no date at all. Never the
                     # future ``Resolves by`` deadline.
                     as_of=made_iso or file_mtime_iso(path),
+                    # A ledger row has no id: the Made date and the call text
+                    # are what the ledger never rewrites.
+                    source_id=f"{made.strip()} {call.strip()}".strip(),
+                    deadline=resolves_by.strip() if resolves_iso is not None else None,
                 )
             )
             continue
@@ -127,48 +133,48 @@ def _read_calls(path: Path) -> list[Candidate]:
     return out
 
 
-def _read_beats(base: Path) -> tuple[list[tuple[str, str | None]], list[str], bool]:
+def _read_beats(base: Path) -> tuple[list[Beat], list[str], bool]:
     """Read ``beats.md`` through week-ahead's reference reader.
 
-    Returns ``(proposals, notes, degraded)``: one ``(name, weight)`` proposal
-    per beat the reader parsed, its warnings as notes, and whether the read
-    failed. The reader's contract defines exits 0 (read), 3 (absent — an
-    optional dependency, so a note, not a failure) and 4 (malformed); a missing
-    script, a timeout, invalid JSON or any other outcome is a broken read path
-    — degraded and loud, no proposals — and none of them may raise: the ledger
+    Returns ``(beats, notes, degraded)``: one ``(name, weight)`` per beat the
+    reader parsed, its warnings as notes, and whether the read failed. The
+    reader's contract defines exits 0 (read), 3 (absent — an optional
+    dependency, so a note, not a failure) and 4 (malformed); a missing script,
+    a timeout, invalid JSON or any other outcome is a broken read path —
+    degraded and loud, no beats — and none of them may raise: the ledger
     candidates still ship.
     """
     beats_path = base / "beats.md"
     if not beats_path.is_file():
-        return [], [f"beats.md absent at {beats_path} — no beat proposals"], False
+        return [], [f"beats.md absent at {beats_path} — no beats read"], False
     reader = base / "scripts" / "read_beats.py"
     if not reader.is_file():
-        return [], [f"beats reader missing at {reader} — no beat proposals"], True
+        return [], [f"beats reader missing at {reader} — no beats read"], True
     cmd = [sys.executable, str(reader), "--json", "--quiet", "--path", str(beats_path)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_READER_TIMEOUT)
     except subprocess.TimeoutExpired:
         return (
             [],
-            [f"beats reader timed out after {_READER_TIMEOUT}s — no beat proposals"],
+            [f"beats reader timed out after {_READER_TIMEOUT}s — no beats read"],
             True,
         )
     except OSError as exc:
-        return [], [f"beats reader failed: {exc} — no beat proposals"], True
+        return [], [f"beats reader failed: {exc} — no beats read"], True
     if proc.returncode != 0:
         detail = (proc.stderr.strip() or "no detail").splitlines()[0]
         return (
             [],
-            [f"beats reader exit {proc.returncode}: {detail} — no beat proposals"],
+            [f"beats reader exit {proc.returncode}: {detail} — no beats read"],
             proc.returncode != 3,
         )
     try:
         doc = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return [], ["beats reader emitted invalid JSON — no beat proposals"], True
+        return [], ["beats reader emitted invalid JSON — no beats read"], True
     if not isinstance(doc, dict):
-        return [], ["beats reader emitted invalid JSON — no beat proposals"], True
-    proposals: list[tuple[str, str | None]] = []
+        return [], ["beats reader emitted invalid JSON — no beats read"], True
+    beats: list[Beat] = []
     for beat in doc.get("beats", []):
         if not isinstance(beat, dict):
             continue
@@ -178,34 +184,6 @@ def _read_beats(base: Path) -> tuple[list[tuple[str, str | None]], list[str], bo
         # ``weight_raw`` is the writer's own Weight line; an out-of-vocabulary
         # or missing weight normalises to None, never to a fabricated default.
         weight = str(beat.get("weight_raw", "")).strip() or None
-        proposals.append((name, weight))
+        beats.append((name, weight))
     notes = [f"warn: beats: {w}" for w in doc.get("warnings", []) if str(w).strip()]
-    return proposals, notes, False
-
-
-def _write_beat_proposals(
-    conn: sqlite3.Connection, proposals: list[tuple[str, str | None]]
-) -> None:
-    """Insert one ``beats_proposals`` row per (name, weight); duplicates are skipped."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        for name, weight in proposals:
-            if not name:
-                continue
-            # ``IS ?`` compares NULL to NULL as equal; ``= ?`` never matches a
-            # NULL rationale, so a beat without a Weight line would insert twice.
-            existing = conn.execute(
-                "SELECT id FROM beats_proposals WHERE proposal = ? AND rationale IS ?",
-                (name, weight),
-            ).fetchone()
-            if existing is not None:
-                continue
-            conn.execute(
-                "INSERT INTO beats_proposals (proposal, rationale, status)"
-                " VALUES (?, ?, 'proposed')",
-                (name, weight),
-            )
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    conn.execute("COMMIT")
+    return beats, notes, False

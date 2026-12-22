@@ -50,7 +50,7 @@ hub doc show SLUG [--revision N]  # print one revision's body (default latest)
 hub doc revise SLUG --source-ref HANDLE [--body-file F] [--kind K] [--title T]  # append a session revision; body from F or stdin
 hub custodian import FILE --custodian NAME --kind positions|transactions [--account L] [--as-of D] [--map H=F ...] [--apply]  # one CSV -> one custodian_snapshots row; dry run by default
 hub custodian list         # snapshots: custodian, account, kind, as_of, imported_at, row count
-hub producers list [--db PATH] [--mv-analyst-root R] [--week-ahead-root R] [--triage-queue-dir D]  # stage-0 candidates; stateful: advances the triage cursor and writes beat proposals
+hub producers list [--db PATH] [--mv-analyst-root R] [--week-ahead-root R] [--triage-queue-dir D]  # stage-0 candidates; a browse: writes nothing
 hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
 hub ic alert add|modify|remove ...            # IC alerts (thresholds, --inactive and remove need --yes)
@@ -98,10 +98,33 @@ session; the hook falls back to `python3 -m hub` and never fails the session if 
 
 `hub producers list` takes `--db PATH` (an existing store, so run `hub db init` first) plus
 root overrides for the three producer data homes (`~/mv-analyst`, `~/week-ahead`,
-`~/brief/investing-triage-queue` by default). It is the stateful producer path: the triage
-read cursor persists and week-ahead beat proposals are written; `hub session-open` prints
-the same producer lines but reads without persisting anything. Producer files are never
-written, moved or truncated.
+`~/brief/investing-triage-queue` by default). It is a browse and writes nothing: it reads the
+triage cursor to show the queue records not yet consumed, and running it twice prints the same
+items. `hub session-open` prints the same producer lines without reading the cursor. Producer
+files are never written, moved or truncated.
+
+The stateful producer read is a library function, `hub.producers.consume(conn, scorer=...)`,
+for the sweep to call; no command runs it yet. It owns one transaction: every candidate becomes
+a finding, the week-ahead beats are recorded in `beat_baseline`, and the triage cursor moves,
+all committed together or not at all. A beat that merely exists is a silent baseline: it writes
+no `beats_proposals` row and the pulse composer never scores it.
+
+Findings (migration 0008): `store.record_finding` is the one writer. A finding's key is
+`(kind, subject_key, source_identity)`, where `subject_key` is the source's stable id (a message
+id, an axis slug, an episode, a ledger row's date and text) and never a content fingerprint;
+writing the same key again updates the row and moves `last_seen_at`. Evidence is a non-empty
+JSON object, and `evidence_identity` is the content fingerprint. The lifecycle is `new`,
+`queued` (composed into a read, with `queued_evidence_identity` recording the evidence it was
+composed with), `read` (only after delivery), `raised` (it became an ask), `settled`,
+`dismissed` and `expired`. A failed delivery leaves a finding `queued`, and a queued finding
+stays eligible for the next read. A settled, dismissed or expired finding reopens as `new` only
+when its evidence identity changes. A write with no key or empty evidence is refused and leaves
+no row. The pulse composer selects `new` and `queued` findings with their evidence, and an
+empty result says no findings are recorded; it is not an all-clear.
+
+After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
+on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
+`hub db migrate`; `hub producers list` and `hub session-open` still work on it.
 
 ## Repo map
 
@@ -109,7 +132,7 @@ written, moved or truncated.
 hub/cli.py       argparse entry point; one function per subcommand
 hub/importer.py  claude.ai export reader behind `hub import claude-export`
 hub/custodian.py custodian CSV reader behind `hub custodian import` (synonym maps, preamble skip)
-hub/producers/   read-only producer adapters (mv-analyst index/analyses, week-ahead ledger/beats, triage queue)
+hub/producers/   read-only producer adapters (mv-analyst index/analyses, week-ahead ledger/beats, triage queue) and `consume`, the stateful read
 hub/ic.py        IC adapter: pack read path plus the write client (`IcClient.call`, name resolution)
 hub/ic_writes.py the advisor-action planners, the `ic_writes` log, receipts and revert
 hub/ic_cli.py    argparse wiring for the `hub ic` write verbs

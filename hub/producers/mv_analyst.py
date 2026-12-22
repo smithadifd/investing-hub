@@ -21,6 +21,13 @@ Three contracted sources besides the episode watch, each yielding candidates:
   analysis carries. One candidate per analysed episode with its theme tags,
   ``as_of`` the episode's ``date:``.
 
+Every candidate carries a stable ``source_id`` (the episode, the axis slug,
+the beat name, the guest and call text) that keys its finding. Where the source
+states them as fields, a candidate also carries a ``deadline`` (a dated call's
+resolve-by date) and a ``theme`` (an axis block's slug). An analysis tags
+several themes at once, so an ``episode_themes`` candidate carries no single
+theme; its tags stay in the summary.
+
 A missing root yields zero candidates and ``status = absent``; a root with
 nothing to read yields ``empty``; a root whose positions board is missing
 yields ``degraded`` — never an exception.
@@ -138,6 +145,7 @@ def _episode_done_candidates(base: Path) -> list[Candidate]:
                 summary=f"MV{episode} analysis ready",
                 source_path=source_path,
                 as_of=as_of,
+                source_id=f"mv{episode}",
             )
         )
     return out
@@ -161,6 +169,7 @@ def _read_calls_index(path: Path) -> list[Candidate]:
             continue  # header separator row
         if any(c.lower() == "made" for c in cells):
             continue  # the table's own header row
+        deadline = ""
         if section == "open, with no resolution date":
             if len(cells) < 3:
                 continue
@@ -179,6 +188,8 @@ def _read_calls_index(path: Path) -> list[Candidate]:
                 source_path=str(path.resolve()),
                 # The record's own date, not the future deadline it resolves by.
                 as_of=as_iso_date(made) or fallback,
+                source_id=f"{guest} — {call}",
+                deadline=deadline if as_iso_date(deadline) is not None else None,
             )
         )
     return out
@@ -208,6 +219,7 @@ def _read_attention_index(path: Path) -> list[Candidate]:
                 summary=truncate(f"{weight}: {name}"),
                 source_path=str(path.resolve()),
                 as_of=as_of,
+                source_id=name,
             )
         )
     return out
@@ -248,6 +260,8 @@ def _read_themes_board(path: Path) -> list[Candidate]:
                 source_path=str(path.resolve()),
                 as_of=as_of or fallback,
                 identity=_block_identity(title, slug, body),
+                source_id=slug,
+                theme=slug,
             )
         )
     return out
@@ -303,6 +317,7 @@ def _read_analysis_themes(base: Path) -> list[Candidate]:
                 summary=truncate(f"MV{int(episode)} themes: " + ", ".join(themes)),
                 source_path=str(path.resolve()),
                 as_of=as_iso_date(fm.get("date", "")) or file_mtime_iso(path),
+                source_id=f"mv{int(episode)}",
             )
         )
     return out
