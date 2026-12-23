@@ -52,6 +52,9 @@ hub custodian import FILE --custodian NAME --kind positions|transactions [--acco
 hub custodian list         # snapshots: custodian, account, kind, as_of, imported_at, row count
 hub producers list [--db PATH] [--mv-analyst-root R] [--week-ahead-root R] [--triage-queue-dir D]  # stage-0 candidates; a browse: writes nothing
 hub levels SYMBOL [--titles] [--db PATH]  # facts about one symbol's levels in the cached pack against a year of closes; writes nothing
+hub levels --check [--max N] [--db PATH]  # ask the price source about splits and note each level proven to be from before one; at most N requests (40)
+hub levels --stale [--titles] [--db PATH]  # the open notes, and the symbols the last check did not check; no network call
+hub levels --leave ID [--db PATH]  # close one note: the level stays as it is
 hub ic pull [--max-age H] [--db PATH]  # fetch the context pack into data/ic/ (IC_API_TOKEN) and check recent IC writes against it; no-op if the cache is younger than H hours
 hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TOKEN only, refuses a write-capable token, records observations
 hub ic show [--counts]     # counts-only view of the cached context pack

@@ -131,6 +131,15 @@ class Level:
 
 
 @dataclass(frozen=True)
+class Judged:
+    """A level that is compared, and what the recorded packs prove about each split."""
+
+    level: Level
+    stood_since: date | None  # the date of the oldest recorded pack that proves it
+    marks: tuple[SplitMark, ...]
+
+
+@dataclass(frozen=True)
 class Item:
     number: int
     watchlist: str | None
@@ -182,7 +191,7 @@ History = Callable[[Iterable[Key]], dict[Key, tuple[Recorded, ...]]]
 # --- reading the pack -----------------------------------------------------------------------
 
 
-def _printable(text: str) -> str:
+def printable(text: str) -> str:
     """One line whatever the text holds."""
     return "".join(
         char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
@@ -365,11 +374,43 @@ def _read(symbol: str, pack: dict) -> tuple[tuple[Item, ...], tuple[Level, ...]]
     )
 
 
-def needs_closes(symbol: str, pack: dict) -> bool:
-    """Whether at least one of the symbol's levels can be compared with closes."""
+def _compared(symbol: str, pack: dict) -> list[Level]:
     items, alerts = _read(symbol.upper(), pack)
     found = (*(level for item in items for level in item.levels), *alerts)
-    return any(level.not_compared is None for level in found)
+    return [level for level in found if level.not_compared is None]
+
+
+def needs_closes(symbol: str, pack: dict) -> bool:
+    """Whether at least one of the symbol's levels can be compared with closes."""
+    return bool(_compared(symbol, pack))
+
+
+def symbols_compared(pack: dict) -> list[str]:
+    """Every symbol with at least one level that can be compared with closes, by name."""
+    named = {_symbol_of(row) for section in (TARGETS, ALERTS) for row in _rows(pack, section)}
+    return sorted(symbol for symbol in named - {None} if needs_closes(symbol, pack))
+
+
+def values_held(section: str, row: dict, kind: str) -> list | None:
+    """The values a row holds for one kind of level, in the form in which they are recorded.
+
+    None when the row has a level that cannot be read, of whatever kind: nothing follows from it.
+    """
+    if section == TARGETS:
+        found = _item(row, 1, True).levels
+        if any(level.low is None and level.high is None for level in found):
+            return None
+    else:
+        condition = row.get("condition_type")
+        if _symbol_of(row) is None or not _fits(_LIKE_A_CONDITION, condition):
+            return None
+        price = _number(row.get("threshold_value"))
+        if condition in PRICE_CONDITIONS and (price is None or price <= 0):
+            return None
+    try:
+        return _values(kind, json.loads(observations.identify(section, row).definition))
+    except ArithmeticError:  # a number that is too large to be recorded
+        return None
 
 
 # --- the facts ------------------------------------------------------------------------------
@@ -459,12 +500,51 @@ def _stood_since(level: Level, recorded: tuple[Recorded, ...]) -> date | None:
     return _date_in(oldest, _LATEST_ZONE)
 
 
-def _split_state(split: Split, stood_since: date | None, pack_day: date | None) -> SplitState:
+def pack_day(generated_at: Any) -> date | None:
+    """The earliest date anywhere at which a pack with this generated time was made."""
+    return _date_in(generated_at, _EARLIEST_ZONE)
+
+
+def pack_may_be_older(made: date | None, split: Split) -> bool:
+    """Whether a pack made on ``made`` (by ``pack_day``) may be older than the split."""
+    return made is None or made <= split.date
+
+
+def _split_state(split: Split, stood_since: date | None, made: date | None) -> SplitState:
     if stood_since is None or stood_since >= split.date:
         return "not-stored"
-    if pack_day is None or pack_day <= split.date:
-        return "stale-as-of-pack"
-    return "stale"
+    return "stale-as-of-pack" if pack_may_be_older(made, split) else "stale"
+
+
+def _asked_history(
+    compared: Iterable[Level], splits: tuple[Split, ...], history: History
+) -> dict[Key, tuple[Recorded, ...]]:
+    """The recorded packs of these levels; asked at most once, and only for a split to judge."""
+    traces = {level.trace.key for level in compared if level.trace is not None}
+    return history(traces) if splits and traces else {}
+
+
+def _judged(
+    level: Level,
+    splits: tuple[Split, ...],
+    recorded: dict[Key, tuple[Recorded, ...]],
+    made: date | None,
+) -> Judged:
+    since = None
+    if level.trace is not None:
+        since = _stood_since(level, recorded.get(level.trace.key, ()))
+    marks = tuple(SplitMark(split, _split_state(split, since, made)) for split in splits)
+    return Judged(level, since, marks)
+
+
+def judge_splits(
+    symbol: str, pack: dict, splits: tuple[Split, ...], history: History
+) -> tuple[Judged, ...]:
+    """What the report says about ``splits`` for each level of the symbol that is compared."""
+    compared = _compared(symbol, pack)
+    recorded = _asked_history(compared, splits, history)
+    made = pack_day(pack.get("generated_at"))
+    return tuple(_judged(level, splits, recorded, made) for level in compared)
 
 
 def build_report(
@@ -490,7 +570,7 @@ def build_report(
         items,
         alerts,
         sum(_symbol_of(row) is None for name in (TARGETS, ALERTS) for row in _rows(pack, name)),
-        _date_in(pack.get("generated_at"), _EARLIEST_ZONE),
+        pack_day(pack.get("generated_at")),
     )
     compared = [level for level in report.levels if level.not_compared is None]
     if not compared:
@@ -498,7 +578,7 @@ def build_report(
     if closes is None:
         return replace(report, no_facts="no closes were asked for")
     if isinstance(closes, NoData):
-        return replace(report, no_facts=f"{closes.reason.value}: {_printable(closes.detail)}")
+        return replace(report, no_facts=f"{closes.reason.value}: {printable(closes.detail)}")
     last_session = last_completed_session(now)
     if last_session == UNKNOWN:
         return replace(report, no_facts="the last completed session is not known")
@@ -508,16 +588,12 @@ def build_report(
 
     empty = empty_dates(closes, last_session)
     splits = () if closes.splits == UNKNOWN else closes.splits
-    traces = {level.trace.key for level in compared if level.trace is not None}
-    recorded = history(traces) if splits and traces else {}
+    recorded = _asked_history(compared, splits, history)
 
     def with_facts(level: Level) -> Level:
         if level.not_compared is not None:
             return level
-        since = None
-        if level.trace is not None:
-            since = _stood_since(level, recorded.get(level.trace.key, ()))
-        marks = tuple(SplitMark(s, _split_state(s, since, report.pack_day)) for s in splits)
+        marks = _judged(level, splits, recorded, report.pack_day).marks
         reached = _reached(level, bars, empty)
         return replace(level, facts=Facts(_distance(level, bars[-1].close), reached, marks))
 
@@ -543,21 +619,29 @@ def store_history(db: Path) -> History:
             return {}
         try:
             with sweep.open_readonly(db) as conn:
-                return {key: _recorded(conn, key) for key in keys}
+                return recorded_in(conn)(keys)
         except (sqlite3.Error, OSError):
             return {}
 
     return ask
 
 
+def recorded_in(conn: sqlite3.Connection) -> History:
+    """The recorded packs in an open store."""
+    return lambda keys: {key: _recorded(conn, key) for key in keys}
+
+
 def _recorded(conn: sqlite3.Connection, key: Key) -> tuple[Recorded, ...]:
-    rows = conn.execute(
-        "SELECT g.generated_ts, o.ambiguous, o.definition FROM pack_generations g"
-        " LEFT JOIN pack_observations o ON o.generated_ts = g.generated_ts"
-        " AND o.kind = ? AND o.key_scheme = ? AND o.item_key = ?"
-        " ORDER BY g.generated_ts DESC",
-        key,
-    )
+    try:
+        rows = conn.execute(
+            "SELECT g.generated_ts, o.ambiguous, o.definition FROM pack_generations g"
+            " LEFT JOIN pack_observations o ON o.generated_ts = g.generated_ts"
+            " AND o.kind = ? AND o.key_scheme = ? AND o.item_key = ?"
+            " ORDER BY g.generated_ts DESC",
+            key,
+        )
+    except UnicodeEncodeError:  # a name the store cannot hold was never recorded
+        return ()
     return tuple(Recorded(r[0], bool(r[1]), r[2]) for r in rows)
 
 
@@ -568,7 +652,7 @@ def _plain(number: Decimal) -> str:
     return format(number, "f")
 
 
-def _ratio(split: Split) -> str:
+def ratio(split: Split) -> str:
     return f"{_plain(split.numerator.normalize())}-for-{_plain(split.denominator.normalize())}"
 
 
@@ -613,7 +697,7 @@ def _split_lines(level: Level, report: Report) -> Iterator[str]:
     elif not marks:
         yield "no split in the year of closes"
     for mark in marks:
-        split = f"split on {mark.split.date}, {_ratio(mark.split)}"
+        split = f"split on {mark.split.date}, {ratio(mark.split)}"
         proof = "recorded packs show that this level stood before it"
         if mark.state == "stale":
             yield f"stale: {split}; {proof}"
@@ -650,7 +734,7 @@ def _level_lines(level: Level, report: Report, titles: bool) -> Iterator[str]:
     if level.kind == "alert":
         head = f"alert {level.number}: {level.condition} {level.stored}".rstrip()
     elif level.kind == "zone":
-        tier = f' "{_printable(level.tier)}"' if titles and level.tier else ""
+        tier = f' "{printable(level.tier)}"' if titles and level.tier else ""
         head = f"  zone {level.number}{tier}: {level.stored}".rstrip(": ")
     else:
         head = f"  target: {level.stored}"
@@ -681,7 +765,7 @@ def _closes_lines(report: Report) -> Iterator[str]:
 
 
 def _lines(report: Report, titles: bool) -> Iterator[str]:
-    symbol = _printable(report.symbol)
+    symbol = printable(report.symbol)
     yield _age_line(report.age)
     yield f"symbol: {symbol}"
     yield from (f"{name}: that section cannot be read" for name in report.unreadable)
@@ -698,7 +782,7 @@ def _lines(report: Report, titles: bool) -> Iterator[str]:
     for item in report.items:
         name = ""
         if titles:
-            name = f' "{_printable(item.watchlist)}"' if item.watchlist else " (no readable name)"
+            name = f' "{printable(item.watchlist)}"' if item.watchlist else " (no readable name)"
         none = "" if item.levels else ": no target and no entry zone"
         yield f"watchlist item {item.number}{name}{none}"
         for level in item.levels:

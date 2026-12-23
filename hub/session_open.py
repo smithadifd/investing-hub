@@ -317,6 +317,13 @@ def _wake_section(conn: sqlite3.Connection, now: datetime, zone: tzinfo | None) 
     return wake.status_lines(conn, lock_file=wake.lock_path(), now=now, zone=zone)
 
 
+def _levels_section(conn: sqlite3.Connection, now: datetime, zone: tzinfo | None) -> list[str]:
+    """How many levels are noted as from before a split, and how many symbols went unchecked."""
+    from hub import levels_check  # it imports this module, by way of hub.sweep
+
+    return levels_check.status_lines(conn, now, zone)
+
+
 def _stale_section(conn: sqlite3.Connection, now: datetime, stale_days: int) -> list[str]:
     stale = []
     for doc in store.list_documents(conn):
@@ -432,6 +439,7 @@ def _store_sections(
         ("handoffs", lambda: _legacy_handoffs_section(conn)),
         ("read deliveries", lambda: _read_deliveries_section(conn)),
         ("wake", lambda: _wake_section(conn, now, zone)),
+        ("levels", lambda: _levels_section(conn, now, zone)),
         ("documents", lambda: _stale_section(conn, now, days)),
     ):
         try:

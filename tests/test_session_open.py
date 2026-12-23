@@ -488,6 +488,83 @@ def test_no_wal_store_is_read_for_a_path_with_space_hash_and_question_mark(env, 
     assert "Odd path plain brief" in out
 
 
+# --- levels from before a split ------------------------------------------------------------
+
+
+def _levels_run(root, *symbols, notes=0, marked=0):
+    """Two runs, the last at NOW, for these (result, last good check) pairs, and open notes."""
+    _sql(root, "INSERT INTO level_check_runs (started_at) VALUES (?)", ("2026-05-01T12:00:00Z",))
+    _sql(root, "INSERT INTO level_check_runs (started_at) VALUES (?)", (NOW.isoformat(),))
+    row = (
+        "INSERT INTO level_check_symbols (symbol, last_run, result, reason, last_asked, last_good)"
+        " VALUES (?, ?, ?, ?, ?, ?)"
+    )
+    # Of an earlier run only: it counts for nothing.
+    _sql(root, row, ("OLDSYM", 1, "not-checked", "Hidden reason", NOW.isoformat(), None))
+    for n, (result, good) in enumerate(symbols):
+        reason = "Hidden reason" if result == "not-checked" else None
+        last_good = None if good is None else (NOW - good).isoformat()
+        _sql(root, row, (f"SYM{n}", 2, result, reason, NOW.isoformat(), last_good))
+    for n in range(notes + marked):
+        _sql(
+            root,
+            "INSERT INTO level_notes (kind, key_scheme, item_key, level, split_date, split_ratio,"
+            " symbol, stood_since, ratio_remark, pack_ts, created_at, missing_from)"
+            " VALUES ('watchlist_item', 'id', ?, '{}', '2026-05-20', '2-for-1', 'SYM0',"
+            " '2026-05-01', 0, 'then', 'then', ?)",
+            (str(n), "later" if n >= notes else None),
+        )
+
+
+def _levels_lines(root):
+    return [line for line in _block(root, NOW).splitlines() if "levels" in line]
+
+
+FRESH, AGED = timedelta(hours=1), timedelta(days=14, minutes=1)
+NONE_KNOWN = "levels: none known to be from before a split; last run 2026-06-01"
+OVERDUE = "; a check is over 14 days old or missing (run hub levels --check)"
+
+
+def _counts(notes, unchecked):
+    return (
+        f"levels: {notes} may be from before a split, {unchecked} symbols not checked in the last"
+        " run on 2026-06-01 (run hub levels --stale)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("symbols", "notes", "line"),
+    [
+        ([], 0, NONE_KNOWN),
+        ([("good", FRESH)], 0, NONE_KNOWN),
+        ([("good", FRESH)], 2, _counts(2, 0)),
+        ([("good", FRESH), ("not-checked", FRESH), ("not-asked", FRESH)], 0, _counts(0, 2)),
+        ([("good", FRESH), ("not-checked", FRESH)], 1, _counts(1, 1)),
+        ([("not-checked", None)], 0, f"WARN {_counts(0, 1)}{OVERDUE}"),
+        ([("good", FRESH), ("not-asked", AGED)], 1, f"WARN {_counts(1, 1)}{OVERDUE}"),
+        ([("not-checked", timedelta(days=14))], 0, _counts(0, 1)),
+        ([("good", AGED)], 0, f"WARN {NONE_KNOWN}{OVERDUE}"),
+    ],
+)
+def test_the_levels_line(env, symbols, notes, line):
+    _levels_run(env, *symbols, notes=notes, marked=1)
+    before = _tree(env)
+    assert _levels_lines(env) == [line]
+    assert _tree(env) == before
+
+
+def test_the_levels_line_before_any_check(env):
+    assert _levels_lines(env) == ["levels: never checked for splits (run hub levels --check)"]
+
+
+def test_a_store_without_the_tables_has_no_levels_line(env):
+    (env / "data" / "hub.db").unlink()
+    conn = store.connect(env / "data" / "hub.db")
+    store.migrate(conn, [m for m in store.load_migrations() if m.version < 17])
+    conn.close()
+    assert _levels_lines(env) == []
+
+
 # --- pack staleness and the scheduled token ------------------------------------------------
 
 
