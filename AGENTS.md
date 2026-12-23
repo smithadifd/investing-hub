@@ -229,6 +229,10 @@ the two sources that wake the hub, week-ahead (`YYYY-MM-DD`) and mv-analyst (`mv
 runs the one step that exists today, the sweep, for each analysis that has landed. It uses no
 model, no network and no token, and never calls `hub read`. A landing is a marker name with its
 exact content, so a redone analysis is a new landing and a marker put back unchanged is not. The
+open and failed landings of a redone item become `superseded`. When a marker goes back to content
+the hub already knows, that landing counts again: a superseded one is open again, with its own
+landing time, attempts, used attempt and alert date; a done or baseline one stays as it is; and the
+other open or failed landings of the item become superseded. The
 first wake of each source stores the markers already there as `baseline`; they are never processed
 one by one. A sweep starts only when no marker and no file the hub reads has changed for 20 minutes
 in either source. A landing older than 3 hours, or a daily run still due at 12:00, gets one attempt

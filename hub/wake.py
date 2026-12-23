@@ -12,7 +12,8 @@ A landing is a source, a marker name and the marker's exact content (sha256). St
 ``wake_steps`` (the store's triggers refuse any other change):
 
 - a landing: ``baseline`` (there when its source started; never processed one by one), ``open``,
-  ``failed``, ``done``, ``superseded`` (its item was redone);
+  ``failed``, ``done``, ``superseded`` (its marker has other content now; ``open`` again when the
+  marker goes back to its content);
 - a daily run (one per local date): ``open``, ``failed``, ``done``, ``lapsed`` (its date is over);
 - a marker folder that cannot be read (one per source and local date): ``failed``, ``done``
   (and ``failed`` again when it goes away again on that date).
@@ -21,8 +22,9 @@ A landing is a source, a marker name and the marker's exact content (sha256). St
 
 Order of a run, and what a stop leaves behind:
 
-1. intake, one transaction: starting points, new landings, superseded and lapsed rows, the day's
-   daily run. A stop before its commit leaves nothing, and the next wake does it again.
+1. intake, one transaction: starting points, new and returned landings, superseded and lapsed
+   rows, the day's daily run. A stop before its commit leaves nothing, and the next wake does it
+   again.
 2. the attempt is stored on every row it counts for (with the one attempt without quiet, when
    this is one). A stop after it uses that attempt up; the rows stay due.
 3. the sweep, which commits its own transaction and then writes its files. Findings are keyed and
@@ -404,12 +406,18 @@ def _started(conn: sqlite3.Connection, source: str) -> str | None:
     return None if row is None else row["started_at"]
 
 
-def _known(conn: sqlite3.Connection, source: str, item: str, marker: Marker) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM source_landings WHERE source = ? AND item = ? AND sha256 = ?",
-        (source, item, marker.sha256),
+def _known(conn: sqlite3.Connection, source: str, item: str, marker: Marker) -> sqlite3.Row | None:
+    """The step (id, status) of the landing with exactly this marker content, or None."""
+    return conn.execute(
+        "SELECT s.id, s.status FROM wake_steps s JOIN source_landings l ON l.id = s.landing_id"
+        " WHERE s.step = ? AND l.source = ? AND l.item = ? AND l.sha256 = ?",
+        (STEP, source, item, marker.sha256),
     ).fetchone()
-    return row is not None
+
+
+def _counts_now(known: sqlite3.Row | None) -> bool:
+    """Whether a marker makes its landing open: a new one, or a superseded one that is back."""
+    return known is None or known["status"] == "superseded"
 
 
 def _set_status(conn: sqlite3.Connection, step_id: int, status: str) -> None:
@@ -521,7 +529,7 @@ def _has_work(
     for name, found in scans.items():
         if found.problem is not None or _started(conn, name) is None:
             return True
-        if any(not _known(conn, name, item, m) for item, m in found.markers.items()):
+        if any(_counts_now(_known(conn, name, item, m)) for item, m in found.markers.items()):
             return True
     if open_steps(conn, LANDING) or open_steps(conn, FOLDER):
         return True
@@ -564,13 +572,18 @@ def _intake(
                     for item, marker in found.markers.items():
                         _insert_landing(conn, name, item, marker, "baseline", now, zone)
                 continue
+            for row in open_steps(conn, LANDING):
+                marker = found.markers.get(row["item"]) if row["source"] == name else None
+                if marker is not None and marker.sha256 != row["sha256"]:
+                    _set_status(conn, row["id"], "superseded")
             for item, marker in found.markers.items():
-                if _known(conn, name, item, marker):
-                    continue
-                for row in open_steps(conn, LANDING):
-                    if (row["source"], row["item"]) == (name, item):
-                        _set_status(conn, row["id"], "superseded")
-                _insert_landing(conn, name, item, marker, "open", now, zone)
+                known = _known(conn, name, item, marker)
+                if known is None:
+                    _insert_landing(conn, name, item, marker, "open", now, zone)
+                elif _counts_now(known):
+                    # Back to content the hub knows: the landing goes on with its own landing
+                    # time, attempts, used attempt and alert date.
+                    _set_status(conn, known["id"], "open")
         for row in open_steps(conn, LANDING):
             gone = not _marker_there(row, scans)
             if gone != (row["marker_gone_at"] is not None):
@@ -867,7 +880,9 @@ def _source_line(
         else:
             text = f"wake {name}: {row['item']} waiting, landed {age} ago{about}"
             if gone is None:
-                text += ": an attempt did not finish" if row["attempts"] else f": {WAIT_QUIET}"
+                # A reason with the status `open`: it failed, was superseded and is back.
+                stopped = row["attempts"] and row["reason"] is None
+                text += ": an attempt did not finish" if stopped else f": {WAIT_QUIET}"
         if gone is not None and now - _instant(gone) > rules.limit:
             text += "; its marker is gone"
         return text + (f" (and {len(due) - 1} more)" if len(due) > 1 else "")

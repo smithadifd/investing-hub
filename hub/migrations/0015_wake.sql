@@ -11,7 +11,8 @@ CREATE TABLE wake_starts (
 );
 
 -- One row per landing: a marker name and its exact content. A redone analysis writes another
--- content and so is another landing. `landed_at` is the time the marker states, or, with
+-- content and so is another landing; a marker that goes back to a content stored here is that
+-- landing again. `landed_at` is the time the marker states, or, with
 -- `landed_estimated` 1, the time the hub first saw it. `marker_gone_at` is when a wake first
 -- found a due landing's marker taken away; null while it is there.
 CREATE TABLE source_landings (
@@ -62,12 +63,15 @@ CREATE UNIQUE INDEX wake_steps_daily ON wake_steps (step, local_date) WHERE kind
 CREATE UNIQUE INDEX wake_steps_folder ON wake_steps (step, source, local_date)
     WHERE kind = 'folder';
 
--- Four statuses are final, and nothing goes back to `open` or becomes `baseline`. The one
--- exception is a marker folder that came back and is gone again on the same date.
+-- `baseline`, `done`, `superseded` and `lapsed` are final, and nothing goes back to `open` or
+-- becomes `baseline`. Two exceptions: a marker folder that came back and is gone again on the same
+-- date (`done` to `failed`), and a landing whose marker goes back to its content (`superseded`,
+-- which only a landing can be, to `open`).
 CREATE TRIGGER wake_steps_status_grammar
 BEFORE UPDATE OF status ON wake_steps
 WHEN NEW.status <> OLD.status
  AND NOT (OLD.kind = 'folder' AND NEW.status = 'failed')
+ AND NOT (OLD.status = 'superseded' AND NEW.status = 'open')
  AND (OLD.status IN ('baseline', 'done', 'superseded', 'lapsed')
       OR NEW.status IN ('baseline', 'open'))
 BEGIN

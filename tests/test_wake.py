@@ -153,7 +153,8 @@ class World:
 
     def landings(self) -> list[sqlite3.Row]:
         return self.rows(
-            "SELECT l.*, s.status, s.attempts, s.unquiet_at, s.done_at, s.reason, s.sweep_name"
+            "SELECT l.*, s.status, s.attempts, s.unquiet_at, s.done_at, s.alerted_on, s.reason,"
+            " s.sweep_name"
             " FROM wake_steps s JOIN source_landings l ON l.id = s.landing_id ORDER BY l.id"
         )
 
@@ -638,6 +639,153 @@ def test_a_done_marker_put_back_unchanged_is_not_new_work(world):
     world.wake("2026-03-05 16:00")
     world.mark(MV, "mv903", "2026-03-05 16:05", text)
     assert world.wake("2026-03-05 16:30").lines == ["nothing to do"]
+
+
+def test_a_failed_landing_whose_marker_is_back_is_done_by_the_next_quiet_wake(world):
+    world.begin()
+    first = world.mark(WA, "2026-03-02", "2026-03-05 10:00").read_text(encoding="utf-8")
+    beats = world.path(WA, "beats.md")
+    text = beats.read_text(encoding="utf-8")
+    beats.unlink()
+    assert world.wake("2026-03-05 10:30").exit_code == 1
+    beats.write_text(text, encoding="utf-8")
+    world.touch(beats, "2026-03-05 10:35")
+    world.mark(WA, "2026-03-02", "2026-03-05 10:50")
+    world.wake("2026-03-05 11:00")
+    assert world.statuses() == [("2026-03-02", "superseded"), ("2026-03-02", "open")]
+    world.mark(WA, "2026-03-02", "2026-03-05 11:05", first)
+    assert world.wake("2026-03-05 11:30").exit_code == 0
+    assert world.statuses() == [("2026-03-02", "done"), ("2026-03-02", "superseded")]
+    assert world.wake("2026-03-05 12:00").lines == ["nothing to do"]
+
+
+@pytest.mark.parametrize("status", ["done", "baseline"])
+def test_a_marker_back_to_a_finished_landing_leaves_nothing_due(world, status):
+    landed = "2026-03-05 15:00" if status == "done" else "2026-02-19 15:00"
+    if status == "done":
+        world.begin()
+    first = world.mark(MV, "mv903", landed).read_text(encoding="utf-8")
+    if status == "baseline":
+        world.begin()
+    world.wake("2026-03-05 15:30")
+    assert world.statuses() == [("mv903", status)]
+    world.sweeps.clear()
+    world.mark(MV, "mv903", "2026-03-05 15:40")
+    world.wake("2026-03-05 15:50")
+    assert world.statuses() == [("mv903", status), ("mv903", "open")]
+    world.mark(MV, "mv903", "2026-03-05 15:55", first)
+    assert world.wake("2026-03-05 16:30").lines == ["nothing to run"]
+    assert world.statuses() == [("mv903", status), ("mv903", "superseded")]
+    assert world.wake("2026-03-05 17:00").lines == ["nothing to do"]
+    assert world.sweeps == []
+
+
+def _superseded_then_done(world: World) -> str:
+    """mv903 with one content superseded and a later one done; returns the first content."""
+    world.begin()
+    first = world.mark(MV, "mv903", "2026-03-05 15:00").read_text(encoding="utf-8")
+    world.wake("2026-03-05 15:10")
+    world.mark(MV, "mv903", "2026-03-05 15:20")
+    world.wake("2026-03-05 15:50")
+    assert world.statuses() == [("mv903", "superseded"), ("mv903", "done")]
+    assert world.wake("2026-03-05 16:20").lines == ["nothing to do"]
+    return first
+
+
+def test_a_returned_marker_is_work_when_nothing_else_is_due(world):
+    first = _superseded_then_done(world)
+    world.mark(MV, "mv903", "2026-03-05 16:25", first)
+    outcome = world.wake("2026-03-05 16:50")
+    assert "mv-analyst mv903: done, same day" in outcome.lines
+    assert world.statuses() == [("mv903", "done"), ("mv903", "done")]
+    assert world.wake("2026-03-05 17:20").lines == ["nothing to do"]
+
+
+def test_the_dry_run_shows_a_returned_marker_as_a_wake_would_take_it(world):
+    first = _superseded_then_done(world)
+    world.mark(MV, "mv903", "2026-03-05 16:25", first)
+    before = world.db.read_bytes()
+
+    def preview(when: str) -> list[str]:
+        world.clock.set(when)
+        with sweep.open_readonly(world.db) as conn:
+            return wake.preview(conn, sources=world.sources, clock=world.clock, zone=NY)
+
+    assert preview("2026-03-05 16:30") == [
+        "would run no sweep",
+        "waits: mv-analyst mv903: waiting until both sources are quiet",
+    ]
+    assert preview("2026-03-05 16:50") == [
+        "would run sweep-2026-03-05, for:",
+        "  mv-analyst mv903",
+    ]
+    assert world.db.read_bytes() == before
+
+
+def test_a_returned_landing_keeps_its_times_attempts_and_alert_date(world):
+    """Its one attempt without quiet stays used, so it waits for quiet, after a restart too."""
+    world.begin()
+    first = world.mark(WA, "2026-03-02", "2026-03-05 10:00").read_text(encoding="utf-8")
+    beats = world.path(WA, "beats.md")
+    text = beats.read_text(encoding="utf-8")
+    beats.unlink()
+    world.edit(MV, "index/themes.md", "2026-03-05 13:25")
+    assert world.wake("2026-03-05 13:30").exit_code == 1
+    kept = ("landed_at", "landed_estimated", "first_seen_at", "attempts", "unquiet_at")
+    kept += ("alerted_on",)
+    original = {key: world.landings()[0][key] for key in kept}
+    assert original["attempts"] == 1 and original["unquiet_at"] is not None
+    assert original["alerted_on"] == "2026-03-05"
+
+    world.mark(WA, "2026-03-02", "2026-03-05 13:40")
+    world.wake("2026-03-05 13:45")
+    assert world.statuses() == [("2026-03-02", "superseded"), ("2026-03-02", "open")]
+    world.mark(WA, "2026-03-02", "2026-03-05 14:10", first)
+    # Each wake is a new connection: only the store says that the attempt was used.
+    for when in ("14:30", "15:00"):
+        world.edit(MV, "index/themes.md", f"2026-03-05 {when}")
+        assert world.wake(f"2026-03-05 {when}").exit_code == 0
+        assert world.statuses() == [("2026-03-02", "open"), ("2026-03-02", "superseded")]
+        assert {key: world.landings()[0][key] for key in kept} == original
+    assert world.sweeps == ["2026-03-05"], "no second attempt without quiet"
+    assert world.shown("2026-03-05 15:01")[0] == (
+        "wake week-ahead: 2026-03-02 waiting, landed 5h 1m ago:"
+        " waiting until both sources are quiet"
+    )
+
+    assert world.wake("2026-03-05 15:30").exit_code == 0, "it failed again on the same date"
+    assert world.statuses()[0] == ("2026-03-02", "failed")
+    beats.write_text(text, encoding="utf-8")
+    world.touch(beats, "2026-03-05 15:35")
+    world.wake("2026-03-05 16:00")
+    assert world.statuses() == [("2026-03-02", "done"), ("2026-03-02", "superseded")]
+    assert world.landings()[0]["attempts"] == 3
+
+
+def test_a_stop_between_superseding_and_opening_again_leaves_both_as_they_were(world, monkeypatch):
+    world.begin()
+    first = world.mark(MV, "mv903", "2026-03-05 15:00").read_text(encoding="utf-8")
+    world.wake("2026-03-05 15:10")
+    world.mark(MV, "mv903", "2026-03-05 15:20")
+    world.wake("2026-03-05 15:30")
+    before = world.statuses()
+    assert before == [("mv903", "superseded"), ("mv903", "open")]
+    world.mark(MV, "mv903", "2026-03-05 15:35", first)
+    real, calls = wake._set_status, []
+
+    def stop_at_the_second(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise Stop
+        real(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wake, "_set_status", stop_at_the_second)
+        with pytest.raises(Stop):
+            world.wake("2026-03-05 15:40")
+    assert world.statuses() == before
+    world.wake("2026-03-05 16:00")
+    assert world.statuses() == [("mv903", "done"), ("mv903", "superseded")]
 
 
 def test_a_landing_whose_marker_is_gone_waits_and_the_daily_run_does_not(world):
@@ -1390,3 +1538,32 @@ def test_the_store_refuses_a_change_of_status_outside_the_grammar(world):
                 )
     finally:
         conn.close()
+
+
+def test_the_store_lets_a_superseded_landing_open_again_and_nothing_else_new(world):
+    world.begin()
+    world.mark(MV, "mv903", "2026-03-05 15:00")
+    world.wake("2026-03-05 15:10")
+    world.mark(MV, "mv903", "2026-03-05 15:20")
+    world.wake("2026-03-05 15:50")
+    assert world.statuses() == [("mv903", "superseded"), ("mv903", "done")]
+    first, second = (row["id"] for row in world.landings())
+    change = "UPDATE wake_steps SET status = ?, reason = 'synthetic', done_at = ? WHERE"
+    conn = store.connect(world.db)
+    try:
+        for landing, status in (
+            (first, "failed"),
+            (first, "done"),
+            (first, "baseline"),
+            (second, "open"),
+            (second, "superseded"),
+        ):
+            done_at = "2026-03-05T16:00:00-05:00" if status == "done" else None
+            with pytest.raises(sqlite3.IntegrityError, match="not allowed"):
+                conn.execute(f"{change} landing_id = ?", (status, done_at, landing))
+        with pytest.raises(sqlite3.IntegrityError, match="not allowed"):
+            conn.execute(f"{change} kind = 'daily'", ("open", None))
+        conn.execute(f"{change} landing_id = ?", ("open", None, first))
+    finally:
+        conn.close()
+    assert world.statuses() == [("mv903", "open"), ("mv903", "done")]
