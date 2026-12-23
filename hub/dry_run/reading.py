@@ -295,6 +295,9 @@ def read_item(item: SourceItem, aliases: Sequence[Alias], ask: AskFn, model: str
         return ItemReading(item, CANNOT_TELL, "no-transcript")
     if podcast and passages.too_deep(item.text):
         return ItemReading(item, NOT_READ, "source-unreadable", detail="bullets nested too deep")
+    if podcast and passages.unknown_markup(item.text, item.transcript):
+        detail = "markup this reading does not know"
+        return ItemReading(item, NOT_READ, "source-unreadable", detail=detail)
     try:
         proposals, dropped = parse_answer(ask(build_prompt(item.text), model))
     except NotRead as exc:

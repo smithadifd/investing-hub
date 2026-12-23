@@ -69,8 +69,8 @@ closed list, is dropped and counted.
 **The passage is wider than the quote.** Code finds the quote in the source and takes the whole
 sentence, bullet or table cell, plus what governs it: every heading above it, the line that introduces
 its list, the bullets it hangs under and those under it, and a cell's column and row heading. A
-line in bold alone counts as a heading. Nothing inside a block quote, a code block, a comment or
-struck-out text can be a passage. Code in backticks is never a passage either: the backticks stay, and
+line in bold alone counts as a heading. Nothing inside a block quote, a code block or struck-out text
+can be a passage. Code in backticks is never a passage either: the backticks stay, and
 a backtick anywhere in the passage refuses it, so a quote copied without them is not found. A paragraph
 that holds one is taken whole, because a code span can run over several sentences. A quote found in
 several places must give one reading in all of them. Bullets nested more than 32 deep make the whole
@@ -81,9 +81,14 @@ passage, but its text still counts for what it governs, so a heading or an intro
 that way refuses what stands under it. A fence mark indented that far outside a list opens no code block
 and ends none.
 
-**What is taken out leaves a mark.** Before a text is judged, struck-out words, a comment inside a line
-and every control character except the line break and the tab are replaced by a mark that refuses the
-passage. A comment alone on its line or lines is dropped. A tab counts as a space.
+**An analysis is read only when it uses markup this code understands.** The whole item is not read,
+before any model call, when it or its transcript holds a comment, or when the analysis holds a code
+block that opens after a list or quote mark or is never closed, a line that begins with an HTML tag, or
+struck-out text that is not closed on its line: each can hide or change what another line says.
+
+**What is taken out leaves a mark.** Before a text is judged, struck-out words and every control
+character except the line break and the tab are replaced by a mark that refuses the passage. A tab
+counts as a space.
 
 **The passage must match one accepted shape.** The sentence that states the level matches it from its
 first word to its last. Code reads instrument, side and number itself, and the model's fields must agree.

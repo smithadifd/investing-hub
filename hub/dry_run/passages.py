@@ -19,7 +19,11 @@ MARK = "\ufffd"
 # Characters that cleaning would lose: every control character but the line break and the tab,
 # the other line separators, and two that Unicode turns into a plain semicolon and a plain K.
 _LOST = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u037e\u212a]")
-_COMMENT = re.compile(r"(^[ \t]*)?<!--.*?(?:-->|\Z)([ \t]*$)?", re.S | re.M)
+# Markup that can hide or change what another line says; see unknown_markup.
+_COMMENT_MARK = "<!--"
+_FENCE_INSIDE = re.compile(r"(?:(?:[-*+]|[0-9]{1,9}[.)])\s+|>\s*)+(?:`{3}|~{3})")
+_HTML_LINE = re.compile(r"<[A-Za-z/!?]")
+_STRUCK_PAIR = re.compile(r"~~.*?~~")
 _STRUCK = re.compile(r"~~.*?(?:~~|\Z)", re.S)
 _LINK = re.compile(r"\[([^\[\]]*)\]\([^()\s]*\)")
 _EMPHASIS = (
@@ -59,19 +63,9 @@ def clean(text: str) -> str:
 
 
 def _lines(text: str) -> list[str]:
-    """The lines, with a mark for each lost character and each comment inside a line.
-
-    A comment alone on its line or lines leaves an empty one.
-    """
-
-    def without(comment: re.Match[str]) -> str:
-        before, after = comment.groups()
-        if before is not None and after is not None:
-            return " "
-        return f"{before or ''}{MARK}{after or ''}"
-
-    text = _LOST.sub(MARK, text.replace("\r\n", "\n").replace("\r", "\n"))
-    return _COMMENT.sub(without, text).splitlines()
+    """The lines, with a mark for each lost character."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _LOST.sub(MARK, text).splitlines()
 
 
 def _kept(line: str, start: int, end: int, code: bool) -> str:
@@ -134,7 +128,7 @@ class Unit:
 
 @dataclass
 class _Block:
-    kind: str  # heading, paragraph, item, cell, break
+    kind: str  # heading, paragraph, item, cell, break, unknown
     parts: list[str]
     level: int = 0
     parent: _Block | None = None
@@ -162,6 +156,7 @@ def _blocks(text: str) -> list[_Block]:
     items: list[_Block] = []  # the open bullets, outermost first; ``level`` is the indent
     columns: list[str] | None = None
     fence = ""  # the marks that opened the code block we are in
+    opened = 0  # and how far they are indented
     quoted = blank = code = listed = False
     for raw in _lines(text):
         line = raw.expandtabs(4)
@@ -179,15 +174,24 @@ def _blocks(text: str) -> list[_Block]:
         if not far and MARK not in line[:indent]:
             marks = _FENCE.fullmatch(line[indent:].strip())
         if fence:
+            # A line further out ends the list, and the code block in it was never closed.
+            if listed and line.strip() and indent < opened:
+                out.append(_Block("unknown", []))
             # Only the same mark, at least as long and alone on its line, ends a code block.
             if marks and marks.group(1).startswith(fence) and not marks.group(2).strip():
                 fence = ""
             continue
         # Backticks with more backticks on the line are code within a line, not a block.
         if marks and not (marks.group(1)[0] == "`" and "`" in marks.group(2)):
-            fence = marks.group(1)
+            fence, opened = marks.group(1), indent
             paragraph, items, columns, quoted, code = None, [], None, False, False
             continue
+        if (
+            _FENCE_INSIDE.match(stripped)
+            or _HTML_LINE.match(stripped)
+            or "~~" in _STRUCK_PAIR.sub("", line)
+        ):
+            out.append(_Block("unknown", []))
         if not line.strip():
             paragraph, columns, quoted, blank = None, None, False, True
             continue
@@ -255,6 +259,8 @@ def _blocks(text: str) -> list[_Block]:
         else:
             paragraph = _Block("paragraph", [said], code=code)
             out.append(paragraph)
+    if fence:
+        out.append(_Block("unknown", []))
     return out
 
 
@@ -270,12 +276,26 @@ def too_deep(text: str) -> bool:
     return any(block.depth > rules.MAX_BULLET_DEPTH for block in _blocks(text))
 
 
+def unknown_markup(text: str, transcript: str) -> bool:
+    """Whether an analysis uses markup that can hide or change what another line says.
+
+    A comment anywhere, in the transcript too; a fence mark after a list or quote mark, or a
+    code block that is never closed; a line that begins with a tag; struck-out text that is
+    not closed on its line. The block walk finds the last three, as it knows what is code.
+    """
+    if _COMMENT_MARK in text or _COMMENT_MARK in transcript:
+        return True
+    return any(block.kind == "unknown" for block in _blocks(text))
+
+
 def markdown_units(text: str) -> list[Unit]:
     """Every paragraph, bullet and table cell of a Markdown text, each with what governs it."""
     units: list[Unit] = []
     headings: list[tuple[int, str]] = []
     intro: str | None = None  # the paragraph before a list or table, in the same section
     for block in _blocks(text):
+        if block.kind == "unknown":  # such an item is not read at all
+            continue
         if block.kind == "break":
             intro = None
             continue

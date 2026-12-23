@@ -275,7 +275,8 @@ def test_a_broken_up_word_refuses_in_the_sentence(inside, reason):
     assert (statement.reading, statement.reason) == (None, reason)
 
 
-@pytest.mark.parametrize(("inside", "reason"), BROKEN_UP)
+# A comment in an analysis makes the whole item not read; see the last section.
+@pytest.mark.parametrize(("inside", "reason"), [p for p in BROKEN_UP if p.id != "html-comment"])
 def test_a_broken_up_word_refuses_in_a_heading(inside, reason):
     text = f"## Levels un{inside}less it falls\n\nBuy XYZ below 40."
     statement = written(text, "Buy XYZ below 40.")
@@ -350,7 +351,6 @@ def test_the_joined_reading_is_linear_in_the_text():
         ("## Is it time?\n\nBuy XYZ below 40.", "question"),
         ("> Some words. Buy XYZ below 40.", "quote-not-found"),
         ("~~Some words. Buy XYZ below 40. More.~~", "quote-not-found"),
-        ("<!-- Buy XYZ below 40. -->\n\nWords.", "quote-not-found"),
         ("```\nBuy XYZ below 40.\n```", "quote-not-found"),
         ("Buy XYZ below 40.\n\n## Not these\n\nBuy XYZ below 40.", "quote-in-several-places"),
     ],
@@ -765,7 +765,7 @@ def test_every_other_ascii_character_is_odd():
 # --- What cleaning takes out leaves a mark ---
 
 
-@pytest.mark.parametrize("lost", ["\x0b", "\x0c", "\x1c", "\x85", "~~x~~", "<!-- x -->"])
+@pytest.mark.parametrize("lost", ["\x0b", "\x0c", "\x1c", "\x85", "~~x~~"])
 def test_what_is_taken_out_of_a_sentence_refuses_it(lost):
     cell = read(f"Buy XYZ below 40{lost}.", "Buy XYZ below 40")
     assert (cell.reading, cell.reason) == (None, "odd-character")
@@ -779,7 +779,7 @@ def test_what_is_taken_out_of_a_sentence_refuses_it(lost):
         assert (statement.reading, statement.reason) == (None, "odd-character"), text
 
 
-@pytest.mark.parametrize("lost", ["\x0b", "\x0c", "\x1c", "<!-- x -->"])
+@pytest.mark.parametrize("lost", ["\x0b", "\x0c", "\x1c"])
 @pytest.mark.parametrize(
     "above", ["{}## Fine", "## Fine{}", "**Fine**{}", "Fine\n---{}", "Fine:{}", "- Fine{}\n  - So"]
 )
@@ -790,16 +790,8 @@ def test_what_is_taken_out_of_a_governing_line_keeps_it_governing(above, lost):
     assert (statement.reading, statement.reason) == (None, "odd-character")
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "<!-- x -->\nBuy XYZ below 40.",
-        "## Fine\n\n  <!-- x\n\ny -->\n\nBuy XYZ below 40.",
-        "Buy XYZ\tbelow 40.\r\n\r\nFine.",
-    ],
-)
-def test_a_comment_on_its_own_lines_and_a_tab_leave_no_mark(text):
-    statement = written(text, "Buy XYZ below 40.")
+def test_a_tab_and_a_line_break_leave_no_mark():
+    statement = written("Buy XYZ\tbelow 40.\r\n\r\nFine.", "Buy XYZ below 40.")
     assert (statement.reason, statement.reading.price) == (None, Decimal(40))
 
 
