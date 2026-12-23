@@ -1071,6 +1071,7 @@ def test_every_landing_from_an_off_period_is_done_oldest_first(world):
     world.mark(WA, "2026-03-09", "2026-03-06 16:20")
     world.mark(MV, "mv903", "2026-03-05 15:00")
     world.wake("2026-03-08 00:30")
+    assert [status for _, status in world.statuses()] == ["done"] * 3, "none left out"
     done = sorted(world.landings(), key=lambda r: datetime.fromisoformat(r["done_at"]))
     assert [r["item"] for r in done] == ["mv903", "2026-03-09", "mv904"]
     assert world.words() == {"mv903": "late", "2026-03-09": "late", "mv904": "next day"}
