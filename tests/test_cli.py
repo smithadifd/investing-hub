@@ -41,6 +41,7 @@ SURFACE_COMMANDS = [
     "letter midweek",
     "session-open",
     "sweep",
+    "wake",
 ]
 
 

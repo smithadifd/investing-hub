@@ -390,7 +390,8 @@ directly it would have changed the session that raised it.
   2. *Interpretation* (what a producer analysis means for a thesis) is drafted as a proposed revision or a brief and settled in a session.
   3. *Anything that sets a level or a size* (rungs, ladders, earmarks) is always proposed, never applied silently.
   IC writes are direct (settled 2026-10-06) under flow C's confirmation policy.
-- **Sweep cadence.** Pre-market daily plus post-close? Event-driven when a digest lands?
+- **Sweep cadence (settled 2026-12-22).** On each landing of a week-ahead or mv-analyst analysis,
+  and once a day: `hub wake`, run often by a scheduler, decides when the sweep is due.
 - **Where IC serves contract docs from:** an API endpoint, or raw files at the deployed commit.
 - **Retention** for findings and asks.
 - **Incubating items I1–I10** each carry their own sharpen questions (see above). I1 and I2 share
