@@ -1,5 +1,8 @@
 # Design: the daily read
 
+What `hub read write` and `hub read send` do is in `docs/read-and-send.md`; this page is their
+design.
+
 One short page a day at most, `out/reads/<date>.md`, that says what changed against a view the
 reader holds. A page that only repeats a producer's artifact or a price alert does not ship: the
 read earns attention by tying a change to a thesis view. Everything that decides what goes on the
