@@ -109,7 +109,9 @@ class World:
 
     # --- runs ---
 
-    def wake(self, when: str, *, before_sweep=None, after_sweep=None, sources=None) -> wake.Outcome:
+    def wake(
+        self, when: str, *, before_sweep=None, after_sweep=None, sources=None, digest=None
+    ) -> wake.Outcome:
         self.clock.set(when)
 
         def run_sweep(*, on, now):
@@ -131,6 +133,7 @@ class World:
                 sweep=run_sweep,
                 clock=self.clock,
                 zone=NY,
+                digest=digest,
             )
         finally:
             conn.close()

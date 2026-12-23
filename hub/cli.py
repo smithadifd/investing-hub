@@ -13,6 +13,7 @@ from pathlib import Path
 
 from hub import (
     custodian,
+    digest,
     ic,
     ic_cli,
     ic_visibility,
@@ -1291,13 +1292,31 @@ def _wake_args(parser: argparse.ArgumentParser) -> None:
     _producer_root_args(parser)
 
 
+def _change_digest(name: str) -> digest.Digest | None:
+    """The change digest when ``digest.mode`` is ``preview``; None when it is off or missing."""
+    if digest.resolve_mode(ic.CONFIG_FILE) == digest.OFF:
+        return None
+    settings, warnings = read.resolve_settings(ic.CONFIG_FILE)
+    for warning in warnings:
+        print(f"hub {name}: WARN config: {warning}", file=sys.stderr)
+    return digest.Digest(
+        read_pack=lambda: ic.read_cached_pack(ic.PACK_DIR), noise_count=settings.alert_noise_count
+    )
+
+
 def cmd_wake(args: argparse.Namespace) -> int:
     """Run the hub's steps on each analysis that has landed since the last wake.
 
     Exit 1 at the first failure of each landing, daily run or marker folder on a local date, and
-    0 for its repeats that day. No model, no network, no token (``hub/wake.py``).
+    0 for its repeats that day. No model, no network, no token (``hub/wake.py``). With
+    ``digest.mode: preview`` it also decides the change digest once a day and writes the preview
+    to ``out/digest/<date>.md``; nothing is sent (``hub/digest.py``).
     """
     name = "wake"
+    try:
+        change_digest = _change_digest(name)
+    except digest.DigestError as exc:
+        return _fail(name, exc)
     if not args.db.is_file():
         return _fail(name, f"database not found: {args.db} (run `hub db init`)")
     roots = dict(mv_analyst_root=args.mv_analyst_root, week_ahead_root=args.week_ahead_root)
@@ -1311,14 +1330,22 @@ def cmd_wake(args: argparse.Namespace) -> int:
     try:
         if args.dry_run:
             with sweep.open_readonly(args.db) as conn:
-                lines = wake.preview(conn, sources=sources, clock=wake.utc_now)
+                lines = wake.preview(
+                    conn, sources=sources, clock=wake.utc_now, digest=change_digest
+                )
             print("\n".join(["dry run: nothing was written", *lines]))
             return 0
         with wake.run_lock(wake.lock_path()) as lock:
             wake.write_run_time(lock, wake.utc_now())
             conn = store.connect(args.db)
             try:
-                outcome = wake.run_wake(conn, sources=sources, sweep=run_sweep, clock=wake.utc_now)
+                outcome = wake.run_wake(
+                    conn,
+                    sources=sources,
+                    sweep=run_sweep,
+                    clock=wake.utc_now,
+                    digest=change_digest,
+                )
             finally:
                 conn.close()
     except wake.LockHeld:

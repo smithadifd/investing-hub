@@ -14,6 +14,12 @@ ic:
 # pack_pull:
 #   history_days: 60
 
+# Optional. The change digest (docs/change-digest.md), made by hub wake: `off` (the default) or
+# `preview`, which writes at most one page a day to out/digest/ and sends nothing. Any other
+# value stops the wake before it does anything.
+# digest:
+#   mode: preview
+
 # Optional. hub read write: the days ahead an event for a held symbol counts (0 to 365; the pack
 # lists fourteen), and how many firings of one alert in seven days make it noisy (at least 2).
 # hub read send: the sender it runs with --file <path> (HUB_READ_SEND_CMD overrides it; the

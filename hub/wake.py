@@ -32,6 +32,11 @@ Order of a run, and what a stop leaves behind:
 4. the results, one row and one transaction at a time, oldest landing first. A stop leaves the
    remaining rows due.
 
+With ``digest.mode: preview`` the change digest (``hub/digest.py``) joins in twice: it compares
+what the sweep read with its own baseline between 3 and 4, and at the end of every wake it makes
+the decision of a date whose daily run is done. With the mode off no digest is handed in and
+nothing here differs.
+
 Concurrent writers: ``hub wake`` and ``hub sweep`` exclude each other with :func:`run_lock`. The
 sources can write at any time; their files are compared before and after the sweep.
 
@@ -57,6 +62,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from datetime import date as _date
 from datetime import time as _clock_time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from hub import session_open, store
 from hub.producers.common import (
@@ -67,6 +73,9 @@ from hub.producers.common import (
     STATUS_OK,
     WEEK_AHEAD,
 )
+
+if TYPE_CHECKING:
+    from hub.digest import Digest
 
 # The schema version that carries the wake's tables (migration 0015).
 WAKE_SCHEMA_VERSION = 15
@@ -705,21 +714,71 @@ def run_wake(
     clock: Callable[[], datetime] = utc_now,
     zone: tzinfo | None = None,
     rules: Rules = DEFAULT_RULES,
+    digest: Digest | None = None,
 ) -> Outcome:
     """One wake. The caller holds the lock.
 
     ``sweep(on=<local date>, now=<instant>)`` runs the sweep, files included, on its own
     connection and returns the ``hub.sweep.Sweep``; any exception is a failed attempt.
+    ``digest`` is None unless the change digest is on.
     """
     store.require_schema(conn, WAKE_SCHEMA_VERSION, "wake")
+    if digest is not None:
+        digest.require_schema(conn)
     start = clock()
     today = local_date(start, zone)
     scans = _scan_all(sources)
     # Read after the scan: a file written since `start` must count as just changed, not as later
     # than now.
     now = clock()
-    if not _has_work(conn, scans, start, zone, rules):
-        return Outcome(0, ["nothing to do"])
+    if _has_work(conn, scans, start, zone, rules):
+        outcome = _run_steps(conn, sources, scans, sweep, start, now, clock, zone, rules, digest)
+    else:
+        outcome = Outcome(0, ["nothing to do"])
+    if digest is None:
+        return outcome
+    said = digest.finish(
+        conn, on=today, daily_done=_daily_done(conn, today), now=clock(), zone=zone
+    )
+    if not said.lines and not said.problems:
+        return outcome
+    lines = [] if outcome.lines == ["nothing to do"] else outcome.lines
+    return Outcome(
+        max(outcome.exit_code, int(said.alert)),
+        [*lines, *said.lines],
+        [*outcome.problems, *said.problems],
+    )
+
+
+def _daily_done(conn: sqlite3.Connection, today: _date) -> bool:
+    daily = _todays_daily(conn, today)
+    return daily is not None and daily["status"] == "done"
+
+
+def _landing_words(plan: _Plan, now: datetime, zone: tzinfo | None, rules: Rules) -> dict[str, str]:
+    """How timely each source's landing is, where it is known: one landing, with a stated time."""
+    words = {}
+    for name in {row["source"] for row in plan.landings}:
+        rows = [row for row in plan.landings if row["source"] == name]
+        if len(rows) == 1 and not rows[0]["landed_estimated"]:
+            words[name] = timeliness(_instant(rows[0]["landed_at"]), now, zone, rules)
+    return words
+
+
+def _run_steps(
+    conn: sqlite3.Connection,
+    sources: Sequence[Source],
+    scans: dict[str, Scan],
+    sweep: Callable[..., object],
+    start: datetime,
+    now: datetime,
+    clock: Callable[[], datetime],
+    zone: tzinfo | None,
+    rules: Rules,
+    digest: Digest | None,
+) -> Outcome:
+    """Store what the scan shows, then run the sweep when something is due."""
+    today = local_date(start, zone)
     alert, problems = _intake(conn, scans, start, now, zone, rules)
     plan = _plan(conn, scans, start, now, zone, rules)
     lines = [f"waits: {text}" for text in plan.waiting]
@@ -751,6 +810,19 @@ def run_wake(
     if sweep_name is not None:
         quiet_note = "" if plan.quiet else ", without waiting for quiet"
         lines.append(f"ran {sweep_name} for {len(plan.rows)} due item(s){quiet_note}")
+    if digest is not None and result is not None:
+        moment = clock()
+        said = digest.take_in(
+            conn,
+            result,
+            whole=[name for name in scans if name not in trouble],
+            landed=_landing_words(plan, moment, zone, rules),
+            now=moment,
+            zone=zone,
+        )
+        lines += said.lines
+        problems += said.problems
+        alert |= said.alert
 
     for row in plan.rows:
         if row["kind"] == DAILY:
@@ -788,14 +860,21 @@ def preview(
     clock: Callable[[], datetime] = utc_now,
     zone: tzinfo | None = None,
     rules: Rules = DEFAULT_RULES,
+    digest: Digest | None = None,
 ) -> list[str]:
     """What a wake would do now. The same rules, applied to a private copy of the store."""
     store.require_schema(conn, WAKE_SCHEMA_VERSION, "wake")
+    owed = []
+    if digest is not None:
+        digest.require_schema(conn)
     start = clock()
     scans = _scan_all(sources)
     now = clock()
+    if digest is not None:
+        today = local_date(start, zone)
+        owed = digest.owed(conn, today, _daily_done(conn, today))
     if not _has_work(conn, scans, start, zone, rules):
-        return ["nothing to do"]
+        return owed or ["nothing to do"]
     with tempfile.TemporaryDirectory(prefix="hub-wake-") as scratch:
         copy = sqlite3.connect(Path(scratch) / "hub.db", isolation_level=None)
         try:
@@ -818,7 +897,7 @@ def preview(
         lines += [f"  {_label(row)}" for row in plan.rows]
     else:
         lines.append("would run no sweep")
-    return lines + [f"waits: {text}" for text in plan.waiting]
+    return lines + [f"waits: {text}" for text in plan.waiting] + owed
 
 
 # --- what session-open shows ------------------------------------------------------------------
