@@ -22,7 +22,7 @@ _LOST = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u037e\u212a
 # Markup that can hide or change what another line says; see unknown_markup.
 _COMMENT_MARK = "<!--"
 _FENCE_INSIDE = re.compile(r"(?:(?:[-*+]|[0-9]{1,9}[.)])\s+|>\s*)+(?:`{3}|~{3})")
-_HTML_LINE = re.compile(r"<[A-Za-z/!?]")
+_HTML_TAG = re.compile(r"<(?!br ?/?>)[A-Za-z/!?]", re.I)
 _STRUCK_PAIR = re.compile(r"~~.*?~~")
 _STRUCK = re.compile(r"~~.*?(?:~~|\Z)", re.S)
 _LINK = re.compile(r"\[([^\[\]]*)\]\([^()\s]*\)")
@@ -188,7 +188,7 @@ def _blocks(text: str) -> list[_Block]:
             continue
         if (
             _FENCE_INSIDE.match(stripped)
-            or _HTML_LINE.match(stripped)
+            or _HTML_TAG.search(line)
             or "~~" in _STRUCK_PAIR.sub("", line)
         ):
             out.append(_Block("unknown", []))
@@ -280,8 +280,8 @@ def unknown_markup(text: str, transcript: str) -> bool:
     """Whether an analysis uses markup that can hide or change what another line says.
 
     A comment anywhere, in the transcript too; a fence mark after a list or quote mark, or a
-    code block that is never closed; a line that begins with a tag; struck-out text that is
-    not closed on its line. The block walk finds the last three, as it knows what is code.
+    code block that is never closed; an HTML tag other than a line break; struck-out text that
+    is not closed on its line. The block walk finds the last three, as it knows what is code.
     """
     if _COMMENT_MARK in text or _COMMENT_MARK in transcript:
         return True

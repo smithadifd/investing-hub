@@ -1049,9 +1049,25 @@ def test_a_code_block_that_is_never_closed_makes_the_item_not_read(text):
     check_not_read(*analysed(text))
 
 
-@pytest.mark.parametrize("line", ["<p>", "</p>", "<!DOCTYPE html>", "<?x ?>", "    <p>"])
-def test_a_line_that_begins_with_a_tag_makes_the_item_not_read(line):
+@pytest.mark.parametrize(
+    "line",
+    [
+        "<p>",
+        "</p>",
+        "<!DOCTYPE html>",
+        "<?x ?>",
+        "    <p>",
+        "- <details>",
+        "So <b>far</b>.",
+        "<brx>",
+    ],
+)
+def test_a_tag_other_than_a_line_break_makes_the_item_not_read(line):
     check_not_read(*analysed(f"Buy XYZ at 40.\n\n{line}"))
+
+
+def test_a_tag_over_several_paragraphs_makes_the_item_not_read():
+    check_not_read(*analysed("So far <s>\n\nBuy XYZ at 40.\n\nWe thought </s>"))
 
 
 @pytest.mark.parametrize("line", ["We ~~thought", "~~So~~ far ~~and", "| a | ~~b |", "So ~~~"])
@@ -1065,7 +1081,7 @@ def test_struck_out_text_left_open_on_its_line_makes_the_item_not_read(line):
         "```\n<b>\n~~\n- ~~~\n```",
         "~~~ text\n<b>\n~~~",
         "- Fine\n  ```\n  <b>\n\n    a\n  ```",
-        "Fine <b>so</b> far.",
+        "Fine<br>so <BR/> far <br />",
         "Fine ~~so~~ far &amp; 3 < 4.",
         "< 4 and <3",
     ],

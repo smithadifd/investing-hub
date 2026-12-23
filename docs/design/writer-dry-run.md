@@ -83,7 +83,7 @@ and ends none.
 
 **An analysis is read only when it uses markup this code understands.** The whole item is not read,
 before any model call, when it or its transcript holds a comment, or when the analysis holds a code
-block that opens after a list or quote mark or is never closed, a line that begins with an HTML tag, or
+block that opens after a list or quote mark or is never closed, an HTML tag other than `<br>`, or
 struck-out text that is not closed on its line: each can hide or change what another line says.
 
 **What is taken out leaves a mark.** Before a text is judged, struck-out words and every control
