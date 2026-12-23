@@ -16,7 +16,7 @@ network call and no model. Code: `hub/digest.py`, called by `hub wake`; tables: 
 - `preview`: at most one page a day in `out/digest/<date>.md`, and no email. The wake needs
   migration 0016 and refuses without it, naming `hub db migrate`.
 - Any other value stops the wake with one line before it does anything. A `config.yaml` that
-  cannot be read gives no mode, which is `off`.
+  cannot be read or parsed, for whatever reason, gives no mode, which is `off`.
 
 ## A line
 
@@ -48,10 +48,25 @@ new lines and the new baseline in one transaction:
 - a thing that is absent or cannot be measured now keeps its last known state in the baseline;
 - the first intake of a source, and the first sighting of a theme or an alert, make no line;
 - when a thesis document cannot be read, nothing is compared, because a change could belong to a
-  view of that document.
+  view of that document. Each sweep then says so in one line on stderr, with counts and no names,
+  and the exit code stays as it is. This lasts as long as the document cannot be read, and a
+  firing older than the pack's seven days can be lost meanwhile.
 
 The app's pack is a source of its own. It is taken in when the sweep found it fresh, when it is
 still the pack that the sweep read, and when it is newer than the one in the baseline.
+
+The pack can show a firing in three ways: in its list of firings, by the alert's own time of the
+last firing, and by the alert's state. One firing makes one line, whichever way shows it first:
+
+- times are compared as instants, so another way of writing the same time is no change;
+- the app stores the listed time and the alert's own time one after the other, so they can differ.
+  A time from the list and one from the alert at most five minutes apart are one firing;
+- the state makes a line only when the pack gives no time for the firing. The newest firing up to
+  that pack that gets a time later is the one already told;
+- a missing or unreadable time, or one ahead of the pack, is unknown. It is no change and leaves
+  the known one as it is. An alert with no time known before fired only when its first one is
+  later than the last pack, or when its state moved to fired as well;
+- a changed definition of an alert is a new baseline for its state and its own time.
 
 ## The three parts
 
@@ -80,8 +95,9 @@ because a quiet week hides it.
 
 ## The decision
 
-The wake makes one decision for each local date, when that date's daily run is done. The first
-rule that fits decides:
+The wake makes one decision for each local date, when that date's daily run is done. The date is
+the one at the end of the wake, so a wake that runs over midnight makes no decision for the date it
+started on, and its lines wait for the next one. The first rule that fits decides:
 
 1. Nothing waits and no failed email is open: no email.
 2. Three emails in the last 168 hours, sent or perhaps sent: no email, everything waits.
@@ -123,6 +139,9 @@ amount or an account label would show it.
 
 - A source that stands still half-written for longer than the wake's quiet time counts as read
   whole. Such a state can become the baseline, and a line can come from it.
-- The pack lists at most twenty firings over seven days, so an older or crowded-out firing is
-  known only by the alert's state, or not at all.
+- The pack lists at most twenty firings over seven days. A firing outside that list is known by
+  the alert's own time, which is that of its last one only. So when an alert fires several times
+  between two intakes, an earlier one that the list does not show is missed.
+- Two firings of one alert less than five minutes apart can count as one when the list shows only
+  one of them.
 - More waiting lines than fit go out at the next decision, which can be the day after a Friday.

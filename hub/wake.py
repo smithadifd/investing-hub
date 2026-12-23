@@ -34,8 +34,8 @@ Order of a run, and what a stop leaves behind:
 
 With ``digest.mode: preview`` the change digest (``hub/digest.py``) joins in twice: it compares
 what the sweep read with its own baseline between 3 and 4, and at the end of every wake it makes
-the decision of a date whose daily run is done. With the mode off no digest is handed in and
-nothing here differs.
+the decision of the date it is then, when that date's daily run is done. With the mode off no
+digest is handed in and nothing here differs.
 
 Concurrent writers: ``hub wake`` and ``hub sweep`` exclude each other with :func:`run_lock`. The
 sources can write at any time; their files are compared before and after the sweep.
@@ -726,7 +726,6 @@ def run_wake(
     if digest is not None:
         digest.require_schema(conn)
     start = clock()
-    today = local_date(start, zone)
     scans = _scan_all(sources)
     # Read after the scan: a file written since `start` must count as just changed, not as later
     # than now.
@@ -737,9 +736,11 @@ def run_wake(
         outcome = Outcome(0, ["nothing to do"])
     if digest is None:
         return outcome
-    said = digest.finish(
-        conn, on=today, daily_done=_daily_done(conn, today), now=clock(), zone=zone
-    )
+    # The decision belongs to the date on which it is made. A wake that crossed midnight makes none
+    # for the date it started on: that date's lines wait for the next daily run.
+    end = clock()
+    today = local_date(end, zone)
+    said = digest.finish(conn, on=today, daily_done=_daily_done(conn, today), now=end, zone=zone)
     if not said.lines and not said.problems:
         return outcome
     lines = [] if outcome.lines == ["nothing to do"] else outcome.lines

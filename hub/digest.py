@@ -20,9 +20,9 @@ The baseline keeps the last known state of each thing. A theme, an alert or a va
 does not show or cannot measure now keeps its earlier state there, so a later change is still
 compared with what was last known. A first sighting is a baseline and makes no line.
 
-Fields read from the pack: the alerts' name, id, symbol, definition and state, the firings' name,
-symbol and time, and the signal of each playbook trigger. Positions, quantities, values, accounts
-and notes are never read.
+Fields read from the pack: the alerts' name, id, symbol, definition, state and time of the last
+firing, the firings' name, symbol and time, and the signal of each playbook trigger. Positions,
+quantities, values, accounts and notes are never read.
 
 Parts 1 and 2 have no live source yet. :func:`take_writes` and :func:`take_suggestions` hold their
 rules and nothing calls them with real rows.
@@ -82,6 +82,11 @@ _SAYS = {
 # The sources of the baseline, beside the producers' own names.
 PACK, SUGGESTIONS = "pack", "suggestions"
 APPROACHING, FIRED = "approaching", "triggered_recently"
+# The pack gives a firing's time twice, in its list and at the alert. The app takes the two one
+# after the other, so times of one alert from the two places this close are the same firing.
+ONE_FIRING = timedelta(minutes=5)
+# Longer than the pack's list reaches back: a firing seen before is known when it is seen again.
+KEEP_FIRINGS = timedelta(days=14)
 UNWATCHED_SIGNALS = ("unwatched", "disarmed")
 
 PREVIEW_NOTE = (
@@ -98,11 +103,13 @@ def resolve_mode(config_path: Path) -> str:
     """``digest.mode`` in config.yaml: ``off`` (also when missing) or ``preview``.
 
     Any other value raises :class:`DigestError`. YAML reads a bare ``off`` as false, so false is
-    ``off``. A file that cannot be read or decoded gives no mode, which is ``off``.
+    ``off``. A file that cannot be read or parsed gives no mode, which is ``off``.
     """
     try:
         data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+    except Exception:
+        # Not only YAMLError: the reader raises ValueError, KeyError, IndexError or AttributeError
+        # for a value its tag or shape does not fit, and RecursionError for deep nesting.
         return OFF
     section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
     if section is None:
@@ -308,18 +315,47 @@ def _alerts(pack: dict, generated: datetime) -> dict[str, tuple[observations.Obs
     return {key: rows[0] for key, rows in found.items() if len(rows) == 1}
 
 
+def _time(value: object) -> datetime | None:
+    """A time as an instant; None when it is missing or unreadable, also when out of range."""
+    try:
+        return observations.parse_time(value)
+    except OverflowError:
+        return None
+
+
+def _who(name: object, symbol: object) -> list[str] | None:
+    """The alert a firing belongs to: its name and symbol, or None when one is missing."""
+    if not all(isinstance(v, str) and v.strip() for v in (name, symbol)):
+        return None
+    return [name.strip(), symbol.strip().upper()]
+
+
 def _firings(pack: dict) -> list[list[str]]:
-    """Each firing the pack lists as alert name, symbol and time, without repeats, oldest first."""
-    found = set()
+    """Each firing the pack lists as alert name, symbol and time, without repeats."""
+    found = []
     for row in pack.get("recent_triggers") or ():
         if not isinstance(row, dict):
             continue
-        name, symbol = row.get("alert_name"), row.get("symbol")
-        fired = observations.parse_time(row.get("triggered_at"))
-        if fired is None or not all(isinstance(v, str) and v.strip() for v in (name, symbol)):
-            continue
-        found.add((_stamp(fired), name.strip(), symbol.strip().upper()))
-    return [[name, symbol, fired] for fired, name, symbol in sorted(found)]
+        who, fired = _who(row.get("alert_name"), row.get("symbol")), _time(row.get("triggered_at"))
+        if who is not None and fired is not None and [*who, _stamp(fired)] not in found:
+            found.append([*who, _stamp(fired)])
+    return found
+
+
+def _own_time(row: dict, generated: datetime) -> str | None:
+    """The time of the alert's last firing; one ahead of the pack is not trusted."""
+    fired = _time(row.get("last_triggered_at"))
+    if fired is None or fired - generated > observations.CLOCK_SKEW:
+        return None
+    return _stamp(fired)
+
+
+def _same_firing(firing: list[str], others: Iterable[list[str]]) -> bool:
+    """Whether one of ``others``, times from the pack's other place, is this firing."""
+    return any(
+        firing[:2] == other[:2] and abs(_instant(firing[2]) - _instant(other[2])) <= ONE_FIRING
+        for other in others
+    )
 
 
 def _upkeep(pack: dict, noise_count: int) -> dict:
@@ -337,76 +373,127 @@ def _upkeep(pack: dict, noise_count: int) -> dict:
     }
 
 
-def _pack_state(
-    pack: dict, alerts: dict, firings: list[list[str]], before: dict, noise_count: int
-) -> dict:
-    """The new baseline: the pack's alerts over the earlier ones, its firings and the counts."""
-    known = dict(before.get("alerts") or {})
-    for key, (seen, _) in alerts.items():
-        state = None if seen.state is None else json.loads(seen.state)
-        old = known.get(key)
-        if state is None and old is not None and old["definition"] == seen.definition:
-            state = old["state"]  # not measured now: the last known state stays
-        known[key] = {"definition": seen.definition, "state": state}
-    return {
-        "generated_at": _stamp(observations.pack_generation(pack)),
-        "alerts": known,
-        "firings": firings,
+def _compare_pack(
+    pack: dict, alerts: dict, before: dict, noise_count: int
+) -> tuple[dict, list[list[str]], list[str]]:
+    """The new baseline, the new firings, and the keys of the alerts whose state is news itself.
+
+    A firing is seen in the pack's list, by the alert's own time, or by a move to
+    ``triggered_recently``. However it is seen first, it is news once:
+
+    - a listed firing is new when neither the list nor the alert's own time has shown it before;
+    - an own time is new when it is later than the one known before. With none known before it must
+      be later than the last pack, or come with a move to ``triggered_recently``;
+    - the state is news only when the pack gives no time for the firing. ``untimed`` keeps the time
+      of that pack, and the newest firing up to it that gets a time later is the one already told.
+
+    A missing time leaves the known one as it is. A first sighting and a changed definition are a
+    baseline for the own time and the state.
+    """
+    generated = observations.pack_generation(pack)
+    listed = _firings(pack)
+    known, own_times = before.get("firings", []), before.get("own_times", [])
+    fired = [f for f in listed if f not in known and not _same_firing(f, own_times)]
+    entries, own_now, moves = dict(before.get("alerts", {})), [], []
+    for key, (seen, row) in sorted(alerts.items()):
+        who = _who(row.get("name"), row.get("symbol"))
+        if who is None:
+            continue
+        old = entries.get(key) or {"definition": None, "state": None, "own": None, "untimed": None}
+        same = old["definition"] == seen.definition
+        measured = None if seen.state is None else json.loads(seen.state)
+        # Not measured now: the last known state stays.
+        state = old["state"] if measured is None and same else measured
+        moved = same and old["state"] is not None and state != old["state"]
+        own, untimed = _own_time(row, generated), old["untimed"]
+        if own is not None:
+            own_now.append([*who, own])
+            if old["own"] is not None:
+                later = own > old["own"]
+            else:
+                later = same and (
+                    own > before["generated_at"]
+                    or untimed is not None
+                    or (moved and state == FIRED)
+                )
+            if same and later and not _same_firing(own_now[-1], [*listed, *known]):
+                fired.append(own_now[-1])
+        if untimed is not None:
+            told = [f for f in fired if f[:2] == who and f[2] <= untimed]
+            if told:
+                fired.remove(max(told))
+                untimed = None
+        if state == FIRED and not (same and old["state"] == FIRED):
+            if own is None and not any(f[:2] == who for f in listed):
+                untimed = _stamp(generated)
+                if moved:
+                    moves.append(key)
+        elif moved and state == APPROACHING:
+            moves.append(key)
+        if measured is None and any(f[:2] == who for f in fired):
+            state = FIRED  # told by its time, so the state it leads to is no news
+        entries[key] = {
+            "definition": seen.definition,
+            "state": state,
+            "own": max(filter(None, (own, old["own"])), default=None),
+            "untimed": untimed,
+        }
+    oldest = _stamp(generated - KEEP_FIRINGS)
+
+    def keep(*firings: list[str]) -> list[list[str]]:
+        return [list(f) for f in sorted({tuple(f) for f in firings}) if f[2] >= oldest]
+
+    state = {
+        "generated_at": _stamp(generated),
+        "alerts": entries,
+        "firings": keep(*known, *listed),
+        "own_times": keep(*own_times, *own_now),
         "upkeep": _upkeep(pack, noise_count),
     }
+    return state, sorted(fired, key=lambda f: (f[2], f[:2])), moves
 
 
 def _pack_lines(
     before: dict,
     state: dict,
+    fired: list[list[str]],
+    moves: list[str],
     alerts: dict,
     revision: int,
     views: list[dict],
     zone: tzinfo | None,
 ) -> list[Line]:
-    """One line per new firing, and one per alert that came close.
-
-    A move to ``triggered_recently`` is the firing seen from the other side, so it makes a line
-    only when the pack lists no firing of that alert.
-    """
+    """One line per new firing, and one per alert whose state is news itself."""
     lines = []
-    for name, symbol, fired in state["firings"]:
+    for name, symbol, at in fired:
         mapped = read.mapped_views(views, "watching", symbol)
-        if [name, symbol, fired] in before["firings"] or not mapped:
+        if not mapped:
             continue
-        when = _instant(fired).astimezone(zone).strftime("%Y-%m-%d %H:%M")
+        when = _instant(at).astimezone(zone).strftime("%Y-%m-%d %H:%M")
         lines.append(
             Line(
                 WORTH_KNOWING,
                 f"alert:{_hash([name, symbol])}",
-                {"fired_at": fired},
+                {"fired_at": at},
                 f'Alert "{_clean(name)}" on {_clean(symbol)} fired on {when}'
                 f" ({_views_text(mapped)}).",
                 PACK,
                 {"alert": name, "symbol": symbol, "baseline": revision},
             )
         )
-    listed = {(name, symbol) for name, symbol, _ in state["firings"]}
-    for key, (seen, row) in sorted(alerts.items()):
-        old = before["alerts"].get(key)
-        if old is None or old["definition"] != seen.definition or old["state"] is None:
-            continue
-        is_now = state["alerts"][key]["state"]
-        symbol, name = row.get("symbol"), row.get("name")
-        if is_now == old["state"] or is_now not in (APPROACHING, FIRED):
-            continue
-        if not isinstance(symbol, str) or not isinstance(name, str):
-            continue
-        name, symbol = name.strip(), symbol.strip().upper()
+    for key in moves:
+        row, is_now = alerts[key][1], state["alerts"][key]["state"]
+        name, symbol = _who(row.get("name"), row.get("symbol"))
         mapped = read.mapped_views(views, "watching", symbol)
-        if not mapped or (is_now == FIRED and (name, symbol) in listed):
+        if not mapped:
             continue
         what = "came close to its level" if is_now == APPROACHING else "fired"
+        old = before["alerts"][key]["state"]
         lines.append(
             Line(
                 WORTH_KNOWING,
                 f"alert:{_hash([name, symbol])}",
-                {"baseline": revision, "alert": key, "from": old["state"], "to": is_now},
+                {"baseline": revision, "alert": key, "from": old, "to": is_now},
                 f'Alert "{_clean(name)}" on {_clean(symbol)} {what} ({_views_text(mapped)}).',
                 PACK,
                 {"symbol": symbol},
@@ -740,9 +827,12 @@ class Digest:
 
         ``whole`` names the sources this wake read whole, by its own check of their files, and
         ``landed`` gives the word of each source's landing when it is known. An error leaves
-        everything as it was; the comparison is made again after the next sweep.
+        everything as it was; the comparison is made again after the next sweep. So does a thesis
+        document that cannot be read, because a change could belong to the view that is missing.
         """
         try:
+            if not result.read_inputs.get("views_complete"):
+                return Said(problems=[f"digest: nothing was compared, {_unread_text(result)}"])
             stored = self._take_in(conn, result, set(whole), landed, now, zone)
         except Exception as exc:
             # The type only: a message can carry source text.
@@ -751,11 +841,7 @@ class Digest:
         return Said([f"digest: {_count(stored, ('line', 'lines'))} taken in"] if stored else [])
 
     def _take_in(self, conn, result, whole, landed, now, zone) -> int:
-        inputs = result.read_inputs
-        if not inputs.get("views_complete"):
-            # A change could belong to the view that is missing: compare when all can be read.
-            return 0
-        views, stored = inputs["views"], 0
+        views, stored = result.read_inputs["views"], 0
         with _transaction(conn):
             if MV_ANALYST in whole and result.theme_axes is not None:
                 base = _baseline(conn, MV_ANALYST)
@@ -771,9 +857,9 @@ class Digest:
             if pack is not None and (base is None or base[1]["generated_at"] < _generated(pack)):
                 alerts = _alerts(pack, observations.pack_generation(pack))
                 earlier = base[1] if base is not None else {}
-                state = _pack_state(pack, alerts, _firings(pack), earlier, self.noise_count)
+                state, fired, moves = _compare_pack(pack, alerts, earlier, self.noise_count)
                 if base is not None:
-                    lines = _pack_lines(earlier, state, alerts, base[0], views, zone)
+                    lines = _pack_lines(earlier, state, fired, moves, alerts, base[0], views, zone)
                     stored += _store_lines(conn, lines, now)
                 _set_baseline(conn, PACK, state, now)
         return stored
@@ -841,6 +927,16 @@ class Digest:
             " WHERE email_state = 'preview' ORDER BY local_date"
         ).fetchall()
         return [row for row in rows if not self._path(row["local_date"]).is_file()]
+
+
+def _unread_text(result: sweep.Sweep) -> str:
+    """How many thesis documents could not be read, where the sweep counted them. No names."""
+    check = result.check("thesis")
+    data = check.data if check is not None else {}
+    if not data.get("documents_unavailable"):
+        return "the thesis documents cannot be read"
+    total = _count(data["documents"], ("thesis document", "thesis documents"))
+    return f"{data['documents_unavailable']} of {total} cannot be read"
 
 
 def _generated(pack: dict) -> str:

@@ -7,8 +7,9 @@ import socket
 import sqlite3
 import subprocess
 import time
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from test_wake import MV, NY, WA, Stop, World, argv, at
@@ -68,8 +69,10 @@ class DigestWorld(World):
         self.board(positions, when, **options)
         self.mark(MV, "mv903", when)
 
-    def pack(self, when: str, status="armed", firings=(), *, measured=True, **sections) -> dict:
-        """Cache a pack generated and fetched at ``when``."""
+    def pack(
+        self, when: str, status="armed", firings=(), *, measured=True, last=None, **sections
+    ) -> dict:
+        """Cache a pack generated and fetched at ``when``; ``last`` is the alert's own time."""
         moment = at(when)
         pack = {
             "schema_version": "1.7",
@@ -86,6 +89,7 @@ class DigestWorld(World):
                     "last_checked_at": moment.isoformat() if measured else None,
                     "distance_percent": "5.00",
                     "status": status,
+                    "last_triggered_at": last,
                 }
             ],
             "recent_triggers": [
@@ -144,6 +148,16 @@ def new_york():
         patch.setenv("TZ", "America/New_York")
         time.tzset()
         yield
+    time.tzset()
+
+
+@pytest.fixture(params=["UTC", "America/New_York", "Asia/Tokyo"])
+def machine_zone(request):
+    """The machine's own time zone, one after the other."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", request.param)
+        time.tzset()
+        yield ZoneInfo(request.param)
     time.tzset()
 
 
@@ -533,6 +547,49 @@ def test_a_thesis_document_that_cannot_be_read_holds_the_comparison_back(world, 
     assert len(world.items()) == 1
 
 
+def test_a_thesis_document_that_cannot_be_read_is_said_without_its_name(world, monkeypatch):
+    conn = store.connect(world.db)
+    store.insert_document_revision(
+        conn,
+        slug="another-thesis",
+        kind="thesis",
+        body=VIEW.replace("synthetic-view", "another-view"),
+        source_kind="session",
+        source_ref="synthetic",
+    )
+    conn.close()
+    world.start()
+    world.analysis(TWO, "2026-03-05 10:00")
+    real = store.get_document_revision
+
+    def broken(conn, slug, *rest, **options):
+        if slug == "another-thesis":
+            raise store.StoreError("synthetic")
+        return real(conn, slug, *rest, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_document_revision", broken)
+        outcome = world.wake("2026-03-05 10:30")
+    assert outcome.problems == [
+        "digest: nothing was compared, 1 of 2 thesis documents cannot be read"
+    ]
+    assert outcome.exit_code == 0 and world.items() == []
+    assert world.wake("2026-03-06 09:30").problems == []
+
+
+def test_a_thesis_check_that_fails_is_said_without_counts(world, monkeypatch):
+    world.start()
+    world.analysis(TWO, "2026-03-05 10:00")
+
+    def broken(*_args):
+        raise ValueError("synthetic source text")
+
+    monkeypatch.setattr(cli.sweep, "check_thesis", broken)
+    outcome = world.wake("2026-03-05 10:30")
+    assert outcome.problems == ["digest: nothing was compared, the thesis documents cannot be read"]
+    assert outcome.exit_code == 0 and world.items() == []
+
+
 def test_a_source_not_read_whole_keeps_its_baseline_and_the_other_is_taken_in(world):
     world.pack("2026-03-05 09:00")
     world.start()
@@ -660,6 +717,160 @@ def test_a_firing_the_pack_does_not_list_is_known_by_the_state(world):
     world.pack("2026-03-06 09:00", "triggered_recently")
     world.wake("2026-03-06 09:30")
     assert world.texts() == ['Alert "Synthetic level" on ZZHELD fired (view synthetic-view).']
+
+
+# Twenty firings of another alert: the pack lists no more, so a firing of this one is missing.
+FULL = [
+    {"alert_name": "Other level", "symbol": "ZZLONE", "triggered_at": f"2026-03-04T10:{n}:00Z"}
+    for n in range(10, 30)
+]
+
+
+def iso(when: str, seconds: int = 0) -> str:
+    return (at(when) + timedelta(seconds=seconds)).isoformat()
+
+
+def test_a_second_firing_outside_a_full_list_makes_a_line(world):
+    first, second = iso("2026-03-04 15:00"), iso("2026-03-05 15:00")
+    world.pack("2026-03-05 09:00", "triggered_recently", last=first, recent_triggers=FULL)
+    world.start()
+    world.pack("2026-03-06 09:00", "triggered_recently", last=second, recent_triggers=FULL)
+    world.wake("2026-03-06 09:30")
+    assert world.texts() == [
+        'Alert "Synthetic level" on ZZHELD fired on 2026-03-05 15:00 (view synthetic-view).'
+    ]
+    world.pack("2026-03-07 09:00", "triggered_recently", last=second, recent_triggers=FULL)
+    world.wake("2026-03-07 09:30")
+    assert len(world.items()) == 1
+
+
+@pytest.mark.parametrize("seconds", [-40, 0, 40, 299])
+def test_a_firing_in_the_list_and_as_the_alerts_own_time_makes_one_line(world, seconds):
+    """The app stores the two times one after the other, so they can differ a little."""
+    fired = "2026-03-05 15:00"
+    world.pack("2026-03-05 09:00")
+    world.start()
+    world.pack("2026-03-06 09:00", "triggered_recently", [fired], last=iso(fired, seconds))
+    world.wake("2026-03-06 09:30")
+    assert world.texts() == [
+        'Alert "Synthetic level" on ZZHELD fired on 2026-03-05 15:00 (view synthetic-view).'
+    ]
+
+
+def test_an_own_time_far_from_the_listed_one_is_another_firing(world):
+    world.pack("2026-03-05 09:00")
+    world.start()
+    own = iso("2026-03-05 15:00", 301)
+    world.pack("2026-03-06 09:00", "triggered_recently", ["2026-03-05 15:00"], last=own)
+    world.wake("2026-03-06 09:30")
+    assert len(world.items()) == 2
+
+
+@pytest.mark.parametrize(
+    ("first", "then"),
+    [(a, b) for a in ("list", "own", "state") for b in ("list", "own", "state") if a != b],
+)
+def test_a_firing_seen_one_way_and_then_another_makes_one_line(world, first, then):
+    fired = "2026-03-05 15:00"
+
+    def pack(when: str, way: str) -> None:
+        shows = {
+            "list": {"measured": False, "firings": [fired]},
+            "own": {"measured": False, "last": iso(fired, 40), "recent_triggers": FULL},
+            "state": {"recent_triggers": FULL},
+        }[way]
+        world.pack(when, "triggered_recently", **shows)
+
+    world.pack("2026-03-05 09:00")
+    world.start()
+    pack("2026-03-06 09:00", first)
+    world.wake("2026-03-06 09:30")
+    assert len(world.items()) == 1
+    pack("2026-03-07 09:00", then)
+    world.wake("2026-03-07 09:30")
+    assert len(world.items()) == 1
+    later = iso("2026-03-07 15:00")
+    world.pack("2026-03-08 09:00", "triggered_recently", last=later, recent_triggers=FULL)
+    world.wake("2026-03-08 09:30")
+    assert len(world.items()) == 2 and "2026-03-07 15:00" in world.texts()[1]
+
+
+def test_a_firing_told_by_the_state_stands_for_the_newest_one_only(world):
+    """The state tells one firing; when two are listed later, the earlier one is still news."""
+    world.pack("2026-03-05 09:00")
+    world.start()
+    world.pack("2026-03-06 09:00", "triggered_recently", recent_triggers=FULL)
+    world.wake("2026-03-06 09:30")
+    both = ["2026-03-05 11:00", "2026-03-05 15:00"]
+    world.pack("2026-03-07 09:00", "triggered_recently", both)
+    world.wake("2026-03-07 09:30")
+    assert len(world.items()) == 2 and "2026-03-05 11:00" in world.texts()[1]
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["2026-03-04T20:00:00Z", "2026-03-04T15:00:00-05:00", "2026-03-05T05:00:00.000+09:00"],
+)
+def test_the_same_time_in_another_form_is_no_change(world, written):
+    first = "2026-03-04T20:00:00+00:00"
+    world.pack("2026-03-05 09:00", "triggered_recently", last=first, recent_triggers=FULL)
+    world.start()
+    world.pack("2026-03-06 09:00", "triggered_recently", last=written, recent_triggers=FULL)
+    world.wake("2026-03-06 09:30")
+    assert world.items() == []
+
+
+@pytest.mark.parametrize(
+    "unknown",
+    [None, "", "not a time", 12345, "0001-01-01T00:00:00+23:00", "2099-01-01T00:00:00Z"],
+)
+def test_a_missing_or_unreadable_time_is_no_change_and_keeps_the_known_one(world, unknown):
+    first, second = iso("2026-03-04 15:00"), iso("2026-03-05 15:00")
+    world.pack("2026-03-05 09:00", "triggered_recently", last=first, recent_triggers=FULL)
+    world.start()
+    world.pack("2026-03-06 09:00", "triggered_recently", last=unknown, recent_triggers=FULL)
+    assert world.wake("2026-03-06 09:30").problems == []
+    assert world.items() == []
+    world.pack("2026-03-07 09:00", "triggered_recently", last=second, recent_triggers=FULL)
+    world.wake("2026-03-07 09:30")
+    assert len(world.items()) == 1, "compared with the time known before"
+
+
+@pytest.mark.parametrize("status", ["armed", "triggered_recently"])
+@pytest.mark.parametrize(("fired", "lines"), [("2026-03-04 15:00", 0), ("2026-03-05 15:00", 1)])
+def test_a_first_known_time_is_a_firing_only_when_it_is_later_than_the_baseline(
+    world, status, fired, lines
+):
+    world.pack("2026-03-05 09:00", status, recent_triggers=FULL)
+    world.start()
+    world.pack("2026-03-06 09:00", status, last=iso(fired), recent_triggers=FULL)
+    world.wake("2026-03-06 09:30")
+    assert len(world.items()) == lines
+
+
+def test_an_own_time_of_an_alert_with_a_new_level_is_a_new_baseline(world):
+    fired = "2026-03-05 15:00"
+    world.pack("2026-03-05 09:00", last=iso("2026-03-02 15:00"))
+    world.start()
+    made = world.pack("2026-03-06 09:00", "triggered_recently", last=iso(fired))
+    made["active_alerts"][0]["threshold_value"] = "11.00"
+    ic.store_cached_pack(made, ic.PACK_DIR, now=at("2026-03-06 09:00"))
+    world.wake("2026-03-06 09:30")
+    assert world.items() == []
+
+
+def test_a_firing_that_leaves_the_list_and_comes_back_is_not_new(world):
+    fired = "2026-03-04 15:00"
+    world.pack("2026-03-05 09:00", firings=[fired])
+    world.start()
+    world.pack("2026-03-06 09:00", recent_triggers=FULL)
+    world.wake("2026-03-06 09:30")
+    world.pack("2026-03-07 09:00", firings=[fired])
+    world.wake("2026-03-07 09:30")
+    assert world.items() == []
+    world.pack("2026-03-25 09:00")
+    world.wake("2026-03-25 09:30")
+    assert world.baseline("pack")["firings"] == [], "older than the list can show"
 
 
 def test_an_unmeasured_alert_keeps_its_last_known_state(world):
@@ -851,6 +1062,48 @@ def test_a_missing_decision_of_a_past_date_is_not_made_up(world, monkeypatch):
     assert "Yields fall" in world.file("2026-03-07").read_text(encoding="utf-8")
 
 
+def test_a_wake_that_crosses_midnight_leaves_the_decision_to_the_next_daily_run(
+    world, machine_zone, monkeypatch
+):
+    """The decision belongs to the date on which it is made; the old date's is not made up."""
+
+    def moment(when: str) -> datetime:
+        return datetime.fromisoformat(when).replace(tzinfo=machine_zone).astimezone(UTC)
+
+    def run(when: str, ends: str | None = None) -> None:
+        def sweep_until(*args, **options):
+            result = real(*args, **options)
+            if ends is not None:
+                world.clock.now = moment(ends)
+            return result
+
+        world.clock.now = moment(when)
+        monkeypatch.setattr(cli, "sweep_once", sweep_until)
+        assert main(argv(world, "wake")) == 0
+
+    real = cli.sweep_once
+    monkeypatch.setattr(wake, "utc_now", world.clock)
+    _config("digest:\n  mode: preview\n")
+    run("2026-03-04 08:00")
+    run("2026-03-04 09:30")
+    world.board(TWO, "2026-03-04 10:00")
+    run("2026-03-05 23:50", ends="2026-03-06 00:05")
+    assert world.daily("2026-03-05")["status"] == "done" and len(world.items()) == 1
+    assert world.decisions() == [("2026-03-04", "nothing")]
+    run("2026-03-06 00:30")
+    assert world.decisions() == [("2026-03-04", "nothing")]
+    run("2026-03-06 09:30")
+    run("2026-03-06 10:00")
+    assert world.decisions() == [("2026-03-04", "nothing"), ("2026-03-06", "email")]
+    assert "Yields fall" in world.file("2026-03-06").read_text(encoding="utf-8")
+
+
+def test_a_wake_that_crosses_midnight_in_utc_only_makes_its_decision(world):
+    world.wake("2026-03-05 08:00")
+    world.wake("2026-03-05 18:55", after_sweep=lambda: world.clock.set("2026-03-05 19:05"))
+    assert world.decisions() == [("2026-03-05", "nothing")]
+
+
 def test_no_decision_without_a_finished_daily_run(world):
     world.wake("2026-03-05 08:00")
     world.path(WA, "beats.md").unlink()
@@ -962,6 +1215,38 @@ def test_any_other_mode_is_refused_before_the_wake_does_anything(world, capsys, 
     said = capsys.readouterr()
     assert said.out == "" and len(said.err.splitlines()) == 1 and "digest" in said.err
     assert not wake.lock_path().exists() and world.db.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"note: 2026-13-45",
+        b"note: !!int ''",
+        b"note: !!bool maybe",
+        b"note: !!timestamp soon",
+        b"note: " + b"[" * 5000,
+        b"note: [",
+        b"note: \xff",
+        b"note: \x00",
+    ],
+    ids=["date", "int", "bool", "timestamp", "deep", "open", "bytes", "nul"],
+)
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_a_config_that_cannot_be_read_is_the_same_as_none(
+    world, new_york, monkeypatch, capsys, line, extra
+):
+    monkeypatch.setattr(wake, "utc_now", world.clock)
+    monkeypatch.setattr(digest, "Digest", None)
+
+    def said(when: str):
+        world.clock.set(when)
+        return main(argv(world, "wake", *extra)), *capsys.readouterr()
+
+    world.wake("2026-03-05 08:00", digest=None)
+    without = said("2026-03-05 08:10")
+    assert without[0] == 0 and "nothing to do" in without[1]
+    Path("config.yaml").write_bytes(b"digest:\n  mode: preview\n" + line + b"\n")
+    assert said("2026-03-05 08:20") == without
 
 
 def test_the_example_block_turns_the_preview_on(tmp_path):
