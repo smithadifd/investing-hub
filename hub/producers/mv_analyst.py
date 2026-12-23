@@ -52,7 +52,10 @@ from hub.producers.common import (
     AxisPosition,
     Candidate,
     ProducerReport,
+    SourceItem,
+    SourceUnreadable,
     ThemeAxis,
+    as_date,
     as_iso_date,
     file_mtime_iso,
     truncate,
@@ -341,6 +344,53 @@ def _read_analysis_themes(base: Path) -> list[Candidate]:
             )
         )
     return out
+
+
+def read_episodes(root: Path | str | None = None) -> list[SourceItem]:
+    """Every episode analysis, whole, with its written date and that episode's transcript.
+
+    The transcript is the file named as the analysis without ``-analysis``; it counts only when
+    its front matter names the same episode. An analysis that cannot be read, or whose front
+    matter and file name differ on the episode, is handed over with its ``problem``. Raises
+    ``SourceUnreadable`` when there is no analysis folder. Writes nothing.
+    """
+    base = Path(root) if root is not None else DEFAULT_MV_ANALYST_ROOT
+    folder = base / "analysis"
+    if not folder.is_dir():
+        raise SourceUnreadable(f"{MV_ANALYST}: no analysis folder")
+    return [_episode(path, base / "transcripts") for path in sorted(folder.glob("*-analysis.md"))]
+
+
+def _episode(path: Path, transcripts: Path) -> SourceItem:
+    named = _episode_from_analysis(path.name)
+    item_id = f"mv{named}" if named is not None else path.stem
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return SourceItem(MV_ANALYST, item_id, None, "", problem="analysis not readable")
+    front = _front_matter(text)
+    episode = front.get("episode", "").strip()
+    if named is None or episode != str(named):
+        problem = "the front matter does not name the file's episode"
+        return SourceItem(MV_ANALYST, item_id, as_date(front.get("date", "")), "", problem=problem)
+    transcript = None
+    try:
+        spoken = (transcripts / f"{path.name.removesuffix('-analysis.md')}.md").read_text(
+            encoding="utf-8"
+        )
+    except (OSError, UnicodeDecodeError):
+        spoken = ""
+    if _front_matter(spoken).get("episode", "").strip() == episode:
+        transcript = _body(spoken)
+    return SourceItem(
+        MV_ANALYST, item_id, as_date(front.get("date", "")), _body(text), transcript=transcript
+    )
+
+
+def _body(text: str) -> str:
+    """The text after the front matter that :func:`_front_matter` read."""
+    _, _, rest = text[text.find("\n---", 3) + 1 :].partition("\n")
+    return rest
 
 
 def _front_matter(text: str) -> dict[str, str]:

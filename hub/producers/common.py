@@ -165,6 +165,40 @@ def candidate_evidence_identity(candidate: Candidate) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
 
 
+# What a source item is now. Podcasts are always open: their levels do not expire yet.
+ROW_OPEN = "open"
+ROW_ENDED = "ended"
+ROW_UNCLEAR = "unclear"
+
+
+class SourceUnreadable(ValueError):
+    """A whole source could not be read, so nothing can be said about any of its items."""
+
+
+@dataclass(frozen=True)
+class SourceItem:
+    """One thing a source wrote, whole, for a reader of its text. Not a :class:`Candidate`.
+
+    ``written`` is the date the source itself states, or None: never a file's modification date.
+    ``state`` is ``open``, ``ended`` or ``unclear``. ``transcript`` is the episode's transcript
+    where there is one. ``problem`` says why the item could not be read; its text is then empty.
+    """
+
+    source: str
+    item_id: str
+    written: date | None
+    text: str
+    state: str = ROW_OPEN
+    transcript: str | None = None
+    problem: str | None = None
+
+
+def as_date(value: str) -> date | None:
+    """The date of an ISO date cell, else None."""
+    iso = as_iso_date(value)
+    return date.fromisoformat(iso[:10]) if iso is not None else None
+
+
 @dataclass(frozen=True)
 class ProducerReport:
     """The full read of one producer: its candidates plus a status for session-open.

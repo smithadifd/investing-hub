@@ -28,6 +28,7 @@ from hub import (
     store,
     sweep,
 )
+from hub.dry_run import count as dry_run_count
 from hub.producers.common import truncate
 
 
@@ -1456,6 +1457,70 @@ def _read_send_settle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dry_run_count_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--model",
+        required=True,
+        metavar="MODEL",
+        help="the Claude model that points at passages (an id that starts with 'claude-');"
+        " refused otherwise, before anything runs",
+    )
+    parser.add_argument(
+        "--date",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="the last day counted (default: today UTC)",
+    )
+    parser.add_argument(
+        "--periods",
+        type=int,
+        default=dry_run_count.DEFAULT_PERIODS,
+        metavar="N",
+        help=f"how many periods of {dry_run_count.PERIOD_DAYS} days to count back"
+        " (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--aliases",
+        type=Path,
+        default=None,
+        help=f"alias table (default: {dry_run_count.DEFAULT_ALIASES_PATH}, relative to the current"
+        " directory; without that file no name carries over)",
+    )
+    parser.add_argument("--week-ahead-root", type=Path, default=None, help="week-ahead data home")
+    parser.add_argument("--mv-analyst-root", type=Path, default=None, help="mv-analyst data home")
+
+
+def cmd_dry_run_count(args: argparse.Namespace) -> int:
+    """Count how often past source items state a level code can read. Prints numbers only.
+
+    One model call per dated item. No prices, no pack, no store, no file. Exit 1 when a source or
+    an item was not read, because the count is then incomplete.
+    """
+    name = "dry-run count"
+    if args.date is None:
+        on = pulse.today_utc()
+    else:
+        try:
+            on = sweep.parse_date(args.date)
+        except ValueError:
+            return _fail(name, f"invalid --date {args.date!r} (expected YYYY-MM-DD)")
+    try:
+        report = dry_run_count.run_count(
+            on=on,
+            periods=args.periods,
+            model=args.model,
+            aliases_path=args.aliases,
+            week_ahead_root=args.week_ahead_root,
+            mv_analyst_root=args.mv_analyst_root,
+        )
+    except ValueError as exc:
+        return _fail(name, exc)
+    print(dry_run_count.render(report), end="")
+    for problem in report.problems:
+        print(f"hub {name}: {problem}", file=sys.stderr)
+    return 1 if report.problems else 0
+
+
 def _letter_provenance(result: letter.LetterResult, *, model: str | None, scan_note: str) -> str:
     return (
         f"letter: model={model or 'none'}"
@@ -1518,6 +1583,12 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
             "send a day's read once through the instance's sender (HUB_READ_SEND_CMD);"
             " `send settle` records a hand-checked outcome",
             cmd_read_send,
+        ),
+    },
+    "dry-run": {
+        "count": (
+            "count how often past source items state a level code can read (numbers only)",
+            cmd_dry_run_count,
         ),
     },
     "letter": {
@@ -1606,6 +1677,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "pulse write": _pulse_write_args,
     "read write": _read_write_args,
     "read send": _read_send_args,
+    "dry-run count": _dry_run_count_args,
     "letter midweek": _letter_midweek_args,
     "session-open": _session_open_args,
     "sweep": _sweep_args,

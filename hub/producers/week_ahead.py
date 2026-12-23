@@ -21,10 +21,14 @@ import json
 import re
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 from hub.producers.common import (
     DEFAULT_WEEK_AHEAD_ROOT,
+    ROW_ENDED,
+    ROW_OPEN,
+    ROW_UNCLEAR,
     STATUS_ABSENT,
     STATUS_DEGRADED,
     STATUS_EMPTY,
@@ -32,6 +36,9 @@ from hub.producers.common import (
     WEEK_AHEAD,
     Candidate,
     ProducerReport,
+    SourceItem,
+    SourceUnreadable,
+    as_date,
     as_iso_date,
     file_mtime_iso,
     truncate,
@@ -131,6 +138,76 @@ def _read_calls(path: Path) -> list[Candidate]:
         if in_table and not line.startswith("|"):
             in_table = False
     return out
+
+
+# The columns the ledger's rows are read by, in order; the header may say more after each.
+_COLUMNS = ("made", "call", "resolves by", "status", "resolution")
+_NO_DATE = {"", "-", "\u2013", "\u2014", "none", "n/a"}
+# A pipe in a cell is written ``\\|``; every other pipe ends one.
+_CELL_END = re.compile(r"(?<!\\)\|")
+
+
+def read_call_rows(root: Path | str | None, on: date) -> list[SourceItem]:
+    """Every row of the ledger with its whole Call cell and what it is on the day ``on``.
+
+    A row is ``ended`` when its status is one of the settled words, or when it is open and its
+    ``Resolves by`` date has passed; ``open`` when its status is that word and the date, if there
+    is one, has not. Any other status, a ``Resolves by`` that is neither a date nor empty, and a
+    row without the header's columns are ``unclear``. Raises ``SourceUnreadable``. Writes nothing.
+    """
+    base = Path(root) if root is not None else DEFAULT_WEEK_AHEAD_ROOT
+    path = base / "ledger" / "calls.md"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SourceUnreadable(f"{WEEK_AHEAD}: ledger/calls.md not readable") from exc
+    out: list[SourceItem] = []
+    in_table = found = False
+    for raw in lines:
+        line = raw.strip()
+        if _TABLE_HEADERS.match(line):
+            names = [cell.lower() for cell in _row_cells(line)]
+            if len(names) != len(_COLUMNS) or not all(
+                name.startswith(column) for name, column in zip(names, _COLUMNS, strict=True)
+            ):
+                raise SourceUnreadable(f"{WEEK_AHEAD}: ledger/calls.md has other columns")
+            in_table = found = True
+        elif not line.startswith("|"):
+            in_table = False
+        elif in_table and not _HEADER_SEPARATOR.match(line):
+            out.append(_call_row(_row_cells(line), on))
+    if not found:
+        raise SourceUnreadable(f"{WEEK_AHEAD}: ledger/calls.md has no calls table")
+    return out
+
+
+def _row_cells(line: str) -> list[str]:
+    line = line.removeprefix("|")
+    if line.endswith("|") and not line.endswith("\\|"):
+        line = line[:-1]
+    return [cell.replace("\\|", "|").strip() for cell in _CELL_END.split(line)]
+
+
+def _call_row(cells: list[str], on: date) -> SourceItem:
+    whole = len(cells) == len(_COLUMNS)
+    made, call, resolves_by, status = (*cells, "", "", "", "")[:4]
+    status = status.lower()
+    ends = as_date(resolves_by)
+    if not whole:
+        state = ROW_UNCLEAR
+    elif status in _RESOLVED_STATES:
+        state = ROW_ENDED
+    elif status != "open" or (ends is None and resolves_by.lower() not in _NO_DATE):
+        state = ROW_UNCLEAR
+    else:
+        state = ROW_ENDED if ends is not None and ends < on else ROW_OPEN
+    return SourceItem(
+        source=WEEK_AHEAD,
+        item_id=f"{made} {call}".strip(),
+        written=as_date(made),
+        text=call,
+        state=state,
+    )
 
 
 def _read_beats(base: Path) -> tuple[list[Beat], list[str], bool]:

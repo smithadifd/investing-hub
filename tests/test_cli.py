@@ -38,6 +38,7 @@ SURFACE_COMMANDS = [
     "pulse write",
     "read write",
     "read send",
+    "dry-run count",
     "letter midweek",
     "session-open",
     "sweep",
