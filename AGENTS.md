@@ -56,7 +56,7 @@ hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TO
 hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
 hub sweep [--date D] [--dry-run] [--titles]  # coverage first, then findings; out/sweep/<date>.md
-hub wake [--dry-run]       # run the sweep when an analysis has landed, and once a day
+hub wake [--dry-run]       # run the sweep when an analysis has landed, and once a day; with digest.mode preview also writes out/digest/<date>.md, sends nothing
 hub read write [--date D] --model M [--dry-run]  # at most one read a day from sweep-<date>; out/reads/<date>.md
 hub read send [--date D] [--dry-run]  # send out/reads/<date>.md once through the instance's sender (HUB_READ_SEND_CMD)
 hub read send --date D --to-configured-destination [--dry-run]  # retry a failed read at the address configured now; refuses any other
@@ -99,6 +99,9 @@ or truncated.
 `docs/sweep-and-wake.md` covers `hub wake` and `hub sweep`: read it before you schedule, change or
 interpret either. Titles, view ids and symbols appear only with `--titles`.
 
+`docs/change-digest.md` covers the change digest that `hub wake` makes: read it before you turn it
+on, change it or interpret a preview. `digest.mode` is `off` by default, and nothing is sent.
+
 `docs/read-and-send.md` covers `hub read write` and `hub read send` (design:
 `docs/design/daily-read.md`): read it before you run or change either, write a sender, settle a
 delivery or touch the drafter's model call. That call, like every model call in the hub, goes
@@ -113,7 +116,7 @@ start; `hub read send --date D` retries the frozen bytes to the same destination
 date never sends another date's read) or `unknown` (a timeout, a signal, an interruption, or found
 still `pending` by a later run; never handed over again by any command, and the store refuses it
 too). A late non-zero exit cannot make an unknown delivery retryable; only a person's settlement
-can. The command sets `HUB_LETTER_SUBJECT` (`read.subject_label`, default `Daily read`, then
+can. `hub read send` sets `HUB_LETTER_SUBJECT` (`read.subject_label`, default `Daily read`, then
 `read.subject_tag`, default `[hub-read]`, then the date: nothing from the read),
 `HUB_LETTER_RECIPIENT` (the destination) and `HUB_READ_DELIVERY_ID` (stable per read, so a sender
 can drop a duplicate: the same id and the same recipient) over anything inherited, and withholds
@@ -140,6 +143,7 @@ hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
 hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
 hub/wake.py      `hub wake`: landings, the quiet wait, the daily run, the lock shared with `hub sweep`
+hub/digest.py    the change digest inside `hub wake`: taking lines in, the daily decision, the preview
 hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
 hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states, a move of destination and settle
 hub/bars.py      daily closes and split events of one symbol for a year, the last completed session, the N-day functions
@@ -169,8 +173,8 @@ IC's write API by hand, so it is logged, receipted and revertible.
 name resolution and revert: read it before you use or change a `hub ic` write verb.
 
 Run `hub ic ...` from the instance directory with `IC_API_TOKEN` in the environment. If there is no
-answer (timeout, dropped connection, 5xx) the row becomes `unknown` with a `WARN`: IC may have
-applied it, so check IC before retrying.
+answer (timeout, dropped connection, 5xx) the write's `ic_writes` row becomes `unknown` with a
+`WARN`: IC may have applied it, so check IC before retrying.
 
 A `pending` or `unknown` write is never retried by any command. It stays listed at session open,
 however old, until a person checks IC and settles it with `hub ic writes settle ID --applied`

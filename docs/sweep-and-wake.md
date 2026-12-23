@@ -75,4 +75,5 @@ say how it deals with that. State (migration 0015): `source_landings` (one row p
 job when no wake ran for 24 hours or today's daily run failed. `--dry-run` says what it would run
 and what waits, takes no lock and writes nothing. Every other wake holds `data/wake.lock` (the
 lock of `hub sweep`) for its whole run and writes its time into it; `hub session-open` reads that
-time from the same file.
+time from the same file. With `digest.mode: preview` a wake also makes the change digest, which
+`docs/change-digest.md` describes.
