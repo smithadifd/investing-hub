@@ -293,7 +293,7 @@ def test_a_run_stops_at_its_limit_and_the_next_goes_on_there(bench):
 
 def test_a_run_that_asks_every_symbol_within_its_limit_does_not_stop(bench):
     found = bench.run("--check", "--max", "2", the_pack=targets("AAA", "BBB"))
-    assert found.code == 0 and "stopped" not in found.out
+    assert found.code == 0 and "stopped" not in found.out and "run it again" not in found.out
 
 
 def test_without_a_number_the_limit_is_forty(bench):
