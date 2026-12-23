@@ -86,8 +86,8 @@ def written(text: str, quote: str, **changes) -> Statement:
         ("1) Buy XYZ at 40", "buy", "price", "40"),
         ("2026-02-10: We buy XYZ at 40", "buy", "price", "40"),
         ("10 February 2026, buy XYZ at 40", "buy", "price", "40"),
-        ("Buy XYZ at 40 area or better, as in 2025", "buy", "price", "40"),
-        ("Buy XYZ at 40 or lower; it fell 12% by 3 March 2026", "buy", "price", "40"),
+        ("Buy XYZ at 40 area or better. As in 2025", "buy", "price", "40"),
+        ("Buy XYZ at 40 or lower. It fell 12% by 3 March 2026", "buy", "price", "40"),
         ("Sell XYZ at 60 or higher", "sell", "price", "60"),
     ],
 )
@@ -171,6 +171,8 @@ def test_the_record_carries_what_the_later_steps_need():
         ("Buy XYZ at 40, or higher", "buy", "turned-side"),
         ("Buy XYZ at 40 a share or higher", "buy", "turned-side"),
         ("Buy XYZ at 40; more later", "buy", "turned-side"),
+        ("Buy XYZ at 40, or hig-her", "buy", "turned-side"),
+        ("Sell XYZ at 60 or lo wer", "sell", "turned-side"),
         ("Sell XYZ at 60 or lower", "sell", "turned-side"),
         ("Sell XYZ at 60, or lower", "sell", "turned-side"),
         ("A target for XYZ of 40 above here", "sell", "word-after-price"),
@@ -178,20 +180,25 @@ def test_the_record_carries_what_the_later_steps_need():
         ("Buy XYZ around 2027", "buy", "maybe-a-year"),
         ("Buy XYZ at 40. Buy XYZ at 40.", "buy", "several-shapes"),
         # a second instrument
-        ("Buy XYZ below 40, like ABC", "buy", "second-instrument"),
-        ("Buy XYZ below 40, like $abc", "buy", "second-instrument"),
-        ("Buy XYZ below 40, like BRK.B", "buy", "second-instrument"),
-        ("Buy XYZ below 40, like Sample Metal Trust", "buy", "second-instrument"),
-        ("Buy XYZ below 40, like copper", "buy", "second-instrument"),
-        ("Buy XYZ below 40, like the S&P 500", "buy", "second-instrument"),
-        ("Buy XYZ below 40, like F", "buy", "second-instrument"),
-        ("Buy XYZ below 40, like K", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like ABC", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like $abc", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like BRK.B", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like Sample Metal Trust", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like copper", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like the S&P 500", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like F", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like K", "buy", "second-instrument"),
+        # the same names in pieces
+        ("Buy XYZ below 40. Like cop-per", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like natural-gas", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like naturalgas", "buy", "second-instrument"),
+        ("Buy XYZ below 40. Like Sam-ple Metal Trust", "buy", "second-instrument"),
         # another number
-        ("Buy XYZ below 40, then 35", "buy", "other-number"),
-        ("Buy XYZ below 40, then thirty-five", "buy", "other-number"),
+        ("Buy XYZ below 40. Then 35", "buy", "other-number"),
+        ("Buy XYZ below 40. Then thirty-five", "buy", "other-number"),
         ("Buy XYZ below 40, then 35½", "buy", "odd-character"),
         ("Buy XYZ below 40, then ½", "buy", "odd-character"),
-        ("Buy XYZ below 40, then 2000", "buy", "other-number"),
+        ("Buy XYZ below 40. Then 2000", "buy", "other-number"),
         # a question, however it is written
         ("Buy XYZ at 40?", "buy", "question"),
         ("Buy XYZ at 40, right？", "buy", "question"),
@@ -214,7 +221,10 @@ WORDS = (
 ).split()
 
 
-@pytest.mark.parametrize("word", [*WORDS, "don't", "don\u2019t", "wouldn't", "dont", "should have"])
+@pytest.mark.parametrize(
+    "word",
+    [*WORDS, "don't", "don\u2019t", "mustn't", "mustn-t", "dont", "should have", "shouldhave"],
+)
 def test_every_refused_word_refuses_wherever_it_stands(word):
     after = read(f"Buy XYZ at 40, {word} so")
     assert (after.reading, after.reason) == (None, "refused-word")
@@ -272,9 +282,50 @@ def test_a_broken_up_word_refuses_in_a_heading(inside, reason):
     assert (statement.reading, statement.reason) == (None, reason)
 
 
-def test_more_text_after_the_price_gives_no_level():
-    statement = read("Buy XYZ at 40, should hold")
+@pytest.mark.parametrize(
+    "after",
+    [", should hold", "; should hold", " - should hold", " \u2013 fine", " (fine)", ", fine."],
+)
+def test_more_text_after_the_price_gives_no_level(after):
+    statement = read(f"Buy XYZ at 40{after}")
     assert (statement.reading, statement.reason) == (None, "word-after-price")
+
+
+@pytest.mark.parametrize("words", ["n o t so", "Fine, un! Less it falls", "un&shy;less"])
+def test_letters_apart_refuse_in_another_sentence_and_in_a_heading(words):
+    reason = "odd-character" if "&" in words else "refused-word"
+    beside = read(f"Buy XYZ at 40. So {words}")
+    assert (beside.reading, beside.reason) == (None, reason)
+    above = written(f"## Levels {words}\n\nBuy XYZ below 40.", "Buy XYZ below 40.")
+    assert (above.reading, above.reason) == (None, reason)
+
+
+def test_neighbouring_words_that_join_to_nothing_still_read():
+    statement = read("Buy XYZ at 40. A good level so far, and it is on the list")
+    assert (statement.reason, statement.reading.price) == (None, Decimal(40))
+
+
+def test_a_name_of_two_words_is_no_name_in_pieces():
+    reading = read("Buy crude oil at 40", symbol="crude oil").reading
+    assert (reading.instrument, reading.price) == ("crude oil", Decimal(40))
+
+
+@pytest.mark.parametrize(
+    "text", ["b-uy XYZ at 40", "Buy XYZ a-t 40", "Buy cop-per at 40", "XYZ sup-port is at 38"]
+)
+def test_a_word_of_a_shape_in_pieces_is_never_joined(text):
+    assert read(text).reason == "no-shape"
+
+
+def test_the_joined_reading_is_linear_in_the_text():
+    words, longest = 200_000, 10
+    line = "so " * words
+    pieces = 0
+    for piece in shapes.joined(line, longest):
+        assert len(piece.letters) <= longest
+        pieces += 1
+    assert words < pieces <= words * longest
+    assert shapes.forbidden((line,)) is None
 
 
 # --- What governs a passage ---
@@ -464,8 +515,8 @@ def test_the_alias_result_says_how_the_source_named_it(text, symbol, instrument,
 
 
 def test_a_name_that_does_not_carry_over_is_another_instrument_than_its_symbol():
-    assert read("Buy GGG at 40, like gold", symbol="GGG").reason == "second-instrument"
-    assert read("Buy XYZ at 40, like Example Mining").reason is None
+    assert read("Buy GGG at 40. Like gold", symbol="GGG").reason == "second-instrument"
+    assert read("Buy XYZ at 40. Like Example Mining").reason is None
 
 
 # --- The transcript ---
@@ -478,7 +529,7 @@ def test_a_name_that_does_not_carry_over_is_another_instrument_than_its_symbol()
         "Well, I buy XYZ below forty.",
         "XYZ looks good. We buy it under 40 dollars a share.",
         "XYZ looks good. We buy the stock below 40.",
-        "We buy Example Mining below 40, as in 2025.",
+        "We buy Example Mining below 40. As in 2025.",
         "Words of 90 pages. More words. More words. We buy XYZ below 40. Words. Words. Not 12.",
         "## Not a heading that counts\n\nJane Doe: We buy XYZ below 40.\n\nJane Doe: Fine.",
     ],
@@ -506,11 +557,14 @@ def test_a_transcript_window_that_says_the_level_confirms_it(spoken):
         ("We buy XYZ below 40. Right?", "transcript-window-refused"),
         ("We buy XYZ below 40. Or 35.", "transcript-window-refused"),
         ("We buy XYZ below 40. Like ABC.", "transcript-window-refused"),
+        ("We buy XYZ below 40. Like cop-per.", "transcript-window-refused"),
+        ("We buy XYZ below 40, should hold.", "transcript-no-shape"),
         ("Fine company. We buy it below 40.", "transcript-window-refused"),
         ("We buy ABC below 40. Like XYZ.", "transcript-other-level"),
         ("XYZ support is at the 40-day low.", "transcript-other-level"),
         ("We sell XYZ above 40.", "transcript-opposite-side"),
         ("We buy XYZ below 40. Others sell it.", "transcript-opposite-side"),
+        ("We buy XYZ below 40. Others se-ll it.", "transcript-opposite-side"),
         (
             "We buy XYZ below 40. Fine. Good. Nice. Sure. We sell XYZ at 40.",
             "transcript-opposite-side",
@@ -668,6 +722,138 @@ def test_a_character_outside_plain_ascii_refuses_in_a_sentence_and_a_heading(hid
     assert (after.reading, after.reason) == (None, "odd-character")
     above = written(f"## Levels {hidden} here\n\nBuy XYZ below 40.", "Buy XYZ below 40.")
     assert (above.reading, above.reason) == (None, "odd-character")
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "un\u2800less",  # a Braille blank
+        "un\U0001d159less",  # an unseen musical symbol
+        "no\u0332t",  # a combining mark that does not compose
+        "n\u24det",  # a circled o
+        "fine\u037e",  # a question mark that looks like a semicolon
+    ],
+)
+def test_a_symbol_or_a_mark_outside_the_list_refuses(hidden):
+    beside = read(f"Buy XYZ at 40. So {hidden} now")
+    assert (beside.reading, beside.reason) == (None, "odd-character")
+    above = written(f"## Levels {hidden} here\n\nBuy XYZ below 40.", "Buy XYZ below 40.")
+    assert (above.reading, above.reason) == (None, "odd-character")
+
+
+QUESTION_MARKS = "?\uff1f"
+
+
+@pytest.mark.parametrize("mark", sorted(set(rules.ALLOWED_PUNCTUATION) - set(QUESTION_MARKS)))
+def test_an_allowed_character_reads_in_a_harmless_place(mark):
+    statement = read(f"Buy XYZ at 40. Fine {mark} here")
+    assert (statement.reason, statement.reading.price) == (None, Decimal(40))
+
+
+@pytest.mark.parametrize("mark", QUESTION_MARKS)
+def test_a_question_mark_has_its_own_reason(mark):
+    assert read(f"Buy XYZ at 40. Fine {mark} here").reason == "question"
+
+
+def test_every_other_ascii_character_is_odd():
+    plain = {ch for ch in map(chr, range(128)) if not shapes.odd_character(ch)}
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    listed = ".,;:!?'\"()[]/%$&+-=#*_"
+    assert plain == {*letters, *letters.upper(), *"0123456789", " ", *listed}
+
+
+# --- What cleaning takes out leaves a mark ---
+
+
+@pytest.mark.parametrize("lost", ["\x0b", "\x0c", "\x1c", "\x85", "~~x~~", "<!-- x -->"])
+def test_what_is_taken_out_of_a_sentence_refuses_it(lost):
+    cell = read(f"Buy XYZ below 40{lost}.", "Buy XYZ below 40")
+    assert (cell.reading, cell.reason) == (None, "odd-character")
+    for text in (
+        f"Buy XYZ below 40{lost}.",
+        f"{lost}Buy XYZ below 40.",
+        f"- Buy XYZ below 40{lost}.",
+        f"| Idea |\n|---|\n| Buy XYZ below 40{lost}. |",
+    ):
+        statement = written(text, "Buy XYZ below 40")
+        assert (statement.reading, statement.reason) == (None, "odd-character"), text
+
+
+@pytest.mark.parametrize("lost", ["\x0b", "\x0c", "\x1c", "<!-- x -->"])
+@pytest.mark.parametrize(
+    "above", ["{}## Fine", "## Fine{}", "**Fine**{}", "Fine\n---{}", "Fine:{}", "- Fine{}\n  - So"]
+)
+def test_what_is_taken_out_of_a_governing_line_keeps_it_governing(above, lost):
+    bullet = "\n    - " if above.startswith("- ") else "\n\n"
+    text = f"{above.format(lost)}{bullet}Buy XYZ below 40."
+    statement = written(text, "Buy XYZ below 40.")
+    assert (statement.reading, statement.reason) == (None, "odd-character")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<!-- x -->\nBuy XYZ below 40.",
+        "## Fine\n\n  <!-- x\n\ny -->\n\nBuy XYZ below 40.",
+        "Buy XYZ\tbelow 40.\r\n\r\nFine.",
+    ],
+)
+def test_a_comment_on_its_own_lines_and_a_tab_leave_no_mark(text):
+    statement = written(text, "Buy XYZ below 40.")
+    assert (statement.reason, statement.reading.price) == (None, Decimal(40))
+
+
+# --- Indented code ---
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("Words.\n\n    Buy XYZ below 40.", "odd-character"),
+        ("Words.\n\n\tBuy XYZ below 40.", "odd-character"),
+        ("Words.\n\n    Fine. Buy XYZ below 40.", "odd-character"),
+        ("Words.\n\n    Fine\n\n    Buy XYZ below 40.", "odd-character"),
+        ("Words.\n\n    - Fine\n    - Buy XYZ below 40.", "odd-character"),
+        ("Words.\n\n    - Fine\n      Buy XYZ below 40.", "odd-character"),
+        ("Words.\n\n    - Fine\n\n      Buy XYZ below 40.", "odd-character"),
+        ("Words.\n\n    | Idea |\n    |---|\n    | Buy XYZ below 40. |", "odd-character"),
+        # its text still counts for what it governs
+        ("Words.\n\n    ## Fine\n\nBuy XYZ below 40.", "odd-character"),
+        ("Words.\n\n    We skip these:\n\n- Buy XYZ below 40.", "odd-character"),
+        # an indented mark opens no code block and ends none
+        (
+            "    ```\n\n## What not to do\n\n    ```\n\nBuy XYZ below 40.",
+            "refused-word",
+        ),
+        ("```\n    ```\nBuy XYZ below 40.\n```", "quote-not-found"),
+    ],
+)
+def test_indented_code_is_never_a_passage(text, reason):
+    statement = written(text, "Buy XYZ below 40.")
+    assert (statement.reading, statement.reason) == (None, reason)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- Buy XYZ below 40.\n\n    Fine so far.",
+        "- Buy XYZ below 40.\n    Fine so far.",
+        "- Fine\n\n    - Buy XYZ below 40.",
+        "Fine\n    so far. Buy XYZ below 40.",
+        "Words.\n\n    Fine\n\nBuy XYZ below 40.",
+    ],
+)
+def test_an_indented_line_that_is_no_code_reads(text):
+    statement = written(text, "Buy XYZ below 40.")
+    assert (statement.reason, statement.reading.price) == (None, Decimal(40))
+
+
+@pytest.mark.parametrize(
+    "block", ["```\n~~~\nNot this\n```", "````\n```\nNot this\n````", "~~~ text\nNot this\n~~~"]
+)
+def test_the_text_after_a_code_block_that_ended_reads(block):
+    statement = written(f"{block}\n\nBuy XYZ below 40.", "Buy XYZ below 40.")
+    assert (statement.reason, statement.reading.price) == (None, Decimal(40))
 
 
 def test_curly_quote_marks_and_dashes_stay_fine():

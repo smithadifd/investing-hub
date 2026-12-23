@@ -7,11 +7,12 @@ no guess and no repair: the first token that fits no shape refuses the sentence.
 from __future__ import annotations
 
 import re
-import unicodedata
-from collections.abc import Iterable, Sequence
+import string
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
+from itertools import pairwise
 
 from hub.dry_run import rules
 from hub.dry_run.aliases import Alias, fixed_names
@@ -25,6 +26,9 @@ NO_ENTRY = "no-entry"
 _NUMBER = re.compile(r"(\$)?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)(?![.,]?[0-9])(?!\w)")
 _WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*(?!\w)")
 _RUN = re.compile(r"\w+")
+_LETTERS = re.compile(r"[^\W\d_]+")
+# Two characters at least, so that "M&A;" is none.
+_ENTITY = re.compile(r"&(?:#\w+|\w{2,});")
 _CAPITALS = re.compile(r"(?<![\w$])[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?(?!\w)")
 _DOLLAR_TICKER = re.compile(r"\$[A-Za-z]{1,5}(?:[.\-][A-Za-z]{1,2})?(?!\w)")
 _QUESTION_MARKS = "?\u00bf\u037e\u061f\u203d\uff1f"
@@ -285,31 +289,82 @@ def _join_spelled(text: str, tokens: list[Token]) -> list[Token]:
 
 
 def odd_character(text: str) -> bool:
-    """A backtick, an ASCII control, or a letter, number, mark or unseen character outside ASCII.
+    """Anything but ASCII letters, digits, the space and the listed punctuation.
 
-    Code is never a passage, and a look-alike or accented letter could hide a refused word.
+    An HTML entity is such a character written out ("&shy;"), so it is odd too.
     """
+    allowed = {*string.ascii_letters, *string.digits, " ", *rules.ALLOWED_PUNCTUATION}
     for ch in text:
-        category = unicodedata.category(ch)
-        if ch == "`" or category == "Cc":
+        if ch not in allowed:
             return True
-        if not ch.isascii() and category[0] in "LNMC":
-            return True
-    return False
+    return _ENTITY.search(text) is not None
+
+
+@dataclass(frozen=True)
+class Piece:
+    """One or more neighbouring runs of letters, written together in lower case."""
+
+    letters: str
+    runs: int
+    start: int
+    end: int
+
+
+def joined(text: str, longest: int, start: int = 0) -> Iterator[Piece]:
+    """Every run of letters from ``start`` on, and it with the runs after it, whatever is between.
+
+    No piece is longer than ``longest`` letters, so a run opens at most that many pieces and the
+    walk is linear in the text. Only lists that refuse may read this: a word of a shape is whole.
+    """
+    runs = [(m.start(), m.end(), m.group().casefold()) for m in _LETTERS.finditer(text, start)]
+    for first in range(len(runs)):
+        letters = ""
+        for last in range(first, len(runs)):
+            letters_after = len(letters) + len(runs[last][2])
+            if letters_after > longest:
+                break
+            letters += runs[last][2]
+            yield Piece(letters, last - first + 1, runs[first][0], runs[last][1])
+
+
+Span = tuple[int, int]
+
+
+def _inside(piece: Piece, spans: Sequence[Span]) -> bool:
+    return any(start <= piece.start and piece.end <= end for start, end in spans)
+
+
+def holds_word(
+    text: str, words: Collection[str], *, start: int = 0, names: Sequence[Span] = ()
+) -> bool:
+    """Whether a listed word stands in the text, whole or broken up, outside the ``names``."""
+    longest = max(len(word) for word in words)
+    return any(
+        piece.letters in words and not _inside(piece, names)
+        for piece in joined(text, longest, start)
+    )
 
 
 def refused_word(text: str) -> bool:
-    words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)*", text.casefold())
-    if any(word.endswith(rules.REFUSED_SUFFIX) for word in words):
+    runs = _LETTERS.findall(text.casefold())
+    before, last = rules.REFUSED_SUFFIX.split("'")
+    if any(left.endswith(before) and right == last for left, right in pairwise(runs)):
         return True
-    parts = [part for word in words for part in word.split("'")]
-    refused = {*rules.REFUSED_WORDS, *rules.REFUSED_WITHOUT_APOSTROPHE}
-    if refused.intersection(parts):
-        return True
+    phrases = ("".join(phrase) for phrase in rules.REFUSED_PHRASES)
+    return holds_word(text, {*rules.REFUSED_WORDS, *rules.REFUSED_WITHOUT_APOSTROPHE, *phrases})
+
+
+def broken_name(text: str, aliases: Sequence[Alias]) -> bool:
+    """Whether a listed instrument name stands here in pieces, or as one word when it is several."""
+    names = [_LETTERS.findall(name.casefold()) for name in fixed_names()]
+    names += [_LETTERS.findall(alias.name.casefold()) for alias in aliases]
+    every = {"".join(name) for name in names if name}
+    several = {"".join(name) for name in names if len(name) > 1}
+    # What is found as a name is one already, spaces and marks included.
+    found = [(mention.start, mention.end) for mention in find_mentions(text, aliases)]
     return any(
-        tuple(parts[at : at + len(phrase)]) == tuple(phrase)
-        for phrase in rules.REFUSED_PHRASES
-        for at in range(len(parts))
+        piece.letters in (every if piece.runs > 1 else several) and not _inside(piece, found)
+        for piece in joined(text, max(map(len, every)))
     )
 
 
@@ -390,6 +445,7 @@ class _Sentence:
     """A cursor over one sentence's tokens. Every step takes one part of a shape or refuses."""
 
     def __init__(self, text: str, tokens: list[Token], transcript: bool) -> None:
+        self.text = text
         self.tokens = tokens
         self.transcript = transcript
         self.at = 0
@@ -504,9 +560,12 @@ class _Sentence:
         return self.function() or self.price()
 
     def end(self, side: str) -> None:
-        """What may follow the price, then the sentence's end, a comma or a semicolon."""
-        rest = [token.word for token in self.tokens[self.at :]]
-        if set(rest) & set(rules.TURNING_WORDS[side]):
+        """What may follow the price, then the sentence's end: no other text stands after it."""
+        after = self.token()
+        names = [(token.start, token.end) for token in self.tokens if token.mention is not None]
+        if after is not None and holds_word(
+            self.text, rules.TURNING_WORDS[side], start=after.start, names=names
+        ):
             raise _No("turned-side")
         if self.word() == "a" and self.word(1) == "share":
             self.at += 2
@@ -515,7 +574,7 @@ class _Sentence:
         if self.word() == "or" and self.word(1) in rules.AFTER_PRICE_OR[side]:
             self.at += 2
         last = self.at == len(self.tokens) - 1 and self.mark() in (".", "!")
-        if self.token() is not None and not last and self.mark() not in (",", ";"):
+        if self.token() is not None and not last:
             raise _No("word-after-price")
 
     def read(self) -> Shape:

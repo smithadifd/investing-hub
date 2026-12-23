@@ -76,8 +76,17 @@ that holds one is taken whole, because a code span can run over several sentence
 several places must give one reading in all of them. Bullets nested more than 32 deep make the whole
 item unreadable.
 
-**The passage must match one accepted shape.** Code reads instrument, side and number itself, and the
-model's fields must agree.
+A line indented by four or more spaces after a blank line and outside a list is code too. It is never a
+passage, but its text still counts for what it governs, so a heading or an introducing line written
+that way refuses what stands under it. A fence mark indented that far outside a list opens no code block
+and ends none.
+
+**What is taken out leaves a mark.** Before a text is judged, struck-out words, a comment inside a line
+and every control character except the line break and the tab are replaced by a mark that refuses the
+passage. A comment alone on its line or lines is dropped. A tab counts as a space.
+
+**The passage must match one accepted shape.** The sentence that states the level matches it from its
+first word to its last. Code reads instrument, side and number itself, and the model's fields must agree.
 
 | Shape | Example |
 |---|---|
@@ -91,16 +100,18 @@ model's fields must agree.
 - **The direction word must fit the side.** "Buy XYZ above 50" (a breakout) and "sell XYZ under 38" (a
   stop) match no shape: they mean the opposite alert.
 - **The shape starts its sentence, bullet or cell.** Only a list number, a date, an article or "we" may
-  stand before it. So "it is too late to buy ..." does not match. A date here needs a day, or a year
-  with its month: "May buy XYZ at 40" is no date followed by a buy.
+  stand before it. So "it is too late to buy ..." does not match. A date here is a day with its month, a
+  month with its year, or a quarter or half year ("Q1", "H2 2026"): "May buy XYZ at 40" is no date
+  followed by a buy.
 - **Buy side:** buy, add, accumulate, support, entry. **Sell side:** sell, trim, target, resistance.
 - Nothing but articles and the word "price" or "level" may stand between the parts of a shape.
 - **After the price** may come "a share" or "area", then "or better", or "or lower" on the buy side and
-  "or higher" on the sell side. Then the sentence ends, or a comma or semicolon follows. Any other
-  next word fails the shape.
-- **No word that turns the side round anywhere after the price in its sentence:** for a buy higher,
-  above, over, more, up; for a sell lower, below, under, less, down. "Buy XYZ at 40, or higher" means
-  the opposite alert.
+  "or higher" on the sell side. Then the sentence ends, with or without a full stop or an exclamation
+  mark. Any more text fails the shape, after a comma, a semicolon, a dash or a bracket too: "Buy XYZ at
+  40, should hold" gives no level.
+- A word after the price that turns the side round has its own reason: for a buy higher, above, over,
+  more, up; for a sell lower, below, under, less, down. "Buy XYZ at 40, or higher" means the opposite
+  alert.
 - Functions, closed list: N-day low, N-day high, N-day average, worked out later from daily closes.
 - A bare number from 1900 to 2099 where a price should stand may be a year and is refused. So is a
   price with a unit or a run-on ("40k", "40 million", "40,5"), a range whose first number is not the
@@ -116,16 +127,26 @@ model's fields must agree.
    percentages are allowed.
 3. No question mark, and no word from a closed list of negations, conditions, past tenses, reported
    speech and option terms ("not", "unless", "if", "was", "said", "strike" and so on).
-4. Plain letters and digits only: no letter, digit, combining or invisible character outside ASCII,
-   no ASCII control character and no backtick. A look-alike or an accent could hide one of the above,
-   so an accented name is refused too. Curly quote marks and dashes are fine.
+4. Listed characters only: ASCII letters and digits, the space, and a closed list of punctuation with the
+   en and em dash. Everything else refuses: a letter, digit, symbol, mark or invisible character outside
+   ASCII, a control character other than the line break and the tab, a backtick, tilde, backslash, pipe,
+   angle or curly bracket, `^`, `@` and an HTML entity. One of them could hide a word above, so an
+   accented name is refused too. Curly quote marks are read as straight ones, and any wider or narrower
+   space as a space.
+
+**A refused word in pieces is still that word.** Code writes every two or more neighbouring runs of letters
+together, whatever stands between them, and compares the result with the lists: "un-less", "n o t" and
+"un. Less" refuse, over the end of a sentence too. The words that turn the side round, the words of the
+other side in a transcript and the names of instruments are looked for in the same way. A word that is
+part of a shape is only ever read whole, so joining can refuse a text and never make it a level. It also
+refuses a few good ones: "a go" is "ago", and "we're" is "were".
 
 Anything that fails is `cannot-tell`, with the reason and the passage. **This is strict on purpose.** It
 will turn away good sentences ("add if it drops to 40"). Section 9 measures how many.
 
-After a comma or semicolon the rest of the sentence is checked against the closed lists only and is
-not read for a shape ("Buy XYZ at 40, should hold" is read). The count shows whether the lists need
-more words.
+The lists serve the text that has no shape to match: headings, the line that introduces a list, the other
+sentences of a bullet or cell and those of a transcript window. **One thing is left open there:** a refused
+word that is misspelled, or written in another language, is not seen.
 
 **Podcasts: the transcript is the source.** The analysis is written by a model, so its passage only
 says where to look. A speaker's name is dropped before reading only when it is two to four capitalised

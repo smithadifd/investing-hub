@@ -79,6 +79,10 @@ TURNING_WORDS = {
     SELL: ("lower", "below", "under", "less", "down"),
 }
 
+# Besides ASCII letters and digits and the space, all a passage may hold: ASCII punctuation, the
+# en and em dash, and the full-width question mark, which refuses as a question.
+ALLOWED_PUNCTUATION = ".,;:!?'\"()[]/%$&+-=#*_\u2013\u2014\uff1f"
+
 REFUSED_WORDS = (
     "not",
     "cannot",

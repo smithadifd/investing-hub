@@ -99,7 +99,9 @@ Judged = tuple[shapes.Shape | None, str | None]
 def judge_passage(passage: passages.Passage, aliases: Sequence[Alias]) -> Judged:
     """The one shape a written passage holds, or the reason it gives no level."""
     texts = (*passage.sentences, *passage.headings)
-    reason = shapes.forbidden(texts)
+    # Together the sentences also show a word that a sentence's end breaks up.
+    whole = (*texts, passage.text)
+    reason = shapes.forbidden(whole)
     if reason is not None:
         return None, reason
     tokens = [shapes.tokenise(text, aliases) for text in texts]
@@ -116,6 +118,8 @@ def judge_passage(passage: passages.Passage, aliases: Sequence[Alias]) -> Judged
     ((place, shape),) = matched
     named = {mention.key for text in texts for mention in shapes.find_mentions(text, aliases)}
     if shape.mention is None or named != {shape.mention.key}:
+        return None, "second-instrument"
+    if any(shapes.broken_name(text, aliases) for text in whole):
         return None, "second-instrument"
     for at, text in enumerate(texts):
         if shapes.other_number(text, tokens[at], shape.used if at == place else (), set()):
@@ -217,7 +221,9 @@ def check_transcript(
         # Where the number's sentence states a level, no sentence around it may turn it round;
         # elsewhere the number may be a count, so only its own sentence is asked.
         near = span if shape is not None else (at,)
-        if same and opposite & {token.word for i in near for token in transcript.tokens[i]}:
+        said = " ".join(transcript.sentences[i] for i in near)
+        names = [(mention.start, mention.end) for mention in shapes.find_mentions(said, aliases)]
+        if same and shapes.holds_word(said, opposite, names=names):
             return None, "transcript-opposite-side"
         if shape is None:
             reasons.add("transcript-no-shape")
@@ -233,7 +239,8 @@ def check_transcript(
         if (
             not same
             or len(same) != len(named)
-            or shapes.forbidden(window) is not None
+            or shapes.forbidden((" ".join(window),)) is not None
+            or shapes.broken_name(" ".join(window), aliases)
             or any(
                 shapes.other_number(
                     transcript.sentences[i], transcript.tokens[i], used if i == at else (), numbers

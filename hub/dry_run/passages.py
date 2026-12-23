@@ -14,7 +14,12 @@ from hub.dry_run import rules
 _QUOTE_MARKS = str.maketrans(
     {"\u2018": "'", "\u2019": "'", "\u02bc": "'", "\u00b4": "'", "\u201c": '"', "\u201d": '"'}
 )
-_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
+# Stands where something was taken out. It is no allowed character, so what holds it refuses.
+MARK = "\ufffd"
+# Characters that cleaning would lose: every control character but the line break and the tab,
+# the other line separators, and two that Unicode turns into a plain semicolon and a plain K.
+_LOST = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u037e\u212a]")
+_COMMENT = re.compile(r"(^[ \t]*)?<!--.*?(?:-->|\Z)([ \t]*$)?", re.S | re.M)
 _STRUCK = re.compile(r"~~.*?(?:~~|\Z)", re.S)
 _LINK = re.compile(r"\[([^\[\]]*)\]\([^()\s]*\)")
 _EMPHASIS = (
@@ -23,6 +28,7 @@ _EMPHASIS = (
     re.compile(r"\*(?=\S)([^*]+?)(?<=\S)\*"),
     re.compile(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)"),
 )
+CODE_INDENT = 4  # a line indented this far, after a blank one and outside a list, is code
 _LIST_NUMBER = re.compile(r"\(?[0-9]{1,3}[.)]\s+")
 _BULLET = re.compile(r"(?:[-*+]|[0-9]{1,3}[.)])\s+")
 _HEADING = re.compile(r"(#{1,6})\s+(.*?)\s*#*")
@@ -38,16 +44,40 @@ _SPEAKER = re.compile(r"([A-Z][\w.'-]*(?: [A-Z][\w.'-]*){1,3}): +")
 
 
 def clean(text: str) -> str:
-    """One line of plain text: straight quote marks, no paired emphasis, no struck-out words.
+    """One line of plain text: straight quote marks and no paired emphasis.
 
-    Backticks stay, so that code is refused and never read as ordinary text.
+    Struck-out words and control characters leave a mark. Backticks stay, so that code is
+    refused and never read as ordinary text.
     """
+    text = _LOST.sub(MARK, text)
     text = unicodedata.normalize("NFC", text).translate(_QUOTE_MARKS)
-    text = _STRUCK.sub(" ~ ", text)
+    text = _STRUCK.sub(MARK, text)
     text = _LINK.sub(r"\1", text)
     for pattern in _EMPHASIS:
         text = pattern.sub(r"\1", text)
     return " ".join(text.split())
+
+
+def _lines(text: str) -> list[str]:
+    """The lines, with a mark for each lost character and each comment inside a line.
+
+    A comment alone on its line or lines leaves an empty one.
+    """
+
+    def without(comment: re.Match[str]) -> str:
+        before, after = comment.groups()
+        if before is not None and after is not None:
+            return " "
+        return f"{before or ''}{MARK}{after or ''}"
+
+    text = _LOST.sub(MARK, text.replace("\r\n", "\n").replace("\r", "\n"))
+    return _COMMENT.sub(without, text).splitlines()
+
+
+def _kept(line: str, start: int, end: int, code: bool) -> str:
+    """A part of a line; a mark outside the part, or a line of code, marks the part."""
+    before = MARK if code or MARK in line[:start] else ""
+    return before + line[start:end] + (MARK if MARK in line[end:] else "")
 
 
 def split_cells(line: str) -> list[str]:
@@ -111,6 +141,7 @@ class _Block:
     children: list[_Block] = field(default_factory=list)
     labels: tuple[str, ...] = ()
     depth: int = 0  # how deep a bullet is nested, 1 for an outermost one
+    code: bool = False  # an indented code block
 
     @property
     def raw(self) -> str:
@@ -131,12 +162,22 @@ def _blocks(text: str) -> list[_Block]:
     items: list[_Block] = []  # the open bullets, outermost first; ``level`` is the indent
     columns: list[str] | None = None
     fence = ""  # the marks that opened the code block we are in
-    quoted = blank = False
-    for raw in _COMMENT.sub(" ", text).splitlines():
+    quoted = blank = code = listed = False
+    for raw in _lines(text):
         line = raw.expandtabs(4)
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip())
-        marks = _FENCE.fullmatch(stripped)
+        # What a line is, is judged without its marks; its text keeps them.
+        bare = line.replace(MARK, " ")
+        stripped = bare.strip()
+        indent = len(bare) - len(bare.lstrip())
+        end = indent + len(stripped)
+        if not fence:
+            # A bullet in a code block is no list: what is indented under it is code too.
+            listed = not code and bool(items) and items[0].level < indent
+        far = indent >= CODE_INDENT and not listed
+        # Indented that far a fence mark is text, and so is one after another character.
+        marks = None
+        if not far and MARK not in line[:indent]:
+            marks = _FENCE.fullmatch(line[indent:].strip())
         if fence:
             # Only the same mark, at least as long and alone on its line, ends a code block.
             if marks and marks.group(1).startswith(fence) and not marks.group(2).strip():
@@ -145,32 +186,41 @@ def _blocks(text: str) -> list[_Block]:
         # Backticks with more backticks on the line are code within a line, not a block.
         if marks and not (marks.group(1)[0] == "`" and "`" in marks.group(2)):
             fence = marks.group(1)
-            paragraph, items, columns, quoted = None, [], None, False
+            paragraph, items, columns, quoted, code = None, [], None, False, False
             continue
-        if not stripped:
+        if not line.strip():
             paragraph, columns, quoted, blank = None, None, False, True
             continue
         after_blank, blank = blank, False
+        was_code = code
+        opens = after_blank or (paragraph is None and not items)
+        code = far and (was_code or opens)
+        if was_code and not code:
+            items, columns = [], None
         if paragraph is not None and re.fullmatch(r"=+|-{2,}", stripped):
             paragraph.kind = "heading"
             paragraph.level = 1 if stripped[0] == "=" else 2
+            paragraph.parts.append(_kept(line, indent, indent, code))
             paragraph = None
             continue
-        if _RULE.fullmatch(stripped):
+        if _RULE.fullmatch(stripped) and not code and MARK not in line:
             out.append(_Block("break", []))
             paragraph, items, columns, quoted = None, [], None, False
             continue
         heading = _HEADING.fullmatch(stripped)
         if heading:
-            out.append(_Block("heading", [heading.group(2)], level=len(heading.group(1))))
+            title = _kept(line, indent + heading.start(2), indent + heading.end(2), code)
+            out.append(_Block("heading", [title], level=len(heading.group(1))))
             paragraph, items, columns, quoted = None, [], None, False
             continue
         if stripped.startswith("|"):
             paragraph, items, quoted = None, [], False
+            cells = split_cells(line[indent:end])
+            if code or MARK in line[:indent] + line[end:]:
+                cells = [MARK + cell for cell in cells]
             if columns is None:
-                columns = split_cells(stripped)
+                columns = cells
             elif not _TABLE_RULE.fullmatch(stripped):
-                cells = split_cells(stripped)
                 for number, cell in enumerate(cells):
                     labels = (*columns[number : number + 1], *(cells[:1] if number else ()))
                     out.append(_Block("cell", [cell], labels=tuple(labels)))
@@ -185,9 +235,8 @@ def _blocks(text: str) -> list[_Block]:
         if item:
             while items and items[-1].level >= indent:
                 items.pop()
-            block = _Block(
-                "item", [item.group(1)], level=indent, parent=items[-1] if items else None
-            )
+            said = _kept(line, indent + item.start(1), indent + item.end(1), code)
+            block = _Block("item", [said], level=indent, parent=items[-1] if items else None)
             if items:
                 items[-1].children.append(block)
             items.append(block)
@@ -198,12 +247,13 @@ def _blocks(text: str) -> list[_Block]:
         if items and after_blank:
             while items and items[-1].level >= indent:
                 items.pop()
+        said = _kept(line, indent, end, code)
         if items:
-            items[-1].parts.append(stripped)
+            items[-1].parts.append(said)
         elif paragraph is not None:
-            paragraph.parts.append(stripped)
+            paragraph.parts.append(said)
         else:
-            paragraph = _Block("paragraph", [stripped])
+            paragraph = _Block("paragraph", [said], code=code)
             out.append(paragraph)
     return out
 
@@ -236,16 +286,17 @@ def markdown_units(text: str) -> list[Unit]:
             continue
         above = [title for _, title in headings]
         if block.kind == "paragraph":
-            if _BOLD_LINE.fullmatch(block.raw):  # a line in bold alone is used as a heading
+            # A line in bold alone is used as a heading.
+            if _BOLD_LINE.fullmatch(block.raw.replace(MARK, " ").strip()):
                 headings = [(level, title) for level, title in headings if level < 7]
                 headings.append((7, block.text))
                 intro = None
                 continue
-            if intro is not None and intro.endswith(":"):
+            if intro is not None and intro.rstrip(f"{MARK} ").endswith(":"):
                 above.append(intro)
             intro = block.text
             # A code span may run over several sentences: then all of them are the passage.
-            code = "`" in block.text
+            code = block.code or "`" in block.text
             units.append(Unit(tuple(split_sentences(block.text)), tuple(above), whole=code))
             continue
         if intro is not None:
@@ -302,7 +353,7 @@ def transcript_sentences(text: str) -> list[str]:
     """
     paragraphs: list[str] = []
     lines: list[str] = []
-    for raw in [*_COMMENT.sub(" ", text).splitlines(), ""]:
+    for raw in [*_lines(text), ""]:
         stripped = raw.strip()
         if stripped and not stripped.startswith("#"):
             lines.append(stripped)
