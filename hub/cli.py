@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ from hub import (
     importer,
     letter,
     levels,
+    levels_check,
     observations,
     preflight,
     producers,
@@ -757,23 +759,104 @@ def _symbol(text: str) -> str:
     return text
 
 
+def _whole_number(text: str) -> int:
+    if not (text.isascii() and text.isdigit()):
+        raise argparse.ArgumentTypeError("a whole number is needed")
+    return int(text)
+
+
+def _request_limit(text: str) -> int:
+    value = _whole_number(text)
+    if not 1 <= value <= levels_check.MAX_LIMIT:
+        raise argparse.ArgumentTypeError(f"must be from 1 to {levels_check.MAX_LIMIT}")
+    return value
+
+
 def _levels_args(parser: argparse.ArgumentParser) -> None:
     _db_path_arg(parser)
+    form = parser.add_mutually_exclusive_group(required=True)
+    form.add_argument(
+        "symbol", type=_symbol, nargs="?", metavar="SYMBOL", help="the symbol, as IC writes it"
+    )
+    form.add_argument(
+        "--check",
+        action="store_true",
+        help="ask the price source about the splits of every symbol with a level to compare, and"
+        " store a note for each level proven to be from before one",
+    )
+    form.add_argument(
+        "--stale",
+        action="store_true",
+        help="list the open notes and the symbols the last check did not check",
+    )
+    form.add_argument(
+        "--leave",
+        type=_whole_number,
+        metavar="ID",
+        help="close the note with this number: the level stays as it is",
+    )
     parser.add_argument(
-        "symbol", type=_symbol, metavar="SYMBOL", help="the symbol, as IC writes it"
+        "--max",
+        type=_request_limit,
+        metavar="N",
+        help=f"with --check: the most requests of one run, 1 to {levels_check.MAX_LIMIT}"
+        f" (default: {levels_check.DEFAULT_LIMIT})",
     )
     parser.add_argument(
         "--titles",
         action="store_true",
         help="also show watchlist names and zone tiers (hidden by default)",
     )
+    parser.set_defaults(usage_error=parser.error)
+
+
+def _levels_notes(args: argparse.Namespace) -> int:
+    """The three forms that keep notes on splits. Only ``--check`` asks the network."""
+    name = "levels"
+    try:
+        conn = _open_existing(name, args.db)
+        if isinstance(conn, int):
+            return conn
+        try:
+            store.require_schema(conn, levels_check.SCHEMA_VERSION, name)
+            if args.stale:
+                return levels_check.show_stale(
+                    conn, now=wake.utc_now(), titles=args.titles, show=print
+                )
+            if args.leave is not None:
+                levels_check.leave(conn, args.leave, now=wake.utc_now(), who=read_send.login_name())
+                print(f"note {args.leave} closed: the level is left as it is")
+                return 0
+            with wake.run_lock(levels_check.lock_path(args.db)):
+                return levels_check.check(
+                    conn,
+                    levels_check.read_pack(),
+                    limit=levels_check.DEFAULT_LIMIT if args.max is None else args.max,
+                    fetch=bars.fetch_text,
+                    clock=wake.utc_now,
+                    sleep=time.sleep,
+                    show=print,
+                )
+        finally:
+            conn.close()
+    except wake.LockHeld:
+        return _fail(name, "another check is running; nothing was asked, try again when it ends")
+    except (levels_check.PackError, store.StoreError, sqlite3.Error, OSError) as exc:
+        return _fail(name, exc)
 
 
 def cmd_levels(args: argparse.Namespace) -> int:
     """State facts about one symbol's levels in the cached pack. Writes nothing, needs no token.
 
-    Asks the price source once, and only when at least one level can be compared.
+    Asks the price source once, and only when at least one level can be compared. Without a symbol
+    it is one of the forms that keep notes on splits (``hub/levels_check.py``).
     """
+    if args.max is not None and not args.check:
+        args.usage_error("--max goes only with --check")
+    if args.titles and (args.check or args.leave is not None):
+        args.usage_error("--titles goes only with a symbol or --stale")
+    if args.symbol is None:
+        return _levels_notes(args)
     cached = ic.read_cached_pack()
     if cached is None:
         return _fail("levels", f"no readable pack in {ic.PACK_DIR} (run `hub ic pull`)")
@@ -1699,7 +1782,11 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
         ),
     },
     None: {
-        "levels": ("state facts about one symbol's levels against a year of closes", cmd_levels),
+        "levels": (
+            "state facts about one symbol's levels against a year of closes;"
+            " --check, --stale and --leave keep notes on levels from before a split",
+            cmd_levels,
+        ),
         "session-open": ("run the session-open checks", cmd_session_open),
         "sweep": ("say what was checked, then what was found (coverage first)", cmd_sweep),
         "wake": ("run the sweep when an analysis has landed, and once a day", cmd_wake),

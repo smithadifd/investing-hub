@@ -20,7 +20,9 @@ in `config.yaml`, else 30), and one `WARN` line per problem. It warns when the c
 older than `session_open.pack_warn_hours` (default 24), aged from the older of its
 `generated_at` and `fetched_at`, and when `IC_PACK_TOKEN` is set in the session. It prints one
 `WARN read delivery` line (date, delivery id and the command to run; no content, address or
-sender error) for each read delivery left `pending`, `unknown` or `failed`, however old. It never writes
+sender error) for each read delivery left `pending`, `unknown` or `failed`, however old. One
+`levels:` line says how many levels are noted as from before a split and how many symbols the last
+check did not check (`docs/levels.md`); it holds no symbol and no value. It never writes
 anything and always exits 0. `.claude/settings.json` runs it as the `SessionStart` hook, so its
 output opens every session; the hook falls back to `python3 -m hub` and never fails the session
 if `hub` is absent. The hook does not pull the pack: it reports the age of the cached one. A
@@ -29,6 +31,7 @@ fresh pack comes from `hub ic pull` in the session or from a scheduled `hub ic p
 The finding writers and `hub pulse write` refuse a store below 0008 with a line naming `hub db
 migrate`, `hub sweep` refuses one below 0012 (`--dry-run` reads either) and `hub read write`
 refuses one below 0012, `hub read send` (and `settle`) one below 0014 and `hub wake` one below
-0015, or below 0016 with `digest.mode: preview`; `hub producers list` and `hub session-open` still
+0015, or below 0016 with `digest.mode: preview`. `hub levels --check`, `--stale` and `--leave`
+refuse one below 0017; `hub levels SYMBOL`, `hub producers list` and `hub session-open` still
 work on it. Below 0011 a pull still pulls but skips the IC write check with one line naming `hub db
 migrate`, and `hub ic writes settle` refuses.
