@@ -623,3 +623,31 @@ def test_a_key_written_twice_in_the_alias_table_is_refused(tmp_path, table):
     path.write_text(table, encoding="utf-8")
     with pytest.raises(AliasError, match="written twice"):
         load_aliases(path)
+
+
+def test_an_analysis_with_unknown_markup_costs_its_own_item_only(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    good = "Buy XYZ below 40."
+    root = episode(tmp_path / "mv", f"<details>\n\n{good}\n\n</details>", spoken=f"We {good}")
+    episode(root, good, number=902, spoken="We buy XYZ below 40.")
+    asked = []
+
+    def ask(prompt, model):
+        asked.append(model)
+        return answer(proposal(good))
+
+    report = count.run_count(
+        on=ON,
+        periods=1,
+        model=MODEL,
+        ask=ask,
+        mv_analyst_root=root,
+        week_ahead_root=ledger(tmp_path),
+    )
+    found = tally(report, "mv-analyst", date(2026, 2, 2))
+    assert found.outcomes == {"read": 1, "not-read: source-unreadable": 1}
+    assert (found.matched, len(asked)) == (1, 1)
+    assert report.problems == (
+        "mv-analyst: 1 item(s) not read: source-unreadable (markup this reading does not know)",
+    )
+    assert "INCOMPLETE" in count.render(report)

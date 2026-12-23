@@ -979,3 +979,108 @@ def test_bullets_nested_past_the_limit_are_refused_before_any_call():
         item = SourceItem(MV_ANALYST, "i", DAY, nested(depth), transcript="Words.")
         result = read_item(item, ALIASES, lambda *_: '{"passages": []}', MODEL)
         assert result.outcome == outcome
+
+
+# --- Markup this reading does not know ---
+
+NOT_KNOWN = "markup this reading does not know"
+AVOID = "\n\n## What not to do\n\n"
+
+
+def analysed(text: str, spoken: str = "We buy XYZ at 40.") -> tuple[ItemReading, int]:
+    """An analysis read with a stand-in that finds "Buy XYZ at 40", and how often it was asked."""
+    entry = {"quote": "Buy XYZ at 40", "symbol": "XYZ", "kind": "price", "side": "buy"}
+    asked = []
+
+    def ask(*_args):
+        asked.append(1)
+        return json.dumps({"passages": [entry]})
+
+    item = SourceItem(MV_ANALYST, "item", DAY, text, transcript=spoken)
+    return read_item(item, ALIASES, ask, MODEL), len(asked)
+
+
+def check_not_read(result: ItemReading, asked: int) -> None:
+    assert [s.reading for s in result.statements if s.reading is not None] == []
+    found = (result.outcome, result.reason, result.detail, asked)
+    assert found == (NOT_READ, "source-unreadable", NOT_KNOWN, 0)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            f"- ```\n  a\n  ```{AVOID}- ```\n  b\n  ```\n\nBuy XYZ at 40.", id="block-in-a-bullet"
+        ),
+        pytest.param(
+            f"```\n<!--\n```{AVOID}```\n-->\n```\n\nBuy XYZ at 40.", id="comment-over-code-blocks"
+        ),
+        pytest.param("Buy XYZ at 40\n<!-- x -->\nunless it falls.", id="comment-on-its-line"),
+        pytest.param("Buy XYZ at 40\n<!-- x\nunless it falls.", id="comment-never-closed"),
+        pytest.param(
+            "<details>\n<summary>What not to do</summary>\n\nBuy XYZ at 40.\n\n</details>",
+            id="html-block",
+        ),
+        pytest.param("~~We thought:\n\nBuy XYZ at 40.\n\nSo far~~", id="struck-paragraphs"),
+        pytest.param("- ~~Fine\n- Buy XYZ at 40\n- So far~~", id="struck-bullets"),
+    ],
+)
+def test_markup_that_hides_a_meaning_makes_the_item_not_read(text):
+    check_not_read(*analysed(text))
+
+
+@pytest.mark.parametrize("text", ["```\n<!-- x -->\n```\n\nBuy XYZ at 40.", "Buy XYZ at 40. <!--"])
+def test_a_comment_anywhere_makes_the_item_not_read(text):
+    check_not_read(*analysed(text))
+
+
+def test_a_comment_in_the_transcript_makes_the_item_not_read():
+    check_not_read(*analysed("Buy XYZ at 40.", "We buy XYZ at 40.\n\n<!-- x -->\n\nFine."))
+
+
+@pytest.mark.parametrize("opens", ["- ```", "* ~~~", "12) ````", "> ```", ">~~~", "- 1. ```"])
+def test_a_fence_mark_after_a_list_or_quote_mark_makes_the_item_not_read(opens):
+    check_not_read(*analysed(f"Buy XYZ at 40.\n\n{opens}"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Buy XYZ at 40.\n\n```\na",
+        "Buy XYZ at 40.\n\n```\na\n~~~",
+        # a list that ends ends its code block too, which was never closed
+        f"- Fine\n  ```\n  a{AVOID}- Fine\n  ```\n  b\n\nBuy XYZ at 40.",
+        f"- Fine\n  ```\n  a{AVOID}- Fine\n  ```\n\nBuy XYZ at 40.",
+    ],
+)
+def test_a_code_block_that_is_never_closed_makes_the_item_not_read(text):
+    check_not_read(*analysed(text))
+
+
+@pytest.mark.parametrize("line", ["<p>", "</p>", "<!DOCTYPE html>", "<?x ?>", "    <p>"])
+def test_a_line_that_begins_with_a_tag_makes_the_item_not_read(line):
+    check_not_read(*analysed(f"Buy XYZ at 40.\n\n{line}"))
+
+
+@pytest.mark.parametrize("line", ["We ~~thought", "~~So~~ far ~~and", "| a | ~~b |", "So ~~~"])
+def test_struck_out_text_left_open_on_its_line_makes_the_item_not_read(line):
+    check_not_read(*analysed(f"Buy XYZ at 40.\n\n{line}"))
+
+
+@pytest.mark.parametrize(
+    "beside",
+    [
+        "```\n<b>\n~~\n- ~~~\n```",
+        "~~~ text\n<b>\n~~~",
+        "- Fine\n  ```\n  <b>\n\n    a\n  ```",
+        "Fine <b>so</b> far.",
+        "Fine ~~so~~ far &amp; 3 < 4.",
+        "< 4 and <3",
+    ],
+)
+def test_markup_the_reading_knows_leaves_the_rest_readable(beside):
+    for text in (f"- Buy XYZ at 40\n\n## So\n\n{beside}", f"{beside}\n\n## So\n\n- Buy XYZ at 40"):
+        result, asked = analysed(text)
+        assert (result.outcome, asked) == (READ, 1)
+        (statement,) = result.statements
+        assert (statement.reason, statement.reading.price) == (None, Decimal(40))
