@@ -124,6 +124,7 @@ def test_a_failure_while_looking_for_the_key_gives_no_reason(tmp_path, monkeypat
         pytest.param(f"<<: {{a: 1}}\nnote: {BAD}", "note", id="after a merge"),
         pytest.param(f"=: 1\nnote: {BAD}", "note", id="after ="),
         pytest.param(f"a:\n  =: {BAD}", "a.?", id="under ="),
+        pytest.param(f"a:\n  !!value name: {BAD}", "a.?", id="a key tagged as ="),
         # Anchors
         pytest.param(f"a: &x {{d: {BAD}}}\nb:\n  <<: *x\nc: *x", "a.d", id="an anchor used twice"),
         pytest.param(f"a: &k key\nb:\n  *k : {BAD}", "b.key", id="a key that is an anchor"),
