@@ -34,6 +34,7 @@ hub --help
 | `hub letter midweek` | The weekly letter on the mechanical merit gate (silent unless something clears; `--deliver` hands it to `HUB_LETTER_SEND_CMD`) |
 | `hub session-open` | Checks run when an advisor session opens |
 | `hub sweep` | Say what was checked (coverage first), then what was found; writes `out/sweep/<date>.md` and a JSON twin (`--dry-run` writes nothing) |
+| `hub wake` | Run the sweep when a week-ahead or mv-analyst analysis has landed, and once a day; made for a scheduler to run often (`--dry-run` says what it would do and writes nothing) |
 | `hub read write` | At most one read a day, composed from that day's sweep run into `out/reads/<date>.md` (`--model` names the Claude model that drafts; a quiet, fully covered day writes nothing) |
 | `hub read send` / `send settle` | Send a day's read once, to one configured destination, through the sender your instance names (`HUB_READ_SEND_CMD`); retry a failed one by its date; settle a delivery whose outcome is unknown (sends nothing) |
 

@@ -251,7 +251,8 @@ def test_summary_counts_warnings(live, good_backup, capsys):
     # table bumps it. ic_writes (migration 0006) is the twelfth, beat_baseline (0008)
     # the thirteenth, pack_generations and pack_observations (0009) the next two, and
     # sweep_runs and sweep_reads (0010) the next two, and read_deliveries (0013) the next one.
-    assert summary == "PASS: 20 passed, 2 warned, 0 failed"
+    # source_landings, wake_steps and wake_starts (0015) are the next three.
+    assert summary == "PASS: 23 passed, 2 warned, 0 failed"
 
 
 def test_summary_without_warnings_says_all_passed(live, good_backup, capsys):

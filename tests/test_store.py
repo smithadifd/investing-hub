@@ -25,6 +25,9 @@ ROADMAP_TABLES = {
     "sweep_runs",
     "sweep_reads",
     "read_deliveries",
+    "source_landings",
+    "wake_steps",
+    "wake_starts",
 }
 T0 = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC)
 
@@ -76,7 +79,7 @@ def test_packaged_migrations_are_found_in_order():
     assert migrations[0].name == "0001_initial.sql"
     versions = [m.version for m in migrations]
     assert versions == sorted(set(versions))
-    assert versions == list(range(1, 15))
+    assert versions == list(range(1, 16))
 
 
 def test_migrate_creates_the_roadmap_tables(conn):

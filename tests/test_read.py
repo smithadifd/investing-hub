@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from hub import ic, observations, producers, read, store, sweep
+from hub import ic, model_call, observations, producers, read, store, sweep
 from hub.cli import main
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -1166,8 +1166,8 @@ def test_refused_draft_lines_are_counted_on_the_page(db, tmp_path, roots):
 
 
 def _fake_run(seen, *, returncode=0, stdout=b"F1 meaning: x\n", stderr=b"", raises=None):
-    def run(argv, *, input, capture_output, timeout):
-        seen.append({"argv": argv, "input": input, "timeout": timeout})
+    def run(argv, *, input, capture_output, timeout, cwd, env):
+        seen.append({"argv": argv[:3], "input": input, "timeout": timeout})
         if raises is not None:
             raise raises
         return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
@@ -1175,15 +1175,20 @@ def _fake_run(seen, *, returncode=0, stdout=b"F1 meaning: x\n", stderr=b"", rais
     return run
 
 
+def _found(monkeypatch):
+    monkeypatch.setattr(model_call.shutil, "which", lambda name: f"/synthetic/bin/{name}")
+
+
 def test_the_production_drafter_runs_claude_and_no_variable_swaps_it(monkeypatch):
     seen: list[dict] = []
+    _found(monkeypatch)
     monkeypatch.setattr(read.subprocess, "run", _fake_run(seen))
     monkeypatch.setenv("HUB_PULSE_DRAFT_CMD", "/synthetic/other-drafter")
     monkeypatch.setenv("HUB_READ_DRAFT_CMD", "/synthetic/other-drafter")
     assert read.claude_drafter("synthetic prompt", MODEL) == "F1 meaning: x\n"
     assert seen == [
         {
-            "argv": ["claude", "-p", "--model", MODEL],
+            "argv": ["/synthetic/bin/claude", "-p", "--model"],
             "input": b"synthetic prompt",
             "timeout": read.DRAFTER_TIMEOUT_S,
         }
@@ -1207,6 +1212,7 @@ def test_the_production_drafter_refuses_a_non_claude_model_before_running(monkey
     ],
 )
 def test_the_production_drafter_reports_its_failures(monkeypatch, kwargs, message):
+    _found(monkeypatch)
     monkeypatch.setattr(read.subprocess, "run", _fake_run([], **kwargs))
     with pytest.raises(read.ReadError, match=message):
         read.claude_drafter("synthetic prompt", MODEL)

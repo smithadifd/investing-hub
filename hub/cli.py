@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from datetime import date as _date
 from pathlib import Path
@@ -27,6 +28,7 @@ from hub import (
     session_open,
     store,
     sweep,
+    wake,
 )
 from hub.producers.common import truncate
 
@@ -1149,7 +1151,7 @@ def _sweep_args(parser: argparse.ArgumentParser) -> None:
         "--date",
         default=None,
         metavar="YYYY-MM-DD",
-        help="sweep date (default: today UTC)",
+        help="sweep date (default: today, local time)",
     )
     parser.add_argument(
         "--dry-run",
@@ -1171,16 +1173,76 @@ def _sweep_args(parser: argparse.ArgumentParser) -> None:
     _producer_root_args(parser)
 
 
+class SweepFilesError(sweep.SweepError):
+    """The run is recorded but its two files were not written."""
+
+
+def sweep_once(
+    name: str,
+    *,
+    db: Path,
+    on: _date,
+    now: datetime,
+    mv_analyst_root: Path,
+    week_ahead_root: Path,
+    triage_queue_dir: Path,
+    out_dir: Path = sweep.DEFAULT_OUT_DIR,
+    dry_run: bool = False,
+    titles: bool = False,
+    show: Callable[[str], None] = lambda _text: None,
+) -> sweep.Sweep:
+    """One sweep, files included: what `hub sweep` and `hub wake` both run.
+
+    ``show`` gets the report before the files are written, then the line naming them. Raises
+    ``sweep.SweepError``, ``sqlite3.Error`` or ``OSError`` when the sweep failed.
+    """
+    warn_hours, warning = session_open.resolve_pack_warn_hours(ic.CONFIG_FILE)
+    if warning:
+        print(f"hub {name}: WARN config: {warning}", file=sys.stderr)
+    options = dict(
+        on=on,
+        dry_run=dry_run,
+        pack_dir=ic.PACK_DIR,
+        now=now,
+        pack_warn_hours=warn_hours,
+        mv_analyst_root=mv_analyst_root,
+        week_ahead_root=week_ahead_root,
+        triage_queue_dir=triage_queue_dir,
+    )
+    if dry_run:
+        with sweep.open_readonly(db) as conn:
+            result = sweep.run_sweep(conn, **options)
+    else:
+        conn = store.connect(db)
+        try:
+            result = sweep.run_sweep(conn, **options)
+        finally:
+            conn.close()
+    show(sweep.render(result, titles=titles))
+    if dry_run:
+        return result
+    try:
+        md_path, json_path = sweep.write_outputs(result, out_dir, titles=titles)
+    except OSError as exc:
+        raise SweepFilesError(
+            f"the run is recorded but its files were not written: {exc}"
+        ) from None
+    show(f"sweep written: {md_path} and {json_path}\n")
+    return result
+
+
 def cmd_sweep(args: argparse.Namespace) -> int:
     """Say what was checked, then what was found. Exit 1 only when the sweep failed.
 
     Reads the cached pack (``data/ic``), the store and the producers' files; no model, no
     network. A real run consumes the producers, records the coverage findings and the run, then
     writes ``<out-dir>/<date>.md`` and its JSON twin. ``--dry-run`` writes nothing.
+    A real run holds the lock it shares with ``hub wake``.
     """
     name = "sweep"
+    now = wake.utc_now()
     if args.date is None:
-        on = pulse.today_utc()
+        on = wake.local_date(now)
     else:
         try:
             on = sweep.parse_date(args.date)
@@ -1190,42 +1252,85 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         return _fail(name, f"coverage failed: database path is a directory: {args.db}")
     if not args.db.is_file():
         return _fail(name, f"coverage failed: database not found: {args.db} (run `hub db init`)")
-    warn_hours, warning = session_open.resolve_pack_warn_hours(ic.CONFIG_FILE)
-    if warning:
-        print(f"hub {name}: WARN config: {warning}", file=sys.stderr)
-    options = dict(
-        on=on,
-        dry_run=args.dry_run,
-        pack_dir=ic.PACK_DIR,
-        now=datetime.now(UTC),
-        pack_warn_hours=warn_hours,
-        mv_analyst_root=args.mv_analyst_root,
-        week_ahead_root=args.week_ahead_root,
-        triage_queue_dir=args.triage_queue_dir,
+    try:
+        with (
+            nullcontext()
+            if args.dry_run
+            else wake.run_lock(wake.lock_path(), wait=wake.SWEEP_LOCK_WAIT)
+        ):
+            sweep_once(
+                name,
+                db=args.db,
+                on=on,
+                now=now,
+                mv_analyst_root=args.mv_analyst_root,
+                week_ahead_root=args.week_ahead_root,
+                triage_queue_dir=args.triage_queue_dir,
+                out_dir=args.out_dir,
+                dry_run=args.dry_run,
+                titles=args.titles,
+                show=lambda text: print(text, end=""),
+            )
+    except wake.LockHeld:
+        return _fail(
+            name, "a wake is running (or another sweep); nothing was done, try again when it ends"
+        )
+    except (sweep.SweepError, sqlite3.Error, OSError) as exc:
+        return _fail(name, f"coverage failed: {exc}")
+    return 0
+
+
+def _wake_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print what it would run, for which landings, and what waits and why; write nothing"
+        " and take no lock",
     )
+    _producer_root_args(parser)
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    """Run the hub's steps on each analysis that has landed since the last wake.
+
+    Exit 1 at the first failure of each landing, daily run or marker folder on a local date, and
+    0 for its repeats that day. No model, no network, no token (``hub/wake.py``).
+    """
+    name = "wake"
+    if not args.db.is_file():
+        return _fail(name, f"database not found: {args.db} (run `hub db init`)")
+    roots = dict(mv_analyst_root=args.mv_analyst_root, week_ahead_root=args.week_ahead_root)
+    sources = wake.default_sources(**roots)
+
+    def run_sweep(*, on: _date, now: datetime) -> sweep.Sweep:
+        return sweep_once(
+            name, db=args.db, on=on, now=now, triage_queue_dir=args.triage_queue_dir, **roots
+        )
+
     try:
         if args.dry_run:
             with sweep.open_readonly(args.db) as conn:
-                result = sweep.run_sweep(conn, **options)
-        else:
+                lines = wake.preview(conn, sources=sources, clock=wake.utc_now)
+            print("\n".join(["dry run: nothing was written", *lines]))
+            return 0
+        with wake.run_lock(wake.lock_path()) as lock:
+            wake.write_run_time(lock, wake.utc_now())
             conn = store.connect(args.db)
             try:
-                result = sweep.run_sweep(conn, **options)
+                outcome = wake.run_wake(conn, sources=sources, sweep=run_sweep, clock=wake.utc_now)
             finally:
                 conn.close()
-    except (sweep.SweepError, sqlite3.Error, OSError) as exc:
-        return _fail(name, f"coverage failed: {exc}")
-    print(sweep.render(result, titles=args.titles), end="")
-    if args.dry_run:
+    except wake.LockHeld:
+        print("hub wake: another wake or a sweep is running; nothing was done")
         return 0
-    try:
-        md_path, json_path = sweep.write_outputs(result, args.out_dir, titles=args.titles)
-    except OSError as exc:
-        return _fail(
-            name, f"coverage failed: the run is recorded but its files were not written: {exc}"
-        )
-    print(f"sweep written: {md_path} and {json_path}")
-    return 0
+    except (store.StoreError, sqlite3.Error, OSError) as exc:
+        return _fail(name, exc)
+    for line in outcome.lines:
+        print(f"hub {name}: {line}")
+    for line in outcome.problems:
+        print(f"hub {name}: {line}", file=sys.stderr)
+    return outcome.exit_code
 
 
 def _read_write_args(parser: argparse.ArgumentParser) -> None:
@@ -1529,6 +1634,7 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
     None: {
         "session-open": ("run the session-open checks", cmd_session_open),
         "sweep": ("say what was checked, then what was found (coverage first)", cmd_sweep),
+        "wake": ("run the sweep when an analysis has landed, and once a day", cmd_wake),
     },
 }
 
@@ -1609,6 +1715,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "letter midweek": _letter_midweek_args,
     "session-open": _session_open_args,
     "sweep": _sweep_args,
+    "wake": _wake_args,
     **ic_cli.ARGUMENTS,
 }
 
