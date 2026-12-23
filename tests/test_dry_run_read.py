@@ -321,6 +321,7 @@ def test_a_quote_that_is_not_in_the_source_gives_nothing():
     [
         {"quote": "Buy XYZ below 40", "symbol": "XYZ", "kind": "price"},
         {"quote": "q", "symbol": "XYZ", "kind": "price", "side": "buy", "level": 40},
+        {"quote": "q", "symbol": "XYZ", "kind": "price", "side": "buy", "level": "40"},
         {"quote": "q", "symbol": "XYZ", "kind": "stop", "side": "buy"},
         {"quote": "q", "symbol": "XYZ", "kind": "price", "side": "hold"},
         {"quote": "q", "symbol": "XYZ", "kind": ["price"], "side": "buy"},
