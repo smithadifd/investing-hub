@@ -51,6 +51,7 @@ hub doc revise SLUG --source-ref HANDLE [--body-file F] [--kind K] [--title T]  
 hub custodian import FILE --custodian NAME --kind positions|transactions [--account L] [--as-of D] [--map H=F ...] [--apply]  # one CSV -> one custodian_snapshots row; dry run by default
 hub custodian list         # snapshots: custodian, account, kind, as_of, imported_at, row count
 hub producers list [--db PATH] [--mv-analyst-root R] [--week-ahead-root R] [--triage-queue-dir D]  # stage-0 candidates; a browse: writes nothing
+hub levels SYMBOL [--titles] [--db PATH]  # facts about one symbol's levels in the cached pack against a year of closes; writes nothing
 hub ic pull [--max-age H] [--db PATH]  # fetch the context pack into data/ic/ (IC_API_TOKEN) and check recent IC writes against it; no-op if the cache is younger than H hours
 hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TOKEN only, refuses a write-capable token, records observations
 hub ic show [--counts]     # counts-only view of the cached context pack
@@ -102,6 +103,8 @@ interpret either. Titles, view ids and symbols appear only with `--titles`.
 `docs/change-digest.md` covers the change digest that `hub wake` makes: read it before you turn it
 on, change it or interpret a preview. `digest.mode` is `off` by default, and nothing is sent.
 
+`docs/levels.md` covers `hub levels`: read it before you change it or interpret its output.
+
 `docs/read-and-send.md` covers `hub read write` and `hub read send` (design:
 `docs/design/daily-read.md`): read it before you run or change either, write a sender, settle a
 delivery or touch the drafter's model call. That call, like every model call in the hub, goes
@@ -148,6 +151,7 @@ hub/digest.py    the change digest inside `hub wake`: taking lines in, the daily
 hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
 hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states, a move of destination and settle
 hub/bars.py      daily closes and split events of one symbol for a year, the last completed session, the N-day functions
+hub/levels.py    `hub levels`: one symbol's levels in the pack, and facts about each against the closes
 hub/dry_run/     a dry run of planned IC changes; `price_check.py` holds the nine tests of one level, a pure function
 docs/design/     design pages (the daily read)
 docs/*.md        feature pages, each named under Commands or Writing to IC

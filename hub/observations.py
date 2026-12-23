@@ -145,13 +145,16 @@ def _alert_state(row: dict, generated: datetime) -> str | None:
     return status
 
 
-def _alert(row: dict, generated: datetime) -> tuple[dict, str | None, dict]:
-    definition = {
+def _alert_definition(row: dict) -> dict:
+    return {
         "symbol": row.get("symbol"),
         "condition_type": row.get("condition_type"),
         "threshold_value": _num(row.get("threshold_value")),
         "comparison_period": row.get("comparison_period"),
     }
+
+
+def _alert(row: dict, generated: datetime) -> tuple[str | None, dict]:
     fields = {
         "status": row.get("status"),
         "distance_percent": _num(row.get("distance_percent")),
@@ -159,20 +162,23 @@ def _alert(row: dict, generated: datetime) -> tuple[dict, str | None, dict]:
         "last_triggered_at": row.get("last_triggered_at"),
     }
     state = _alert_state(row, generated)
-    return definition, None if state is None else _canon(state), fields
+    return None if state is None else _canon(state), fields
 
 
-def _trigger(row: dict, generated: datetime) -> tuple[dict, str | None, dict]:
-    definition = {
+def _trigger_definition(row: dict) -> dict:
+    return {
         "rule": row.get("rule"),
         "action": row.get("action"),
         "tier": row.get("tier"),
         "status": row.get("status"),
     }
+
+
+def _trigger(row: dict, generated: datetime) -> tuple[str | None, dict]:
     signal = row.get("signal")
     fields = {"signal": signal, "status": row.get("status"), "executed_at": row.get("executed_at")}
     state = _canon(signal) if signal in TRIGGER_SIGNALS_KNOWN else None
-    return definition, state, fields
+    return state, fields
 
 
 def _zones(row: dict) -> list[dict] | None:
@@ -184,7 +190,7 @@ def _zones(row: dict) -> list[dict] | None:
     return zones
 
 
-def _watchlist_item(row: dict, generated: datetime) -> tuple[dict, str | None, dict]:
+def _watchlist_item_definition(row: dict) -> dict:
     zones = _zones(row)
     zone_defs = None
     if zones is not None:
@@ -192,7 +198,11 @@ def _watchlist_item(row: dict, generated: datetime) -> tuple[dict, str | None, d
             ([_text(z.get("tier")), _num(z.get("low")), _num(z.get("high"))] for z in zones),
             key=_canon,
         )
-    definition = {"target_price": _num(row.get("target_price")), "zones": zone_defs}
+    return {"target_price": _num(row.get("target_price")), "zones": zone_defs}
+
+
+def _watchlist_item(row: dict, generated: datetime) -> tuple[str | None, dict]:
+    zones = _zones(row)
     fields = {
         "latest_close": _num(row.get("latest_close")),
         "percent_to_target": _num(row.get("percent_to_target")),
@@ -208,19 +218,54 @@ def _watchlist_item(row: dict, generated: datetime) -> tuple[dict, str | None, d
         or len(set(tiers)) != len(tiers)
     )
     if unusable:
-        return definition, None, fields
+        return None, fields
     statuses = {
         z["tier"]: z.get("status") if z.get("status") in ZONE_STATUSES_KNOWN else None
         for z in zones
     }
-    return definition, _canon(statuses), fields
+    return _canon(statuses), fields
 
 
-_EXTRACT: dict[str, Callable[[dict, datetime], tuple[dict, str | None, dict]]] = {
+_DEFINE: dict[str, Callable[[dict], dict]] = {
+    ALERT: _alert_definition,
+    TRIGGER: _trigger_definition,
+    WATCHLIST_ITEM: _watchlist_item_definition,
+}
+_EXTRACT: dict[str, Callable[[dict, datetime], tuple[str | None, dict]]] = {
     ALERT: _alert,
     TRIGGER: _trigger,
     WATCHLIST_ITEM: _watchlist_item,
 }
+
+
+@dataclass(frozen=True)
+class Identity:
+    """What one pack row is recorded under. Whether its key is unique is not known here."""
+
+    kind: str
+    key_scheme: str  # "id" or "name"
+    item_key: str  # canonical JSON of the key parts
+    row: dict = field(repr=False)
+
+    @property
+    def definition(self) -> str:
+        """Canonical JSON of the definition, in the form in which it is stored."""
+        return _canon(_DEFINE[self.kind](self.row))
+
+
+def identify(section: str, row: object) -> Identity | None:
+    """Kind, key scheme, key and definition of one row of ``section``; None without a usable key.
+
+    This is the one rule for keys and definitions: ``extract`` records by it.
+    """
+    if not isinstance(row, dict):
+        return None
+    kind = SECTIONS[section]
+    row_id = _row_id(row)
+    if row_id is not None:
+        return Identity(kind, "id", _canon(row_id), row)
+    name_key = _name_key(kind, row)
+    return None if name_key is None else Identity(kind, "name", _canon(name_key), row)
 
 
 def extract(pack: dict, generated: datetime) -> tuple[list[Observation], int]:
@@ -231,32 +276,26 @@ def extract(pack: dict, generated: datetime) -> tuple[list[Observation], int]:
         rows = pack.get(section)
         if not isinstance(rows, list):
             continue
-        keyed: list[tuple[str, str, dict]] = []
+        keyed: list[Identity] = []
         for row in rows:
-            if not isinstance(row, dict):
+            identity = identify(section, row)
+            if identity is None:
                 unkeyed += 1
                 continue
-            row_id = _row_id(row)
-            if row_id is not None:
-                keyed.append(("id", _canon(row_id), row))
-                continue
-            name_key = _name_key(kind, row)
-            if name_key is None:
-                unkeyed += 1
-                continue
-            keyed.append(("name", _canon(name_key), row))
-        counts = Counter((scheme, key) for scheme, key, _ in keyed)
+            keyed.append(identity)
+        counts = Counter((item.key_scheme, item.item_key) for item in keyed)
         seen: set[tuple[str, str]] = set()
-        for scheme, key, row in keyed:
+        for item in keyed:
+            scheme, key = item.key_scheme, item.item_key
             if counts[(scheme, key)] > 1:
                 if (scheme, key) not in seen:
                     seen.add((scheme, key))
                     fields = _canon({"count": counts[(scheme, key)]})
                     observations.append(Observation(kind, scheme, key, True, None, None, fields))
                 continue
-            definition, state, fields = _EXTRACT[kind](row, generated)
+            state, fields = _EXTRACT[kind](item.row, generated)
             observations.append(
-                Observation(kind, scheme, key, False, _canon(definition), state, _canon(fields))
+                Observation(kind, scheme, key, False, item.definition, state, _canon(fields))
             )
     return observations, unkeyed
 
