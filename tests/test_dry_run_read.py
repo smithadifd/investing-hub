@@ -239,6 +239,44 @@ def test_hostile_sentences_are_refused_by_a_word(text):
     assert read(text).reason == "refused-word"
 
 
+# What stands inside "unless", and the reason: a character that is not allowed speaks first.
+BROKEN_UP = [
+    pytest.param("\u2800", "odd-character", id="braille-blank"),
+    pytest.param("-", "refused-word", id="hyphen"),
+    pytest.param("\u2013", "refused-word", id="en-dash"),
+    pytest.param("/", "refused-word", id="slash"),
+    pytest.param(".", "refused-word", id="full-stop"),
+    pytest.param("*", "refused-word", id="star"),
+    pytest.param("_", "refused-word", id="underscore"),
+    pytest.param("\\", "odd-character", id="backslash"),
+    pytest.param("'", "refused-word", id="apostrophe"),
+    pytest.param("|", "odd-character", id="pipe"),
+    pytest.param("\t", "refused-word", id="tab"),
+    pytest.param("\x0b", "odd-character", id="vertical-tab"),
+    pytest.param("<!-- x -->", "odd-character", id="html-comment"),
+    pytest.param("<b></b>", "odd-character", id="html-tag"),
+    pytest.param("~~x~~", "odd-character", id="struck-out"),
+]
+
+
+@pytest.mark.parametrize(("inside", "reason"), BROKEN_UP)
+def test_a_broken_up_word_refuses_in_the_sentence(inside, reason):
+    statement = read(f"Buy XYZ at 40, un{inside}less it falls.")
+    assert (statement.reading, statement.reason) == (None, reason)
+
+
+@pytest.mark.parametrize(("inside", "reason"), BROKEN_UP)
+def test_a_broken_up_word_refuses_in_a_heading(inside, reason):
+    text = f"## Levels un{inside}less it falls\n\nBuy XYZ below 40."
+    statement = written(text, "Buy XYZ below 40.")
+    assert (statement.reading, statement.reason) == (None, reason)
+
+
+def test_more_text_after_the_price_gives_no_level():
+    statement = read("Buy XYZ at 40, should hold")
+    assert (statement.reading, statement.reason) == (None, "word-after-price")
+
+
 # --- What governs a passage ---
 
 
