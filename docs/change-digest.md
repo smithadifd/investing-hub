@@ -60,12 +60,16 @@ last firing, and by the alert's state. One firing makes one line, whichever way 
 
 - times are compared as instants, so another way of writing the same time is no change;
 - the app stores the listed time and the alert's own time one after the other, so they can differ.
-  A time from the list and one from the alert at most five minutes apart are one firing;
+  A time from the list and one from the alert at most five minutes apart are one firing. They are
+  matched one to one: equal times first, then the nearest, and each time once. The baseline keeps
+  the pairs, so a time that has its partner never stands for another firing. A time without a
+  partner is a firing of its own, and two times in the list are always two firings;
 - the state makes a line only when the pack gives no time for the firing. The newest firing up to
   that pack that gets a time later is the one already told;
 - a missing or unreadable time, or one ahead of the pack, is unknown. It is no change and leaves
   the known one as it is. An alert with no time known before fired only when its first one is
-  later than the last pack, or when its state moved to fired as well;
+  later than the last pack, or when its state moved to fired as well. An alert's own time that is
+  no new firing by these rules does not hide the firing when the list shows it later;
 - a changed definition of an alert is a new baseline for its state and its own time.
 
 ## The three parts
@@ -142,6 +146,8 @@ amount or an account label would show it.
 - The pack lists at most twenty firings over seven days. A firing outside that list is known by
   the alert's own time, which is that of its last one only. So when an alert fires several times
   between two intakes, an earlier one that the list does not show is missed.
-- Two firings of one alert less than five minutes apart can count as one when the list shows only
-  one of them.
+- Two firings of one alert at most five minutes apart count as one when the list shows only one of
+  them and the pack gives only the other's own time. The match goes by nearness, so of firings this
+  close an own time can also be matched with the listed time of another one, and then the two can
+  make a line too many.
 - More waiting lines than fit go out at the next decision, which can be the day after a Friday.

@@ -83,7 +83,7 @@ _SAYS = {
 PACK, SUGGESTIONS = "pack", "suggestions"
 APPROACHING, FIRED = "approaching", "triggered_recently"
 # The pack gives a firing's time twice, in its list and at the alert. The app takes the two one
-# after the other, so times of one alert from the two places this close are the same firing.
+# after the other, so two times of one alert this close, one from each place, can be one firing.
 ONE_FIRING = timedelta(minutes=5)
 # Longer than the pack's list reaches back: a firing seen before is known when it is seen again.
 KEEP_FIRINGS = timedelta(days=14)
@@ -350,12 +350,35 @@ def _own_time(row: dict, generated: datetime) -> str | None:
     return _stamp(fired)
 
 
-def _same_firing(firing: list[str], others: Iterable[list[str]]) -> bool:
-    """Whether one of ``others``, times from the pack's other place, is this firing."""
-    return any(
-        firing[:2] == other[:2] and abs(_instant(firing[2]) - _instant(other[2])) <= ONE_FIRING
-        for other in others
+def _match(
+    known: list[list], listed: list[list[str]], owns: Iterable[list[str]]
+) -> tuple[list[list], list[list]]:
+    """All firings with these times added, and those of them that no earlier pack has shown.
+
+    A firing is a name, a symbol, its time in the pack's list and its time at the alert, None where
+    that place has not shown it. The match of the two is one to one: the nearest two times go
+    together first, so equal ones before all others, at most ``ONE_FIRING`` apart. A firing that
+    has both its times takes part in no later match. Two times of one place are two firings.
+    """
+    firings = [list(f) for f in known]
+    for place, times in ((2, listed), (3, owns)):
+        for name, symbol, at in times:
+            if not any(f[:2] == [name, symbol] and f[place] == at for f in firings):
+                firings.append([name, symbol, at, None] if place == 2 else [name, symbol, None, at])
+    # Of two as near, the own time that is not before the listed one: the app takes it later.
+    near = sorted(
+        (gap, own[3] < one[2], one, own)
+        for one in firings
+        for own in firings
+        if one[3] is None and own[2] is None and one[:2] == own[:2]
+        if (gap := abs(_instant(one[2]) - _instant(own[3]))) <= ONE_FIRING
     )
+    for _, _, one, own in near:
+        if one[3] is None and own in firings:
+            one[3] = own[3]
+            firings.remove(own)
+    shown = {(*f[:2], place, f[place]) for f in known for place in (2, 3) if f[place]}
+    return firings, [f for f in firings if not {(*f[:2], 2, f[2]), (*f[:2], 3, f[3])} & shown]
 
 
 def _upkeep(pack: dict, noise_count: int) -> dict:
@@ -376,11 +399,13 @@ def _upkeep(pack: dict, noise_count: int) -> dict:
 def _compare_pack(
     pack: dict, alerts: dict, before: dict, noise_count: int
 ) -> tuple[dict, list[list[str]], list[str]]:
-    """The new baseline, the new firings, and the keys of the alerts whose state is news itself.
+    """The new baseline, the firings to tell, and the keys of the alerts whose state is news itself.
 
     A firing is seen in the pack's list, by the alert's own time, or by a move to
     ``triggered_recently``. However it is seen first, it is news once:
 
+    - ``firings`` in the baseline keeps each firing with its time from the list and its own time,
+      matched one to one (:func:`_match`), so a time with a partner stands for no other firing;
     - a listed firing is new when neither the list nor the alert's own time has shown it before;
     - an own time is new when it is later than the one known before. With none known before it must
       be later than the last pack, or come with a move to ``triggered_recently``;
@@ -388,26 +413,31 @@ def _compare_pack(
       of that pack, and the newest firing up to it that gets a time later is the one already told.
 
     A missing time leaves the known one as it is. A first sighting and a changed definition are a
-    baseline for the own time and the state.
+    baseline for the own time and the state. Any other own time that is not new is not kept as a
+    firing, so the list can still show that firing as new.
     """
     generated = observations.pack_generation(pack)
     listed = _firings(pack)
-    known, own_times = before.get("firings", []), before.get("own_times", [])
-    fired = [f for f in listed if f not in known and not _same_firing(f, own_times)]
-    entries, own_now, moves = dict(before.get("alerts", {})), [], []
-    for key, (seen, row) in sorted(alerts.items()):
-        who = _who(row.get("name"), row.get("symbol"))
-        if who is None:
-            continue
+    named = [
+        (key, seen, who, _own_time(row, generated))
+        for key, (seen, row) in sorted(alerts.items())
+        if (who := _who(row.get("name"), row.get("symbol"))) is not None
+    ]
+    owns = [[*who, own] for _, _, who, own in named if own is not None]
+    firings, new = _match(before.get("firings", []), listed, owns)
+    fired = [[*f[:3], "list"] for f in new if f[2] is not None]
+    kept = [f for f in firings if f not in new or f[2] is not None]
+    entries, moves = dict(before.get("alerts", {})), []
+    for key, seen, who, own in named:
         old = entries.get(key) or {"definition": None, "state": None, "own": None, "untimed": None}
         same = old["definition"] == seen.definition
         measured = None if seen.state is None else json.loads(seen.state)
         # Not measured now: the last known state stays.
         state = old["state"] if measured is None and same else measured
         moved = same and old["state"] is not None and state != old["state"]
-        own, untimed = _own_time(row, generated), old["untimed"]
-        if own is not None:
-            own_now.append([*who, own])
+        untimed = old["untimed"]
+        alone = [*who, None, own]
+        if own is not None and alone in new:
             if old["own"] is not None:
                 later = own > old["own"]
             else:
@@ -416,8 +446,10 @@ def _compare_pack(
                     or untimed is not None
                     or (moved and state == FIRED)
                 )
-            if same and later and not _same_firing(own_now[-1], [*listed, *known]):
-                fired.append(own_now[-1])
+            if (later or not same) and alone not in kept:
+                kept.append(alone)
+                if same:
+                    fired.append([*who, own, "own"])
         if untimed is not None:
             told = [f for f in fired if f[:2] == who and f[2] <= untimed]
             if told:
@@ -440,14 +472,10 @@ def _compare_pack(
         }
     oldest = _stamp(generated - KEEP_FIRINGS)
 
-    def keep(*firings: list[str]) -> list[list[str]]:
-        return [list(f) for f in sorted({tuple(f) for f in firings}) if f[2] >= oldest]
-
     state = {
         "generated_at": _stamp(generated),
         "alerts": entries,
-        "firings": keep(*known, *listed),
-        "own_times": keep(*own_times, *own_now),
+        "firings": [f for f in kept if max(f[2] or "", f[3] or "") >= oldest],
         "upkeep": _upkeep(pack, noise_count),
     }
     return state, sorted(fired, key=lambda f: (f[2], f[:2])), moves
@@ -465,7 +493,7 @@ def _pack_lines(
 ) -> list[Line]:
     """One line per new firing, and one per alert whose state is news itself."""
     lines = []
-    for name, symbol, at in fired:
+    for name, symbol, at, place in fired:
         mapped = read.mapped_views(views, "watching", symbol)
         if not mapped:
             continue
@@ -474,7 +502,8 @@ def _pack_lines(
             Line(
                 WORTH_KNOWING,
                 f"alert:{_hash([name, symbol])}",
-                {"fired_at": at},
+                # A listed time and an own time that are equal can be those of two firings.
+                {"fired_at": at, "place": place},
                 f'Alert "{_clean(name)}" on {_clean(symbol)} fired on {when}'
                 f" ({_views_text(mapped)}).",
                 PACK,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import socket
 import sqlite3
 import subprocess
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from test_wake import MV, NY, WA, Stop, World, argv, at
 
-from hub import cli, digest, ic, producers, store, wake
+from hub import cli, digest, ic, observations, producers, store, wake
 from hub.cli import main
 
 VIEW = """### Synthetic view
@@ -744,7 +745,7 @@ def test_a_second_firing_outside_a_full_list_makes_a_line(world):
     assert len(world.items()) == 1
 
 
-@pytest.mark.parametrize("seconds", [-40, 0, 40, 299])
+@pytest.mark.parametrize("seconds", [-300, -40, 0, 40, 299, 300])
 def test_a_firing_in_the_list_and_as_the_alerts_own_time_makes_one_line(world, seconds):
     """The app stores the two times one after the other, so they can differ a little."""
     fired = "2026-03-05 15:00"
@@ -916,6 +917,190 @@ def test_a_firing_that_leaves_the_list_and_comes_back_is_not_new(world):
     world.pack("2026-03-25 09:00")
     world.wake("2026-03-25 09:30")
     assert world.baseline("pack")["firings"] == [], "older than the list can show"
+
+
+def take(world, *shown, day="2026-03-05") -> list[int]:
+    """The number of lines after each intake; a pack shows listed times and the own time."""
+    world.pack("2026-03-05 09:00")
+    world.start()
+    counts = []
+    for n, (listed, own) in enumerate(shown, 6):
+        firings = [f"{day} {fired}" for fired in listed]
+        last = own and iso(f"{day} {own}")
+        world.pack(f"2026-03-{n:02} 09:00", "triggered_recently", firings, last=last)
+        world.wake(f"2026-03-{n:02} 09:30")
+        counts.append(len(world.items()))
+    return counts
+
+
+THREE = ["10:00", "10:04", "10:08"]
+
+
+@pytest.mark.parametrize("turned", [False, True], ids=["in order", "turned round"])
+@pytest.mark.parametrize(
+    ("shown", "counts"),
+    [
+        pytest.param(
+            [([], "10:00"), (["10:00", "10:04"], "10:00")], [1, 2], id="own first, then two listed"
+        ),
+        pytest.param(
+            [([], "10:00"), (["10:00", "10:04"], "10:04")], [1, 2], id="own first, both go on"
+        ),
+        pytest.param(
+            [(["10:00"], "10:04"), (["10:00", "10:08"], "10:08")], [1, 2], id="a partner is spent"
+        ),
+        pytest.param(
+            [([], "10:00:40"), (THREE[:1], "10:04:40"), (THREE[:2], "10:08:40"), (THREE, None)],
+            [1, 2, 3, 3],
+            id="three, own time first",
+        ),
+        pytest.param(
+            [(THREE, "10:00:40"), (THREE, "10:04:40"), (THREE, "10:08:40")],
+            [3, 3, 3],
+            id="three, list first",
+        ),
+        pytest.param([(THREE, None)], [3], id="two listed times are never one firing"),
+        pytest.param(
+            [(["10:00", "10:04"], "10:04"), (["10:00", "10:04"], "10:08")],
+            [2, 3],
+            id="the equal time comes first",
+        ),
+        pytest.param(
+            [(["10:00", "10:03"], "10:04"), (["10:00", "10:03"], "10:08")],
+            [2, 3],
+            id="then the nearest",
+        ),
+        pytest.param(
+            [([], "10:00"), (["10:02"], "10:04"), (["09:58", "10:02"], "10:04")],
+            [1, 2, 2],
+            id="of two as near the own time that is not earlier",
+        ),
+        pytest.param(
+            [([], "10:00"), (["10:03"], "10:00"), (["10:00", "10:03"], "10:00")],
+            [1, 1, 2],
+            id="a listed time equal to a spent own time",
+        ),
+    ],
+)
+def test_a_listed_time_and_an_own_time_are_matched_one_to_one(world, shown, counts, turned):
+    """Firings of one alert at most five minutes apart: each is told, and told once."""
+    if turned:
+        shown = [(listed[::-1], own) for listed, own in shown]
+    assert take(world, *shown) == counts
+
+
+def test_a_time_of_another_alert_is_no_partner(world):
+    other = {"alert_name": "Other level", "symbol": "ZZLONE"}
+    fired = iso("2026-03-05 10:00")
+    world.pack("2026-03-05 09:00")
+    world.start()
+    rows = [{**other, "triggered_at": fired}]
+    world.pack("2026-03-06 09:00", "triggered_recently", last=fired, recent_triggers=rows)
+    world.wake("2026-03-06 09:30")
+    assert len(world.items()) == 1
+
+
+def test_two_alerts_of_one_name_with_the_same_own_time_are_one_firing(world):
+    """Rows with an id can share a name, and the list tells such alerts only by name and symbol."""
+
+    def twice(when: str, **shown) -> None:
+        pack = world.pack(when, "triggered_recently", **shown)
+        pack["active_alerts"] = [{**pack["active_alerts"][0], "id": n} for n in (1, 2)]
+        ic.store_cached_pack(pack, ic.PACK_DIR, now=at(when))
+
+    twice("2026-03-05 09:00", last=iso("2026-03-04 10:00"))
+    world.start()
+    twice("2026-03-06 09:00", last=iso("2026-03-05 10:00"))
+    world.wake("2026-03-06 09:30")
+    assert len(world.items()) == 1
+    listed = ["2026-03-05 10:00", "2026-03-05 10:03"]
+    twice("2026-03-07 09:00", firings=listed, last=iso("2026-03-05 10:00"))
+    world.wake("2026-03-07 09:30")
+    assert len(world.items()) == 2
+
+
+def test_an_own_time_of_the_first_intake_is_known_when_the_list_shows_it(world):
+    fired = "2026-03-04 15:00"
+    world.pack("2026-03-05 09:00", last=iso(fired))
+    world.start()
+    world.pack("2026-03-06 09:00", firings=[fired], last=iso(fired))
+    world.wake("2026-03-06 09:30")
+    assert world.items() == []
+
+
+@pytest.mark.parametrize(
+    ("known", "counts"),
+    [
+        pytest.param("2026-03-05 11:00", [1, 1, 2], id="an earlier one"),
+        pytest.param(None, [0, 0, 1], id="a first one"),
+    ],
+)
+def test_an_own_time_that_makes_no_line_does_not_hide_its_firing_in_the_list(world, known, counts):
+    """The own time is no news there, so the firing makes its line when the list shows it."""
+    fired, seen = "2026-03-05 10:00", []
+    world.pack("2026-03-05 09:00")
+    world.start()
+    for day, firings, last in (("06", [], known), ("07", [], fired), ("08", [fired], fired)):
+        world.pack(f"2026-03-{day} 09:00", firings=firings, last=last and iso(last))
+        world.wake(f"2026-03-{day} 09:30")
+        seen.append(len(world.items()))
+    assert seen == counts
+
+
+@pytest.mark.parametrize(("when", "kept"), [("11:02", 1), ("11:05", 0)])
+def test_a_pair_stays_known_as_long_as_one_of_its_times(world, when, kept):
+    """Fourteen days are hours, and the clocks change between."""
+    world.pack("2026-03-05 09:00", firings=["2026-03-04 10:00"], last=iso("2026-03-04 10:04"))
+    world.start()
+    world.pack(f"2026-03-18 {when}")
+    world.wake("2026-03-18 11:30")
+    assert len(world.baseline("pack")["firings"]) == kept
+
+
+def told(packs) -> int:
+    """How many different firings the comparison of these packs, one after the other, tells."""
+    before, keys = None, set()
+    for pack in packs:
+        alerts = digest._alerts(pack, observations.pack_generation(pack))
+        state, fired, moves = digest._compare_pack(pack, alerts, before or {}, 3)
+        if before is not None:
+            views = [{"id": "synthetic-view", "watching": ["ZZHELD"]}]
+            lines = digest._pack_lines(before, state, fired, moves, alerts, 1, views, UTC)
+            keys |= {line.key for line in lines}
+        before = json.loads(json.dumps(state))
+    return len(keys)
+
+
+def test_every_firing_is_told_once_whatever_the_order_the_packs_show_it_in(world):
+    """Made-up firings well apart from each other, with a fixed seed."""
+    chance, noon = random.Random(20260305), at("2026-03-05 12:00")
+    for _ in range(150):
+        firings = [
+            (start, start + timedelta(seconds=chance.randint(-300, 300)))
+            for start in (noon + timedelta(minutes=16 * n) for n in range(chance.randint(1, 4)))
+        ]
+        packs = [world.pack("2026-03-05 09:00")]
+        for day in range(6, 6 + chance.randint(1, 5)):
+            listed = chance.sample(firings, chance.randint(0, len(firings)))
+            own = chance.choice([None, *(own for _, own in firings)])
+            packs.append(shows(world, day, listed, own, chance.random() < 0.5))
+        packs.append(shows(world, 12, chance.sample(firings, len(firings)), None, True))
+        assert told(packs) == len(firings), json.dumps([pack_times(pack) for pack in packs])
+
+
+def shows(world, day: int, listed, own, measured: bool) -> dict:
+    rows = [
+        {"alert_name": "Synthetic level", "symbol": "ZZHELD", "triggered_at": fired.isoformat()}
+        for fired, _ in listed
+    ]
+    last = own and own.isoformat()
+    options = {"measured": measured, "last": last, "recent_triggers": rows}
+    return world.pack(f"2026-03-{day:02} 09:00", "triggered_recently", **options)
+
+
+def pack_times(pack: dict) -> list:
+    own = pack["active_alerts"][0]["last_triggered_at"]
+    return [[row["triggered_at"] for row in pack["recent_triggers"]], own]
 
 
 def test_an_unmeasured_alert_keeps_its_last_known_state(world):
