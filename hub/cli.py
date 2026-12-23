@@ -12,6 +12,7 @@ from datetime import date as _date
 from pathlib import Path
 
 from hub import (
+    bars,
     custodian,
     digest,
     ic,
@@ -19,6 +20,7 @@ from hub import (
     ic_visibility,
     importer,
     letter,
+    levels,
     observations,
     preflight,
     producers,
@@ -747,6 +749,44 @@ def cmd_custodian_list(args: argparse.Namespace) -> int:
     for line in [headers, *rows]:
         print("  ".join(cell.ljust(w) for cell, w in zip(line, widths, strict=True)).rstrip())
     return 0
+
+
+def _symbol(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("a symbol is needed")
+    return text
+
+
+def _levels_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "symbol", type=_symbol, metavar="SYMBOL", help="the symbol, as IC writes it"
+    )
+    parser.add_argument(
+        "--titles",
+        action="store_true",
+        help="also show watchlist names and zone tiers (hidden by default)",
+    )
+
+
+def cmd_levels(args: argparse.Namespace) -> int:
+    """State facts about one symbol's levels in the cached pack. Writes nothing, needs no token.
+
+    Asks the price source once, and only when at least one level can be compared.
+    """
+    cached = ic.read_cached_pack()
+    if cached is None:
+        return _fail("levels", f"no readable pack in {ic.PACK_DIR} (run `hub ic pull`)")
+    pack, meta = cached
+    now = wake.utc_now()
+    closes = None
+    if levels.needs_closes(args.symbol, pack):
+        closes = bars.daily_bars(args.symbol, fetch=bars.fetch_text, now=wake.utc_now)
+    report = levels.build_report(
+        args.symbol, pack, meta, closes, levels.store_history(args.db), now
+    )
+    print(levels.render(report, titles=args.titles), end="")
+    return report.exit_code
 
 
 def _pulse_write_args(parser: argparse.ArgumentParser) -> None:
@@ -1659,6 +1699,7 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
         ),
     },
     None: {
+        "levels": ("state facts about one symbol's levels against a year of closes", cmd_levels),
         "session-open": ("run the session-open checks", cmd_session_open),
         "sweep": ("say what was checked, then what was found (coverage first)", cmd_sweep),
         "wake": ("run the sweep when an analysis has landed, and once a day", cmd_wake),
@@ -1740,6 +1781,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "read write": _read_write_args,
     "read send": _read_send_args,
     "letter midweek": _letter_midweek_args,
+    "levels": _levels_args,
     "session-open": _session_open_args,
     "sweep": _sweep_args,
     "wake": _wake_args,

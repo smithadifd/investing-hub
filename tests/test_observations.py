@@ -284,6 +284,59 @@ def test_rows_without_a_usable_key_are_counted_not_compared(conn):
     assert recorded.unkeyed == 2 and recorded.comparison.items == 0
 
 
+IDENTITIES = [
+    (
+        "active_alerts",
+        _alert(),
+        ("alert", "name", '{"name":"Synthetic rung"}'),
+        '{"comparison_period":null,"condition_type":"price_below","symbol":"ZZSYN",'
+        '"threshold_value":"10"}',
+    ),
+    (
+        "active_alerts",
+        _alert(id=7),
+        ("alert", "id", '"7"'),
+        '{"comparison_period":null,"condition_type":"price_below","symbol":"ZZSYN",'
+        '"threshold_value":"10"}',
+    ),
+    (
+        "triggers",
+        _trigger(),
+        ("trigger", "name", '{"name":"Synthetic order"}'),
+        '{"action":"add a starter","rule":"IF synthetic rung fills","status":"active","tier":null}',
+    ),
+    (
+        "watchlist_targets",
+        _item(zones=[_zone("B", low="8.0"), _zone("A", high=None)]),
+        ("watchlist_item", "name", '{"symbol":"ZZSYN","watchlist":"Synthetic list"}'),
+        '{"target_price":"12","zones":[["A","8",null],["B","8","9"]]}',
+    ),
+    (
+        "watchlist_targets",
+        _item(id=" x ", entry_zones="odd"),
+        ("watchlist_item", "id", '"x"'),
+        '{"target_price":"12","zones":null}',
+    ),
+]
+
+
+@pytest.mark.parametrize(("section", "row", "key", "definition"), IDENTITIES)
+def test_one_rule_gives_the_key_and_the_definition(section, row, key, definition):
+    identity = obs.identify(section, row)
+    assert (identity.kind, identity.key_scheme, identity.item_key) == key
+    assert identity.definition == definition
+    ((observed,), unkeyed) = obs.extract({section: [row]}, G1)
+    assert (observed.kind, observed.key_scheme, observed.item_key) == key
+    assert (observed.definition, observed.ambiguous, unkeyed) == (definition, False, 0)
+
+
+@pytest.mark.parametrize("section", list(obs.SECTIONS))
+@pytest.mark.parametrize("row", ["not a row", {}, {"name": "", "symbol": "ZZSYN"}])
+def test_a_row_without_a_usable_key_has_no_identity(section, row):
+    assert obs.identify(section, row) is None
+    assert obs.extract({section: [row]}, G1) == ([], 1)
+
+
 # --- playbook triggers ---------------------------------------------------------------------
 
 
