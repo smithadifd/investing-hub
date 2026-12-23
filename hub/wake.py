@@ -211,7 +211,7 @@ class Scan:
     missing: tuple[str, ...]
 
     def quiet_at(self, now: datetime, quiet: timedelta) -> bool:
-        """No marker and no file changed within ``quiet`` before ``now``; later times are ignored."""
+        """Nothing changed within ``quiet`` before ``now``; times later than it are ignored."""
         now_ns = (now - _EPOCH) // timedelta(microseconds=1) * 1000
         quiet_ns = quiet // timedelta(microseconds=1) * 1000
         times = [m.mtime_ns for m in self.markers.values()]
@@ -247,9 +247,7 @@ def _read_marker(path: Path) -> Marker:
             raise OSError(errno.EFBIG, "too large for a marker")
     finally:
         os.close(fd)
-    return Marker(
-        hashlib.sha256(data).hexdigest(), len(data), info.st_mtime_ns, _stated_time(data)
-    )
+    return Marker(hashlib.sha256(data).hexdigest(), len(data), info.st_mtime_ns, _stated_time(data))
 
 
 def scan(source: Source) -> Scan:

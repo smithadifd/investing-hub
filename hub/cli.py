@@ -1318,9 +1318,7 @@ def cmd_wake(args: argparse.Namespace) -> int:
             wake.write_run_time(lock, wake.utc_now())
             conn = store.connect(args.db)
             try:
-                outcome = wake.run_wake(
-                    conn, sources=sources, sweep=run_sweep, clock=wake.utc_now
-                )
+                outcome = wake.run_wake(conn, sources=sources, sweep=run_sweep, clock=wake.utc_now)
             finally:
                 conn.close()
     except wake.LockHeld:
