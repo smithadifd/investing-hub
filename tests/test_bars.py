@@ -271,7 +271,8 @@ def test_the_default_fetch_sends_one_bounded_get(monkeypatch):
         (datetime(2026, 6, 14, 23, 0, tzinfo=UTC), date(2026, 6, 12)),  # a Sunday
         (datetime(2026, 7, 5, 12, 0, tzinfo=UTC), date(2026, 7, 2)),  # the 3rd is a holiday
         (datetime(2027, 1, 1, 23, 0, tzinfo=UTC), date(2026, 12, 31)),
-        (datetime(2025, 1, 1, 23, 0, tzinfo=UTC), "unknown"),  # reaches into 2024
+        (datetime(2026, 1, 1, 23, 0, tzinfo=UTC), "unknown"),  # reaches into 2025
+        (datetime(2025, 6, 12, 23, 0, tzinfo=UTC), "unknown"),
         (datetime(2028, 1, 5, 23, 0, tzinfo=UTC), "unknown"),
         (datetime(2024, 6, 12, 23, 0, tzinfo=UTC), "unknown"),
     ],

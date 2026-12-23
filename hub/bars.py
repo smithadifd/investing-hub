@@ -8,6 +8,11 @@ What this module assumes of the provider: closes are adjusted for splits and not
 a good answer to a request that asks for splits and lists none means there were none.
 ``scripts/check_bars_source.py`` shows both against the live source.
 
+In the evening the row of that day's session can still have an empty close, with a price only in the
+answer's ``meta`` block. That price is not proven to be the final close, so it is never used: the
+row is left out, and the caller asks again on a later day. Futures are not covered: the provider
+sends a second, live row for the same date, and the answer is refused as malformed.
+
 It also holds what every reader of the bars needs: the last completed New York session, the cut
 that leaves out unfinished bars, and the closed list of functions (N-day low, high and average).
 Prices are decimals throughout.
@@ -50,21 +55,6 @@ _SYMBOL = re.compile(r"[A-Z0-9.^][A-Z0-9.^=-]{0,20}")
 # announced at short notice is not here either: the provider then has no bar for that day, so a
 # check that needs the last session's bar fails instead of passing on an older one.
 MARKET_HOLIDAYS: dict[int, frozenset[date]] = {
-    2025: frozenset(
-        {
-            date(2025, 1, 1),
-            date(2025, 1, 9),
-            date(2025, 1, 20),
-            date(2025, 2, 17),
-            date(2025, 4, 18),
-            date(2025, 5, 26),
-            date(2025, 6, 19),
-            date(2025, 7, 4),
-            date(2025, 9, 1),
-            date(2025, 11, 27),
-            date(2025, 12, 25),
-        }
-    ),
     2026: frozenset(
         {
             date(2026, 1, 1),
@@ -196,7 +186,11 @@ def daily_bars(
     fetch: Callable[[str], str] = fetch_text,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Bars | NoData:
-    """One year of daily bars for ``symbol``, written the way the provider writes it."""
+    """One year of daily bars for ``symbol``, written the way the provider writes it.
+
+    The provider writes a share class with a hyphen (``ZQX-B``) and does not find it with a dot
+    (``ZQX.B``). The symbol is asked for as given, so the caller rewrites it first.
+    """
     asked = symbol.upper()
     requested_at = now()
     try:
