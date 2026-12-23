@@ -33,7 +33,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-import yaml
+from hub import config_file
 
 ALERT, TRIGGER, WATCHLIST_ITEM = "alert", "trigger", "watchlist_item"
 KINDS = (ALERT, TRIGGER, WATCHLIST_ITEM)
@@ -514,15 +514,13 @@ def _validate_history_days(value: int) -> None:
 
 def resolve_history_days(config_path: Path) -> tuple[int, str]:
     """``pack_pull.history_days`` from config.yaml, else the default; plus a warning text."""
-    try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except OSError:
-        return DEFAULT_HISTORY_DAYS, ""
-    except (UnicodeDecodeError, yaml.YAMLError):
+    config = config_file.load(config_path)
+    if config.undecodable:
         return DEFAULT_HISTORY_DAYS, (
-            f"{config_path} cannot be decoded; using {CONFIG_SECTION}.{CONFIG_HISTORY_KEY}"
-            f" {DEFAULT_HISTORY_DAYS}"
+            f"{config_path} cannot be decoded{config.reason};"
+            f" using {CONFIG_SECTION}.{CONFIG_HISTORY_KEY} {DEFAULT_HISTORY_DAYS}"
         )
+    data = config.data
     section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
     if not isinstance(section, dict) or CONFIG_HISTORY_KEY not in section:
         return DEFAULT_HISTORY_DAYS, ""

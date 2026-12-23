@@ -1106,6 +1106,23 @@ def test_an_unusable_config_refuses(tmp_path, text):
         read_send.resolve_config(config, {})
 
 
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [("note: 2026-13-45\n", " (bad value at note)"), ("note: [\n", "")],
+    ids=["bad value", "syntax"],
+)
+def test_a_config_that_cannot_be_decoded_refuses_also_with_the_environment_set(
+    tmp_path, text, reason
+):
+    config = tmp_path / "config.yaml"
+    config.write_text(text, encoding="utf-8")
+    environ = {"HUB_READ_SEND_CMD": "/opt/other", "HUB_READ_DESTINATION": "other@example.com"}
+    with pytest.raises(read_send.SendError) as exc:
+        read_send.resolve_config(config, environ)
+    assert str(exc.value) == f"{config} cannot be decoded{reason}; refusing to send"
+    assert exc.value.__cause__ is None and exc.value.__context__ is None
+
+
 # --- session open -------------------------------------------------------------------------------
 
 

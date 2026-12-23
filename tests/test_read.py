@@ -1234,6 +1234,20 @@ def test_settings_come_from_the_read_block_and_bad_values_warn(tmp_path):
     assert "read.alert_noise_count" in warnings[1] and "using 3" in warnings[1]
 
 
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [("note: 2026-13-45\n", " (bad value at note)"), ("note: [\n", "")],
+    ids=["bad value", "syntax"],
+)
+def test_the_warning_for_a_config_that_cannot_be_decoded(tmp_path, text, reason):
+    config = tmp_path / "config.yaml"
+    config.write_text(text, encoding="utf-8")
+    assert read.resolve_settings(config) == (
+        read.Settings(),
+        [f"{config} cannot be decoded{reason}; using the read defaults"],
+    )
+
+
 def test_the_command_refuses_a_non_claude_model_first(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     args = ["read", "write", "--date", "2026-03-05", "--model", "gpt-5", "--db", "missing.db"]

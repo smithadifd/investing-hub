@@ -41,9 +41,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from datetime import date as _date
 from pathlib import Path
 
-import yaml
-
-from hub import letter, observations, read, store, sweep
+from hub import config_file, letter, observations, read, store, sweep
 from hub.producers.common import MV_ANALYST, WEEK_AHEAD
 
 # The schema version that carries the digest's tables (migration 0016).
@@ -105,12 +103,7 @@ def resolve_mode(config_path: Path) -> str:
     Any other value raises :class:`DigestError`. YAML reads a bare ``off`` as false, so false is
     ``off``. A file that cannot be read or parsed gives no mode, which is ``off``.
     """
-    try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except Exception:
-        # Not only YAMLError: the reader raises ValueError, KeyError, IndexError or AttributeError
-        # for a value its tag or shape does not fit, and RecursionError for deep nesting.
-        return OFF
+    data = config_file.load(config_path).data
     section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
     if section is None:
         return OFF
