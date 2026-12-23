@@ -275,8 +275,10 @@ def test_a_broken_up_word_refuses_in_the_sentence(inside, reason):
     assert (statement.reading, statement.reason) == (None, reason)
 
 
-# A comment in an analysis makes the whole item not read; see the last section.
-@pytest.mark.parametrize(("inside", "reason"), [p for p in BROKEN_UP if p.id != "html-comment"])
+# A comment or a tag in an analysis makes the whole item not read; see the last section.
+@pytest.mark.parametrize(
+    ("inside", "reason"), [p for p in BROKEN_UP if not p.id.startswith("html-")]
+)
 def test_a_broken_up_word_refuses_in_a_heading(inside, reason):
     text = f"## Levels un{inside}less it falls\n\nBuy XYZ below 40."
     statement = written(text, "Buy XYZ below 40.")
@@ -1059,6 +1061,7 @@ def test_a_code_block_that_is_never_closed_makes_the_item_not_read(text):
         "    <p>",
         "- <details>",
         "So <b>far</b>.",
+        "## Un<b></b>less it falls",
         "<brx>",
     ],
 )
