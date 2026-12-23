@@ -29,6 +29,6 @@ fresh pack comes from `hub ic pull` in the session or from a scheduled `hub ic p
 The finding writers and `hub pulse write` refuse a store below 0008 with a line naming `hub db
 migrate`, `hub sweep` refuses one below 0012 (`--dry-run` reads either) and `hub read write`
 refuses one below 0012, `hub read send` (and `settle`) one below 0014 and `hub wake` one below
-0015; `hub producers list` and `hub session-open` still work on it. Below 0011 a pull still pulls
-but skips the IC write check with one line naming `hub db migrate`, and `hub ic writes settle`
-refuses.
+0015, or below 0016 with `digest.mode: preview`; `hub producers list` and `hub session-open` still
+work on it. Below 0011 a pull still pulls but skips the IC write check with one line naming `hub db
+migrate`, and `hub ic writes settle` refuses.
