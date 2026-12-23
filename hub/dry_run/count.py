@@ -96,7 +96,7 @@ def statement_key(statement: reading.Statement) -> tuple:
     return (
         statement.source,
         statement.item_id,
-        read.symbol or read.instrument,
+        read.instrument,
         read.kind,
         read.side,
         level,

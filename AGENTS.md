@@ -60,6 +60,7 @@ hub read write [--date D] --model M [--dry-run]  # at most one read a day from s
 hub read send [--date D] [--dry-run]  # send out/reads/<date>.md once through the instance's sender (HUB_READ_SEND_CMD)
 hub read send --date D --to-configured-destination [--dry-run]  # retry a failed read at the address configured now; refuses any other
 hub read send settle DATE --sent|--not-sent [--by NAME]  # record by hand whether a pending or unknown read arrived; sends nothing
+hub dry-run count --model M [--date D] [--periods N] [--aliases F]  # how often past source items state a level code can read; numbers only, writes nothing
 hub ic alert add|modify|remove ...            # IC alerts (thresholds, --inactive and remove need --yes)
 hub ic watchlist add-item|update-item|create ...  # watchlists and items
 hub ic event add|update|remove ...            # calendar events
@@ -290,6 +291,21 @@ and never calls a model. Pointing the seam at a mailer and scheduling the send a
 steps outside this repository, and the first real send waits until the morning brief's inbox
 rule that skips `[hub-read]` mail is live. Design: `docs/design/daily-read.md` "Delivery".
 
+`hub dry-run count` (`--model M` required, a `claude-...` id; `--date D` default today,
+`--periods N` default 3; `--aliases F` default `data/aliases.yaml`; `--week-ahead-root`,
+`--mv-analyst-root`) is the first part of the dry run of planned app changes (`hub/dry_run/`,
+design: `docs/design/writer-dry-run.md`). It reads every week-ahead ledger row (ended ones too) and
+every mv-analyst analysis with its transcript, by the date each states, and prints counts per
+source and per 28 days: items, passages proposed, matched, refused by reason, distinct statements
+and the source items they come from. It makes one model call per dated item and reads no pack, no
+price and no store, writes nothing, and never prints an instrument, a level or a text. Exit 1 means
+a source or an item was not read, so the numbers are too low. The model only points at a passage:
+code finds it, matches it against the closed lists in `hub/dry_run/rules.py` and reads instrument,
+side and level itself; everything else is refused with one reason from a closed list. Change a
+rule only there; raise `RULES_VERSION` when the reading code changes without a list changing. The
+alias table is the instance's (a `name`, its `symbol`, and `carries_over`: whether a level quoted
+for the name is a level of the symbol); without the file no name carries over.
+
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
 `hub db migrate`, `hub sweep` refuses one below 0012 (`--dry-run` reads either) and
@@ -314,7 +330,8 @@ hub/store.py     SQLite connection, migrations, document revisions, custodian sn
 hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
 hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
 hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states, a move of destination and settle
-docs/design/     design pages (the daily read)
+hub/dry_run/     the dry run of planned app changes: reading rules, passages, shapes, alias table, the proposing call, the count; no way to the app
+docs/design/     design pages (the daily read, the dry run)
 hub/restore.py   backup restore check (integrity, tables, row counts)
 hub/migrations/  numbered SQL migrations (NNNN_name.sql), shipped as package data
 hub/__main__.py  python -m hub
