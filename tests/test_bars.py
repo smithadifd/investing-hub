@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import urllib.error
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -23,7 +24,9 @@ from hub.bars import (
     Reason,
     Split,
     daily_bars,
+    empty_dates,
     finished_bars,
+    function_gap,
     function_value,
     last_completed_session,
 )
@@ -138,6 +141,23 @@ def test_other_closes_keep_their_value(sent, read):
 def test_an_empty_close_is_left_out():
     data = ask(with_closes([45.0, None, 45.5, 46.1, None]))
     assert [bar.date.day for bar in data.bars] == [8, 10, 11]
+
+
+def test_the_dates_sent_with_an_empty_close_are_handed_out():
+    assert ask(fixture("plain.json")).sent_empty == ()
+    data = ask(with_closes([45.0, None, 45.5, 46.1, None]))
+    assert data.sent_empty == (date(2026, 6, 9), LAST)
+
+
+@pytest.mark.parametrize("closes", [[None, 45.0], [45.0, None]])
+def test_an_empty_row_beside_a_close_for_the_same_date_is_not_an_empty_date(closes):
+    def twice(result: dict) -> None:
+        result["timestamp"][1] = result["timestamp"][0]
+        result["indicators"]["quote"][0]["close"][:2] = closes
+
+    data = ask(changed(twice))
+    assert data.bars[0] == Bar(date(2026, 6, 8), D("45"))
+    assert data.sent_empty == ()
 
 
 def test_bars_come_oldest_first():
@@ -298,7 +318,14 @@ def series(*closes: str, requested_at: datetime = NOW) -> Bars:
     """Daily bars, the last one on the last session."""
     days = [LAST - timedelta(days=back) for back in range(len(closes))][::-1]
     bars = tuple(Bar(day, D(text)) for day, text in zip(days, closes, strict=True))
-    return Bars("ZQXA", "test", requested_at, bars, ())
+    return Bars("ZQXA", "test", requested_at, bars, (), ())
+
+
+def on(*days: date, sent_empty: tuple[date, ...] = ()) -> Bars:
+    """Bars at 45 on these dates, asked for on the evening of the last one."""
+    bars = tuple(Bar(day, D("45")) for day in days)
+    asked = datetime(days[-1].year, days[-1].month, days[-1].day, 22, 0, tzinfo=UTC)
+    return Bars("ZQXA", "test", asked, bars, (), sent_empty)
 
 
 def test_unfinished_bars_are_cut():
@@ -310,6 +337,46 @@ def test_unfinished_bars_are_cut():
     assert finished_bars(early, LAST) == early.bars[:2]
     uncovered = series("40", "41", requested_at=datetime(2028, 6, 1, 21, 0, tzinfo=UTC))
     assert finished_bars(uncovered, LAST) == ()
+
+
+def test_a_trading_day_without_a_row_is_an_empty_date():
+    # 3 July 2026 is a listed holiday, the 4th and the 5th are a weekend.
+    first, last = date(2026, 7, 1), date(2026, 7, 7)
+    whole = on(first, date(2026, 7, 2), date(2026, 7, 6), last)
+    assert empty_dates(whole, last) == ()
+    holed = on(first, last)
+    assert empty_dates(holed, last) == (date(2026, 7, 2), date(2026, 7, 6))
+
+
+def test_an_empty_date_is_one_of_a_finished_session():
+    monday, last = date(2026, 6, 8), date(2026, 6, 11)
+    data = on(monday, date(2026, 6, 9), sent_empty=(date(2026, 6, 10), last, LAST))
+    asked = replace(data, requested_at=NOW)
+    assert empty_dates(asked, LAST) == (date(2026, 6, 10), last, LAST)
+    assert empty_dates(asked, last) == (date(2026, 6, 10), last)
+    assert empty_dates(replace(asked, requested_at=NOW - timedelta(hours=2)), LAST) == (
+        date(2026, 6, 10),
+        last,
+    )
+    assert empty_dates(asked, "unknown") == ()
+    assert empty_dates(NoData("ZQXA", "test", NOW, Reason.TIMEOUT, "slow"), LAST) == ()
+
+
+def test_in_a_year_without_holidays_only_an_empty_close_is_seen():
+    # 31 December 2025 has no row either, and is not seen.
+    last = date(2026, 1, 5)
+    data = on(date(2025, 12, 29), last, sent_empty=(date(2025, 12, 30),))
+    assert empty_dates(data, last) == (date(2025, 12, 30), date(2026, 1, 2))
+
+
+@pytest.mark.parametrize(("name", "value"), [("low", "41"), ("high", "46"), ("average", "43")])
+def test_a_function_has_no_value_with_an_empty_date_in_its_window(name, value):
+    data = series("40", "90", "42", "41", "46")
+    holed = replace(data, bars=(data.bars[0], *data.bars[2:]), sent_empty=(date(2026, 6, 9),))
+    assert function_value(Function(name, 3), holed, LAST) == D(value)  # just before the window
+    assert function_gap(Function(name, 3), holed, LAST) == ()
+    assert function_value(Function(name, 4), holed, LAST) == "no-value"
+    assert function_gap(Function(name, 4), holed, LAST) == (date(2026, 6, 9),)
 
 
 @pytest.mark.parametrize(("name", "value"), [("low", "41"), ("high", "46"), ("average", "43")])

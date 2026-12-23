@@ -81,7 +81,7 @@ def _show_split(fetch: Callable[[str], str]) -> None:
     print(f"\nA known split: {SPLIT_SYMBOL}, {SPLIT_DAY}")
     first, last = SPLIT_DAY - timedelta(days=10), SPLIT_DAY + timedelta(days=10)
     text = fetch(_window_url(SPLIT_SYMBOL, first, last))
-    bars, splits = parse_chart(SPLIT_SYMBOL, text)
+    bars, splits, _ = parse_chart(SPLIT_SYMBOL, text)
     print(f"  split events: {splits}")
     for bar in bars:
         print(f"  {bar.date} {bar.close}")

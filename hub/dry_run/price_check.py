@@ -5,6 +5,10 @@ it does not know where the app's close came from. A level passes only when all n
 passed. A test that cannot run gives ``cannot-tell``, which wins over ``suggestion``. Missing or
 contradictory arguments give ``cannot-tell`` too: an unknown is said with ``"unknown"`` and no old
 value with ``"none"``, so a forgotten ``None`` can never pass.
+
+A finished session can lack its close (an empty date, see ``hub.bars.empty_dates``). A test that
+needs that close cannot run, test 8 counts the session as inside the range, and test 4 is judged on
+the closes that are there. The result names the date each time, also when the level passes.
 """
 
 from __future__ import annotations
@@ -25,7 +29,9 @@ from hub.bars import (
     Function,
     NoData,
     Split,
+    empty_dates,
     finished_bars,
+    function_gap,
     last_completed_session,
 )
 
@@ -55,6 +61,9 @@ DEFAULTS: dict[str, str] = {
     "max_zone_share": str(MAX_ZONE_SHARE),
     "max_level_move": str(MAX_LEVEL_MOVE),
 }
+
+# How many empty dates one line of text names. It decides nothing, so it is no default.
+MAX_DATES_NAMED = 5
 
 NO_OLD_VALUE: Literal["none"] = "none"
 
@@ -105,12 +114,16 @@ class AppClose:
 
 @dataclass(frozen=True)
 class Check:
-    """One test's result: "passed", "failed" or "cannot-run", and why in one line."""
+    """One test's result: "passed", "failed" or "cannot-run", and why in one line.
+
+    ``empty_dates`` are the sessions without a close that touched it, a pass included.
+    """
 
     number: int
     name: str
     status: str
     detail: str
+    empty_dates: tuple[date, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,7 +132,8 @@ class PriceCheck:
 
     ``reason_test`` is the number of the test the reason comes from. It is ``None`` when the level
     passed, and when the arguments themselves were refused. ``closes`` are the finished closes the
-    tests used.
+    tests used. ``empty_dates`` are all sessions without a close that touched a test, or for which
+    the arguments were refused.
     """
 
     symbol: str
@@ -128,6 +142,7 @@ class PriceCheck:
     reason_test: int | None
     checks: tuple[Check, ...]
     closes: tuple[Bar, ...]
+    empty_dates: tuple[date, ...]
 
 
 @dataclass(frozen=True)
@@ -140,6 +155,10 @@ class _Input:
     app_close: AppClose | Literal["unknown"]
     last_session: date | Literal["unknown"]
     bars: tuple[Bar, ...]
+    empty: tuple[date, ...]
+
+    def empty_since(self, start: date) -> tuple[date, ...]:
+        return tuple(day for day in self.empty if day >= start)
 
     @property
     def bounds(self) -> Range | None:
@@ -162,26 +181,49 @@ class _Input:
         return None
 
     @property
-    def no_level(self) -> str | None:
-        """Why the level cannot be held against the bars, or nothing when it can."""
+    def no_value(self) -> _Result | None:
+        """The result for a function that has no value, or nothing."""
+        if self.bounds is not None:
+            return None
+        gap = function_gap(self.level.function, self.data, self.last_session)
+        return CANNOT_RUN, f"{_function_text(self.level.function)} has no value", gap
+
+    @property
+    def no_level(self) -> _Result | None:
+        """The result when the level cannot be held against the bars, or nothing."""
         if self.missing:
-            return self.missing
-        if self.bounds is None:
-            return f"{_function_text(self.level.function)} has no value"
-        return None
+            return CANNOT_RUN, self.missing, self.empty
+        return self.no_value
+
+    @property
+    def no_latest(self) -> _Result | None:
+        """The result when the last session has no close, or nothing.
+
+        An older session's close is not the latest one.
+        """
+        if self.bars[-1].date == self.last_session:
+            return None
+        return CANNOT_RUN, self.behind, self.empty_since(self.last_session)
+
+    @property
+    def behind(self) -> str:
+        return (
+            f"the newest bar is of {self.bars[-1].date}, the last session was {self.last_session}"
+        )
 
 
-_Result = tuple[str, str]
+# Status, detail, and the empty dates that touched the result, if any.
+_Result = tuple[str, str] | tuple[str, str, tuple[date, ...]]
 
 
 def _data_agrees(given: _Input) -> _Result:
     if isinstance(given.data, NoData) or given.last_session == UNKNOWN:
         return CANNOT_RUN, given.missing or ""
     if not given.bars:
-        return FAILED, "no bar of a finished session"
+        return FAILED, "no bar of a finished session", given.empty
     newest = given.bars[-1].date
     if newest != given.last_session:
-        return FAILED, f"the newest bar is of {newest}, the last session was {given.last_session}"
+        return FAILED, given.behind, given.empty_since(given.last_session)
     if given.app_close == UNKNOWN:
         return FAILED, "the app's latest close is unknown"
     session = last_completed_session(given.app_close.at)
@@ -189,7 +231,8 @@ def _data_agrees(given: _Input) -> _Result:
         return CANNOT_RUN, "the session of the app's close is unknown"
     bar = next((bar for bar in given.bars if bar.date == session), None)
     if bar is None:
-        return FAILED, f"no bar for {session}, the session of the app's close"
+        gap = tuple(day for day in given.empty if day == session)
+        return FAILED, f"no bar for {session}, the session of the app's close", gap
     price = given.app_close.price
     text = f"the app's close {price} against {bar.close} for {session}"
     if abs(price - bar.close) > bar.close * APP_CLOSE_TOLERANCE:
@@ -216,15 +259,16 @@ def _same_instrument(given: _Input) -> _Result:
 
 def _plausible_scale(given: _Input) -> _Result:
     if given.no_level:
-        return CANNOT_RUN, given.no_level
+        return given.no_level
     start = given.bars[-1].date - timedelta(days=YEAR_DAYS)
+    gap = given.empty_since(start)
     closes = [bar.close for bar in given.bars if bar.date >= start]
     low, high = min(closes), max(closes)
     text = f"52-week closes from {low} to {high}"
     lower, upper = given.bounds
     if lower < low * SCALE_BELOW_LOW or upper > high * SCALE_ABOVE_HIGH:
-        return FAILED, text
-    return PASSED, text
+        return FAILED, text, gap
+    return PASSED, text, gap
 
 
 def _no_split(given: _Input) -> _Result:
@@ -237,18 +281,24 @@ def _no_split(given: _Input) -> _Result:
         if split.date >= start:
             return FAILED, f"a {split.numerator}-for-{split.denominator} split on {split.date}"
     if given.missing:
-        return CANNOT_RUN, given.missing
+        return CANNOT_RUN, given.missing, given.empty
     if given.bars[0].date >= start:
         return CANNOT_RUN, f"the bars begin on {given.bars[0].date}, too late to look from {start}"
     for before, bar in zip(given.bars, given.bars[1:], strict=False):
         if bar.date >= start and abs(bar.close - before.close) > before.close * MAX_DAY_MOVE:
-            return FAILED, f"a move from {before.close} to {bar.close} on {bar.date}"
+            between = tuple(day for day in given.empty if before.date < day < bar.date)
+            return FAILED, f"a move from {before.close} to {bar.close} on {bar.date}", between
+    gap = given.empty_since(start)
+    if gap:
+        return CANNOT_RUN, f"a jump since {start} cannot be ruled out", gap
     return PASSED, f"no split and no jump since {start}"
 
 
 def _right_side(given: _Input) -> _Result:
     if given.no_level:
-        return CANNOT_RUN, given.no_level
+        return given.no_level
+    if given.no_latest:
+        return given.no_latest
     lower, upper = given.bounds
     wrong = upper >= given.latest if given.level.side == "buy" else lower <= given.latest
     return (FAILED if wrong else PASSED), f"the latest close is {given.latest}"
@@ -256,7 +306,7 @@ def _right_side(given: _Input) -> _Result:
 
 def _still_unused(given: _Input) -> _Result:
     if given.no_level:
-        return CANNOT_RUN, given.no_level
+        return given.no_level
     if given.bars[0].date > given.source_date:
         return CANNOT_RUN, f"the bars begin on {given.bars[0].date}, after the source's date"
     lower, upper = given.bounds
@@ -265,6 +315,9 @@ def _still_unused(given: _Input) -> _Result:
             continue
         if bar.close <= upper if given.level.side == "buy" else bar.close >= lower:
             return FAILED, f"the close of {bar.date} was {bar.close}"
+    gap = given.empty_since(given.source_date)
+    if gap:
+        return CANNOT_RUN, f"no close since {given.source_date} reached it, but one is missing", gap
     return PASSED, f"not reached since {given.source_date}"
 
 
@@ -272,21 +325,29 @@ def _means_something(given: _Input) -> _Result:
     if given.level.kind != "range":
         return PASSED, "only for a range"
     if given.no_level:
-        return CANNOT_RUN, given.no_level
+        return given.no_level
     lower, upper = given.bounds
-    sessions = given.bars[-ZONE_SESSIONS:]
-    inside = sum(1 for bar in sessions if lower <= bar.close <= upper)
-    text = f"{inside} of {len(sessions)} closes were inside"
-    return (FAILED if inside > len(sessions) * MAX_ZONE_SHARE else PASSED), text
+    # A session without a close counts as inside, so it can only make this test fail.
+    held = {bar.date: lower <= bar.close <= upper for bar in given.bars}
+    held.update(dict.fromkeys(given.empty, True))
+    sessions = sorted(held)[-ZONE_SESSIONS:]
+    inside = sum(held[day] for day in sessions)
+    gap = given.empty_since(sessions[0])
+    text = f"{inside} of {len(sessions)} sessions were inside"
+    if gap:
+        text += f", {len(gap)} without a close counted as inside"
+    return (FAILED if inside > len(sessions) * MAX_ZONE_SHARE else PASSED), text, gap
 
 
 def _size_of_move(given: _Input) -> _Result:
-    if given.bounds is None:
-        return CANNOT_RUN, f"{_function_text(given.level.function)} has no value"
+    if given.no_value:
+        return given.no_value
     if given.old_value != NO_OLD_VALUE:
         old, base = _bounds(given.old_value), "the old value"
     elif given.missing:
-        return CANNOT_RUN, given.missing
+        return CANNOT_RUN, given.missing, given.empty
+    elif given.no_latest:
+        return given.no_latest
     else:
         old, base = (given.latest, given.latest), "the latest close"
     pairs = list(zip(given.bounds, old, strict=True))
@@ -330,15 +391,22 @@ def price_check(
     problem = _problem(
         symbol, level, source_date, old_value, alias, bars, app_close, checked_at, last_session
     )
+    gap: tuple[date, ...] = ()
+    if not problem:
+        finished, empty = finished_bars(bars, last_session), empty_dates(bars, last_session)
+        problem, gap = _value_without_closes(level, bars, last_session, finished)
     if problem:
-        checks = tuple(Check(number, name, CANNOT_RUN, problem) for number, name, _, _ in _TESTS)
-        return PriceCheck(
-            str(symbol), CANNOT_TELL, f"refused arguments: {problem}", None, checks, ()
+        checks = tuple(
+            _check(number, name, CANNOT_RUN, problem, gap) for number, name, _, _ in _TESTS
         )
+        reason = _naming(f"refused arguments: {problem}", gap)
+        return PriceCheck(str(symbol), CANNOT_TELL, reason, None, checks, (), gap)
 
-    finished = finished_bars(bars, last_session)
-    given = _Input(level, source_date, old_value, alias, bars, app_close, last_session, finished)
-    checks = tuple(Check(number, name, *test(given)) for number, name, test, _ in _TESTS)
+    given = _Input(
+        level, source_date, old_value, alias, bars, app_close, last_session, finished, empty
+    )
+    checks = tuple(_check(number, name, *test(given)) for number, name, test, _ in _TESTS)
+    touched = tuple(sorted({day for check in checks for day in check.empty_dates}))
     gives = {number: outcome for number, _, _, outcome in _TESTS}
     for outcome in (CANNOT_TELL, SUGGESTION):
         for check in checks:
@@ -346,8 +414,22 @@ def price_check(
                 continue
             if outcome == (CANNOT_TELL if check.status == CANNOT_RUN else gives[check.number]):
                 reason = f"test {check.number}, {check.name}: {check.detail}"
-                return PriceCheck(symbol, outcome, reason, check.number, checks, finished)
-    return PriceCheck(symbol, PASSED, "all nine tests passed", None, checks, finished)
+                return PriceCheck(symbol, outcome, reason, check.number, checks, finished, touched)
+    reason = _naming("all nine tests passed", touched)
+    return PriceCheck(symbol, PASSED, reason, None, checks, finished, touched)
+
+
+def _naming(text: str, empty: tuple[date, ...]) -> str:
+    """The text with the empty dates that touched the result, the oldest few by name."""
+    if not empty:
+        return text
+    text += "; no close for " + ", ".join(map(str, empty[:MAX_DATES_NAMED]))
+    more = len(empty) - MAX_DATES_NAMED
+    return f"{text} and {more} more" if more > 0 else text
+
+
+def _check(number: int, name: str, status: str, detail: str, empty: tuple[date, ...] = ()) -> Check:
+    return Check(number, name, status, _naming(detail, empty), empty)
 
 
 # --- arguments ------------------------------------------------------------------------------
@@ -425,6 +507,8 @@ def _bars_problem(symbol: str, data: Any) -> str | None:
         return "a bar has no date, or no decimal close above zero"
     if any(a.date >= b.date for a, b in zip(data.bars, data.bars[1:], strict=False)):
         return "the bars are not in the order of their dates"
+    if not isinstance(data.sent_empty, tuple) or not all(map(_is_date, data.sent_empty)):
+        return "the dates sent with an empty close are not a list of dates"
     if data.splits == UNKNOWN:
         return None
     if not isinstance(data.splits, tuple) or not all(
@@ -473,8 +557,21 @@ def _problem(
             return "the time of the app's close has no time zone"
         if app_close.at > checked_at:
             return "the app's close is from after the check"
-    if level.function is not None and level.value != NO_VALUE:
-        finished = finished_bars(data, last_session)
-        if finished and len(finished) < level.function.days:
-            return f"{_function_text(level.function)} has a value, but there are fewer bars"
     return None
+
+
+def _value_without_closes(
+    level: Level,
+    data: Bars | NoData,
+    last_session: date | Literal["unknown"],
+    finished: tuple[Bar, ...],
+) -> tuple[str | None, tuple[date, ...]]:
+    """Why a function cannot have the value it brings, and the empty dates in its window."""
+    if level.function is None or level.value == NO_VALUE or not finished:
+        return None, ()
+    gap = function_gap(level.function, data, last_session)
+    if len(finished) < level.function.days:
+        return f"{_function_text(level.function)} has a value, but there are fewer bars", gap
+    if gap:
+        return f"{_function_text(level.function)} has a value, but not all its closes", gap
+    return None, ()

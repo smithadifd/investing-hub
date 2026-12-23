@@ -61,7 +61,13 @@ def year(changes: dict[date, str] | None = None, *, count: int = 252, base: str 
     closes = {day: D(base) for day in sessions(count)}
     closes.update({day: D(text) for day, text in (changes or {}).items()})
     bars = tuple(Bar(day, closes[day]) for day in sorted(closes))
-    return Bars("ZQXA", "test", AFTER_CLOSE, bars, ())
+    return Bars("ZQXA", "test", AFTER_CLOSE, bars, (), ())
+
+
+def emptied(data: Bars, *days: date) -> Bars:
+    """The same bars, with the closes of ``days`` sent empty."""
+    left = tuple(bar for bar in data.bars if bar.date not in days)
+    return replace(data, bars=left, sent_empty=tuple(sorted(days)))
 
 
 def buy(value: str = "40", function: Function | None = None) -> Level:
@@ -102,6 +108,11 @@ def assert_only(result, number: int, outcome: str, status: str = "failed") -> No
     assert result.reason.startswith(f"test {number}, ")
 
 
+def touched(result) -> dict[int, tuple[date, ...]]:
+    """The empty dates each test names, for the tests that name any."""
+    return {c.number: c.empty_dates for c in result.checks if c.empty_dates}
+
+
 def assert_passes(result) -> None:
     assert not_passed(result) == {}
     assert (result.outcome, result.reason_test) == ("passed", None)
@@ -132,7 +143,13 @@ def test_1_the_app_close_agrees_within_one_percent(price, passes):
 
 def test_1_the_newest_bar_is_the_last_sessions():
     data = year()
-    assert_only(check(bars=replace(data, bars=data.bars[:-1])), 1, "cannot-tell")
+    # The app's close is of the session before, so only the missing newest bar is wrong.
+    app_close = AppClose(D("50"), datetime(2027, 6, 10, 21, 0, tzinfo=UTC))
+    result = check(bars=replace(data, bars=data.bars[:-1]), app_close=app_close)
+    cannot_run = dict.fromkeys((5, 6, 7, 9), "cannot-run")
+    assert not_passed(result) == {1: "failed", **cannot_run}
+    assert (result.outcome, result.reason_test) == ("cannot-tell", 1)
+    assert result.checks[0].empty_dates == (LAST,)
 
 
 def test_1_an_app_close_from_an_earlier_session_is_held_against_that_sessions_bar():
@@ -147,7 +164,10 @@ def test_1_the_bar_for_the_app_closes_session_is_missing():
     data = year()
     holed = tuple(bar for bar in data.bars if bar.date != date(2027, 6, 10))
     app_close = AppClose(D("50"), datetime(2027, 6, 10, 21, 0, tzinfo=UTC))
-    assert_only(check(bars=replace(data, bars=holed), app_close=app_close), 1, "cannot-tell")
+    result = check(bars=replace(data, bars=holed), app_close=app_close)
+    assert not_passed(result) == {1: "failed", 5: "cannot-run", 7: "cannot-run"}
+    assert (result.outcome, result.reason_test) == ("cannot-tell", 1)
+    assert result.checks[0].empty_dates == (date(2027, 6, 10),)
 
 
 def test_1_an_unknown_app_close_is_cannot_tell():
@@ -167,7 +187,26 @@ def test_1_cannot_run_when_the_last_session_is_unknown():
 
 def test_1_bars_asked_for_before_the_close_do_not_hold_that_session():
     early = replace(year(), requested_at=datetime(2027, 6, 11, 19, 59, tzinfo=UTC))
-    assert_only(check(bars=early), 1, "cannot-tell")
+    result = check(bars=early)
+    assert not_passed(result) == {1: "failed", 6: "cannot-run", 9: "cannot-run"}
+    assert (result.outcome, result.reason_test) == ("cannot-tell", 1)
+    assert result.empty_dates == ()  # that session was still under way when asked
+
+
+def chart(closes: dict[date, float | None], **meta) -> str:
+    """The provider's answer with these closes, a ``None`` being an empty one."""
+    opens = [datetime.combine(day, time(9, 30), NEW_YORK) for day in closes]
+    result = {
+        "meta": {
+            "symbol": "ZQXA",
+            "exchangeTimezoneName": "America/New_York",
+            "dataGranularity": "1d",
+            **meta,
+        },
+        "timestamp": [int(at.timestamp()) for at in opens],
+        "indicators": {"quote": [{"close": list(closes.values())}]},
+    }
+    return json.dumps({"chart": {"result": [result], "error": None}})
 
 
 def provider_answer(newest: str | None, stamped: str) -> str:
@@ -175,22 +214,13 @@ def provider_answer(newest: str | None, stamped: str) -> str:
 
     The meta block carries ``stamped`` as the price at 16:00 of that session.
     """
-    days = sessions(252)
-    opens = [datetime.combine(day, time(9, 30), NEW_YORK) for day in days]
-    result = {
-        "meta": {
-            "symbol": "ZQXA",
-            "exchangeTimezoneName": "America/New_York",
-            "dataGranularity": "1d",
-            "regularMarketPrice": float(stamped),
-            "regularMarketTime": int(datetime.combine(LAST, time(16), NEW_YORK).timestamp()),
-        },
-        "timestamp": [int(at.timestamp()) for at in opens],
-        "indicators": {
-            "quote": [{"close": [50.0] * 251 + [None if newest is None else float(newest)]}]
-        },
-    }
-    return json.dumps({"chart": {"result": [result], "error": None}})
+    closes = dict.fromkeys(sessions(252), 50.0)
+    closes[LAST] = None if newest is None else float(newest)
+    return chart(
+        closes,
+        regularMarketPrice=float(stamped),
+        regularMarketTime=int(datetime.combine(LAST, time(16), NEW_YORK).timestamp()),
+    )
 
 
 @pytest.mark.parametrize(
@@ -211,7 +241,9 @@ def test_1_an_empty_newest_close_gets_a_second_look(level, stamped, filled, sugg
         )
 
     evening = look(None, AFTER_CLOSE)
-    assert_only(evening, 1, "cannot-tell")
+    cannot_run = dict.fromkeys((5, 6, 7, 9), "cannot-run")
+    assert not_passed(evening) == {1: "failed", **cannot_run}
+    assert (evening.outcome, evening.reason_test) == ("cannot-tell", 1)
     assert evening.closes[-1] == Bar(date(2027, 6, 10), D("50"))
 
     morning = look(filled, AFTER_CLOSE + timedelta(hours=15))
@@ -419,6 +451,177 @@ def test_9_the_bound_that_moves_most(level, old, passes):
         assert_only(result, 9, "suggestion")
 
 
+# --- a session without a close --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sent", [True, False], ids=["an empty close", "no row at all"])
+def test_a_missing_close_where_the_level_was_hit_is_never_a_pass(sent):
+    last, hit = date(2026, 12, 23), date(2026, 12, 22)
+    at = datetime(2026, 12, 24, 8, 0, tzinfo=NEW_YORK)
+
+    def look(closes: dict[date, float | None]):
+        data = daily_bars("ZQXA", fetch=lambda url: chart(closes), now=lambda: at)
+        result = check(
+            level=buy("92"),
+            source_date=date(2026, 12, 18),
+            bars=data,
+            app_close=AppClose(D("100"), datetime(2026, 12, 23, 17, 0, tzinfo=NEW_YORK)),
+            checked_at=at,
+            last_session=last,
+        )
+        return result, function_value(Function("low", 5), data, last)
+
+    filled = {**dict.fromkeys(sessions(240, last), 100.0), hit: 90.0}
+    result, low = look(filled)
+    assert_only(result, 7, "suggestion")
+    assert low == D("90")
+
+    holed = {day: close for day, close in filled.items() if day != hit}
+    result, low = look({**filled, hit: None} if sent else holed)
+    assert not_passed(result) == {5: "cannot-run", 7: "cannot-run"}
+    assert (result.outcome, result.reason_test) == ("cannot-tell", 5)
+    assert result.empty_dates == (hit,)
+    assert "no close for 2026-12-22" in result.reason
+    assert low == "no-value"
+
+
+@pytest.mark.parametrize(
+    ("empty", "passes"),
+    [
+        (date(2027, 6, 1), False),  # the first day of the look-back, 7 days before the source
+        (date(2027, 6, 4), False),
+        (date(2027, 5, 28), True),  # the session before the look-back
+    ],
+)
+def test_5_cannot_run_with_an_empty_date_in_its_look_back(empty, passes):
+    result = check(source_date=date(2027, 6, 8), bars=emptied(year(), empty))
+    if passes:
+        assert_passes(result)
+        assert touched(result) == {4: (empty,)}
+    else:
+        assert_only(result, 5, "cannot-tell", "cannot-run")
+        assert touched(result) == {4: (empty,), 5: (empty,)}
+
+
+def test_5_a_split_or_a_jump_still_fails_beside_an_empty_date():
+    empty = date(2027, 6, 2)
+    split = replace(emptied(year(), empty), splits=(Split(SOURCE, D("2"), D("1")),))
+    assert_only(check(bars=split), 5, "cannot-tell")
+    later = {day: "80" for day in sessions(252) if day > empty}
+    result = check(
+        bars=emptied(year(later), empty),
+        level=buy("70"),
+        old_value=D("70"),
+        app_close=AppClose(D("80"), AFTER_CLOSE),
+    )
+    assert_only(result, 5, "cannot-tell")
+    assert result.checks[4].empty_dates == (empty,)  # the move spans it
+
+
+def test_6_and_9_do_not_take_an_older_close_for_the_latest():
+    # The source is of today, Monday, so test 7 has no session to look at.
+    given = {
+        "source_date": date(2027, 6, 14),
+        "checked_at": MONDAY_OPEN,
+        "bars": emptied(year(), LAST),
+    }
+    result = check(**given)
+    cannot_run = dict.fromkeys((5, 6, 9), "cannot-run")
+    assert not_passed(result) == {1: "failed", **cannot_run}
+    assert touched(result) == dict.fromkeys((1, 4, 5, 6, 9), (LAST,))
+    # With an old value test 9 does not use the latest close.
+    result = check(**given, old_value=D("40"))
+    assert not_passed(result) == {1: "failed", 5: "cannot-run", 6: "cannot-run"}
+
+
+@pytest.mark.parametrize(
+    ("empty", "changes", "status"),
+    [
+        (SOURCE, {}, "cannot-run"),  # the source's own day counts
+        (date(2027, 6, 4), {}, "passed"),  # the session before it does not
+        (SOURCE, {date(2027, 6, 9): "45"}, "failed"),  # another close did reach the level
+    ],
+)
+def test_7_cannot_run_with_an_empty_date_since_the_source(empty, changes, status):
+    result = check(level=buy("45"), bars=emptied(year(changes), empty))
+    assert result.checks[6].status == status
+    assert result.checks[6].empty_dates == ((empty,) if status == "cannot-run" else ())
+    # The look-back of test 5 holds every one of these days too.
+    assert (result.outcome, result.reason_test) == ("cannot-tell", 5)
+
+
+def test_8_an_empty_date_counts_as_inside_and_stays_in_the_window():
+    # 63 of the newest 252 sessions are inside, just not too many. The one before them is outside.
+    days = sessions(253)
+    data = year({day: "44" for day in days[1:64]}, count=253)
+    assert_passes(check(level=zone("40", "44"), bars=data))
+    result = check(level=zone("40", "44"), bars=emptied(data, days[200]))
+    assert_only(result, 8, "suggestion")
+    assert result.checks[7].detail.startswith("64 of 252 sessions were inside")
+    assert result.checks[7].empty_dates == (days[200],)
+
+
+def test_4_passes_on_the_closes_that_are_there_and_names_the_empty_date():
+    empty = date(2026, 9, 14)
+    result = check(bars=emptied(year(), empty))
+    assert_passes(result)
+    assert touched(result) == {4: (empty,)}
+    assert result.empty_dates == (empty,)
+    assert "no close for 2026-09-14" in result.checks[3].detail
+    assert result.reason == "all nine tests passed; no close for 2026-09-14"
+
+
+def test_an_empty_date_no_test_looks_at_is_not_named():
+    result = check(bars=emptied(year(count=320), date(2026, 5, 14)))
+    assert_passes(result)
+    assert (result.empty_dates, result.reason) == ((), "all nine tests passed")
+
+
+def test_a_line_names_five_empty_dates_and_the_field_holds_all():
+    empty = tuple(day for day in sessions(252) if date(2026, 9, 14) <= day <= date(2026, 9, 22))
+    assert len(empty) == 7
+    result = check(bars=emptied(year(), *empty))
+    assert_passes(result)
+    assert result.empty_dates == empty
+    assert result.reason == (
+        "all nine tests passed; no close for "
+        "2026-09-14, 2026-09-15, 2026-09-16, 2026-09-17, 2026-09-18 and 2 more"
+    )
+    five = check(bars=emptied(year(), *empty[:5]))
+    assert five.reason.endswith("2026-09-17, 2026-09-18")
+
+
+@pytest.mark.parametrize("asked", [MONDAY_OPEN, MONDAY_OPEN + timedelta(hours=6)])
+def test_the_unfinished_row_of_today_is_not_an_empty_date(asked):
+    data = replace(emptied(year(), date(2027, 6, 14)), requested_at=asked)
+    result = check(bars=data, checked_at=MONDAY_OPEN)
+    assert_passes(result)
+    assert result.empty_dates == ()
+
+
+def test_a_function_with_a_value_although_a_close_is_missing_is_refused():
+    empty = date(2027, 5, 27)
+    data = emptied(year({date(2027, 6, 1): "45"}), empty)
+    assert function_value(Function("low", 20), data, LAST) == "no-value"
+    result = check(level=buy("45", Function("low", 20)), bars=data)
+    assert (result.outcome, result.reason_test) == ("cannot-tell", None)
+    assert result.reason.startswith("refused arguments: the 20-day low has a value")
+    assert "no close for 2027-05-27" in result.reason
+    assert result.empty_dates == (empty,)
+    # The nine closes of the shorter function are all later than the empty date.
+    assert function_value(Function("low", 9), data, LAST) == D("45")
+    assert_passes(check(level=buy("45", Function("low", 9)), bars=data))
+
+
+def test_a_function_without_a_value_names_the_empty_date_in_its_window():
+    empty = date(2027, 5, 27)
+    level = Level("buy", "price", "no-value", Function("low", 20))
+    result = check(level=level, bars=emptied(year(), empty))
+    assert not_passed(result) == {n: "cannot-run" for n in (4, 6, 7, 9)}
+    assert touched(result) == {n: (empty,) for n in (4, 6, 7, 9)}
+    assert result.reason.endswith("the 20-day low has no value; no close for 2027-05-27")
+
+
 # --- how the results combine ----------------------------------------------------------------
 
 
@@ -496,6 +699,8 @@ def test_a_function_over_more_days_than_there_are_bars_is_cannot_tell():
         {"alias": Alias("guess")},
         {"bars": None},
         {"bars": replace(year(), splits=None)},
+        {"bars": replace(year(), sent_empty=None)},
+        {"bars": replace(year(), sent_empty=("2027-06-10",))},
         {"bars": replace(year(), bars=year().bars[::-1])},
         {"bars": replace(year(), bars=(*year().bars[:-1], Bar(LAST, D("0"))))},
         {"bars": replace(year(), bars=(*year().bars[:-1], Bar(LAST, 50.0)))},

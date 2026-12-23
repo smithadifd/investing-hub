@@ -13,6 +13,9 @@ answer's ``meta`` block. That price is not proven to be the final close, so it i
 row is left out, and the caller asks again on a later day. Futures are not covered: the provider
 sends a second, live row for the same date, and the answer is refused as malformed.
 
+A session in the middle can lack its close too. ``empty_dates`` names those dates, and a reader of
+the bars has to ask it: a level can have been reached on a day whose close is not there.
+
 It also holds what every reader of the bars needs: the last completed New York session, the cut
 that leaves out unfinished bars, and the closed list of functions (N-day low, high and average).
 Prices are decimals throughout.
@@ -118,13 +121,18 @@ class Split:
 
 @dataclass(frozen=True)
 class Bars:
-    """A year of bars, oldest first. ``splits`` is empty when the provider says there were none."""
+    """A year of bars, oldest first. ``splits`` is empty when the provider says there were none.
+
+    ``sent_empty`` are the dates the provider sent with an empty close and no other close. It is
+    not the whole list of dates without a close: ``empty_dates`` is.
+    """
 
     symbol: str
     provider: str
     requested_at: datetime
     bars: tuple[Bar, ...]
     splits: tuple[Split, ...] | Literal["unknown"]
+    sent_empty: tuple[date, ...]
 
 
 @dataclass(frozen=True)
@@ -197,10 +205,10 @@ def daily_bars(
         if not _SYMBOL.fullmatch(asked):
             raise BarsError(Reason.BAD_SYMBOL, f"not a symbol the provider can be asked: {asked!r}")
         text = _fetch(chart_url(asked), fetch)
-        bars, splits = parse_chart(asked, text)
+        bars, splits, sent_empty = parse_chart(asked, text)
     except BarsError as exc:
         return NoData(asked, PROVIDER, requested_at, exc.reason, exc.detail)
-    return Bars(asked, PROVIDER, requested_at, bars, splits)
+    return Bars(asked, PROVIDER, requested_at, bars, splits, sent_empty)
 
 
 def _fetch(url: str, fetch: Callable[[str], str]) -> str:
@@ -227,8 +235,11 @@ def _refuse_constant(name: str) -> Any:
 
 def parse_chart(
     symbol: str, text: str
-) -> tuple[tuple[Bar, ...], tuple[Split, ...] | Literal["unknown"]]:
-    """Read one chart answer. Raises ``BarsError`` when it holds no usable bars."""
+) -> tuple[tuple[Bar, ...], tuple[Split, ...] | Literal["unknown"], tuple[date, ...]]:
+    """Read one chart answer: the bars, the splits and the dates sent with an empty close.
+
+    Raises ``BarsError`` when it holds no usable bars.
+    """
     try:
         root = json.loads(text, parse_float=Decimal, parse_constant=_refuse_constant)
     except (ValueError, RecursionError):
@@ -260,16 +271,19 @@ def parse_chart(
         raise BarsError(Reason.MALFORMED, f"{len(stamps)} dates but {len(closes)} closes")
 
     by_date: dict[date, Bar] = {}
+    empty: set[date] = set()
     for stamp, raw in zip(stamps, closes, strict=True):
         day = _day(stamp, zone)
         if raw is None:
+            empty.add(day)
             continue
         if day in by_date:
             raise BarsError(Reason.MALFORMED, f"two closes for {day}")
         by_date[day] = Bar(day, _close(raw, day))
     if not by_date:
         raise BarsError(Reason.EMPTY, "every close is empty")
-    return tuple(by_date[day] for day in sorted(by_date)), _splits(result, zone)
+    bars = tuple(by_date[day] for day in sorted(by_date))
+    return bars, _splits(result, zone), tuple(sorted(empty - by_date.keys()))
 
 
 def _dict(value: Any, name: str) -> dict[str, Any]:
@@ -370,6 +384,10 @@ def _splits(result: dict[str, Any], zone: ZoneInfo) -> tuple[Split, ...] | Liter
 # --- sessions and functions -----------------------------------------------------------------
 
 
+def _trades(day: date, holidays: frozenset[date]) -> bool:
+    return day.weekday() < 5 and day not in holidays
+
+
 def last_completed_session(at: datetime) -> date | Literal["unknown"]:
     """The newest New York session whose close had passed at ``at``.
 
@@ -387,9 +405,19 @@ def last_completed_session(at: datetime) -> date | Literal["unknown"]:
         holidays = MARKET_HOLIDAYS.get(day.year)
         if holidays is None:
             return UNKNOWN
-        if day.weekday() < 5 and day not in holidays:
+        if _trades(day, holidays):
             return day
         day -= timedelta(days=1)
+
+
+def _newest_finished(data: Bars | NoData, last_session: date | Literal["unknown"]) -> date | None:
+    """The newest date a finished session can have, or nothing when that is unknown."""
+    if isinstance(data, NoData) or last_session == UNKNOWN:
+        return None
+    ended_when_asked = last_completed_session(data.requested_at)
+    if ended_when_asked == UNKNOWN:
+        return None
+    return min(last_session, ended_when_asked)
 
 
 def finished_bars(data: Bars | NoData, last_session: date | Literal["unknown"]) -> tuple[Bar, ...]:
@@ -398,13 +426,46 @@ def finished_bars(data: Bars | NoData, last_session: date | Literal["unknown"]) 
     A bar goes when it is later than the last completed session, and also when its session had not
     ended yet at the time the bars were asked for. Nothing is left when either is unknown.
     """
-    if isinstance(data, NoData) or last_session == UNKNOWN:
+    newest = _newest_finished(data, last_session)
+    if newest is None:
         return ()
-    ended_when_asked = last_completed_session(data.requested_at)
-    if ended_when_asked == UNKNOWN:
-        return ()
-    newest = min(last_session, ended_when_asked)
     return tuple(bar for bar in data.bars if bar.date <= newest)
+
+
+def empty_dates(data: Bars | NoData, last_session: date | Literal["unknown"]) -> tuple[date, ...]:
+    """The dates of finished sessions that have no close, oldest first.
+
+    These are the dates the provider sent with an empty close, and the New York trading days from
+    the first bar on that have no row at all. The cut is the one of ``finished_bars``, so a session
+    still under way is never here.
+
+    Limits: a trading day without a row is only seen in a year ``MARKET_HOLIDAYS`` covers, so one
+    missing in December 2025 is not. A closure of the market that was not planned counts as an
+    empty date, and so does a holiday that only a foreign exchange keeps; both err on the safe side.
+    """
+    newest = _newest_finished(data, last_session)
+    if newest is None:
+        return ()
+    days = {day for day in data.sent_empty if day <= newest}
+    day = data.bars[0].date if data.bars else newest
+    while day <= newest:
+        holidays = MARKET_HOLIDAYS.get(day.year)
+        if holidays is not None and _trades(day, holidays):
+            days.add(day)
+        day += timedelta(days=1)
+    return tuple(sorted(days - {bar.date for bar in data.bars}))
+
+
+def function_gap(
+    function: Function, data: Bars | NoData, last_session: date | Literal["unknown"]
+) -> tuple[date, ...]:
+    """The empty dates after the oldest of the newest N finished closes.
+
+    With one of these the N closes are not those of the newest N sessions.
+    """
+    window = finished_bars(data, last_session)[-function.days :]
+    empty = empty_dates(data, last_session)
+    return tuple(day for day in empty if not window or day > window[0].date)
 
 
 def function_value(
@@ -412,7 +473,8 @@ def function_value(
 ) -> Decimal | Literal["no-value"]:
     """The function over the newest N finished closes.
 
-    No value with fewer closes than N, or when the last completed session's bar is not there.
+    No value with fewer closes than N, when the last completed session's bar is not there, or when
+    a session after the oldest of the N closes has no close.
     """
     if function.name not in FUNCTIONS:
         raise ValueError(f"no such function: {function.name!r}")
@@ -420,6 +482,8 @@ def function_value(
         raise ValueError("a function needs at least one day")
     bars = finished_bars(data, last_session)
     if len(bars) < function.days or bars[-1].date != last_session:
+        return NO_VALUE
+    if function_gap(function, data, last_session):
         return NO_VALUE
     closes = [bar.close for bar in bars[-function.days :]]
     if function.name == "low":
