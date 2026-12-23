@@ -233,7 +233,12 @@ thesis changes (source, prior view, evidence, then two drafted lines), the calen
 and "Would have asked about" (thesis changes only, listed, never sent). `--model` must name a
 Claude model (`claude-...`) before anything runs; the drafter is the `claude` command, called
 only for thesis-change and calendar findings, and its lines sit between deterministic ones (an
-empty or failed answer leaves `(not drafted)`). A quiet day with complete coverage writes no
+empty or failed answer leaves `(not drafted)`). That call, like every model call in the hub,
+goes through `hub/model_call.py`, which runs it with every tool, MCP server, settings file,
+hook, plugin and `@`-mention attachment switched off (managed settings still apply), in an
+empty temporary directory, with only the environment variables it names (never the IC tokens
+or `MASSIVE_API_KEY`), and fails rather than call without a limit. A quiet day with complete
+coverage writes no
 page, makes no model call and sets the run's `activity` to `quiet`; a page sets `active` and
 queues its findings, recording the page's sha256 and its findings in `read_inputs.page` (only a
 sent delivery marks them read). A rerun rewrites the same page and queues nothing twice; a sweep
@@ -300,6 +305,7 @@ hub/importer.py  claude.ai export reader behind `hub import claude-export`
 hub/custodian.py custodian CSV reader behind `hub custodian import` (synonym maps, preamble skip)
 hub/producers/   read-only producer adapters (mv-analyst index/analyses, week-ahead ledger/beats, triage queue) and `consume`, the stateful read
 hub/ic.py        IC adapter: pack read path, the scheduled token's scope check, and the write client (`IcClient.call`, name resolution)
+hub/model_call.py the one place a model is started, with no tools (read, pulse and letter)
 hub/observations.py per-item pack observations (`pack_generations`, `pack_observations`) and the change rules
 hub/ic_writes.py the advisor-action planners, the `ic_writes` log, receipts, revert and settle
 hub/ic_visibility.py the check of recent IC writes against a later pack (visible, not yet, mismatch, not checkable)

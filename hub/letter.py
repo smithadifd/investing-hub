@@ -40,9 +40,9 @@ Key facts:
 * Every Stage 0 query is ``ORDER BY id`` and the merged ``findings`` tuple is
   sorted by a canonical key, so two runs of the same data produce identical
   output.
-* The drafter is injectable (env ``HUB_LETTER_DRAFT_CMD``, else
-  ``claude -p --model <M>``); a failure raises ``LetterError`` and writes
-  nothing.
+* The drafter is injectable (env ``HUB_LETTER_DRAFT_CMD``, else ``claude``),
+  run through :func:`hub.model_call.call_model`; a failure raises
+  ``LetterError`` and writes nothing.
 * The sender is injectable (env ``HUB_LETTER_SEND_CMD``); unset means a
   clear refusal — no default that sends anything.
 """
@@ -59,6 +59,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date as _date
 from pathlib import Path
+
+from hub import model_call
 
 # Same threshold as living-desk's merit.py. The numbers are guesses with
 # reasons (merit.py defs); the hub ports them because the rule, not the
@@ -91,7 +93,7 @@ SOURCES = ("scan", "mv-analyst")
 SCHEMA = "investing-hub.letter.v1"
 
 DEFAULT_OUT_DIR = Path("out/letters")
-DEFAULT_DRAFTER_CMD = "claude"
+DEFAULT_DRAFTER_CMD = model_call.COMMAND
 DEFAULT_DRAFTER_TIMEOUT_S = 30.0
 DEFAULT_SEND_TIMEOUT_S = 60.0
 
@@ -1377,7 +1379,7 @@ def default_drafter(
     *,
     timeout: float = DEFAULT_DRAFTER_TIMEOUT_S,
 ) -> str:
-    """Default drafter: invoke ``$HUB_LETTER_DRAFT_CMD -p --model <model>``.
+    """Default drafter: run ``$HUB_LETTER_DRAFT_CMD`` through :func:`hub.model_call.call_model`.
 
     ``HUB_LETTER_DRAFT_CMD`` defaults to ``claude``. A non-zero exit code,
     a timeout, an empty stdout or a missing binary all raise
@@ -1385,12 +1387,7 @@ def default_drafter(
     """
     binary = os.environ.get("HUB_LETTER_DRAFT_CMD", DEFAULT_DRAFTER_CMD)
     try:
-        proc = subprocess.run(
-            [binary, "-p", "--model", model],
-            input=prompt.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-        )
+        proc = model_call.call_model(prompt, model, timeout=timeout, command=binary)
     except subprocess.TimeoutExpired as exc:
         raise LetterError(f"drafter {binary!r} timed out after {timeout:.0f}s") from exc
     except FileNotFoundError as exc:
@@ -1399,6 +1396,7 @@ def default_drafter(
         stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
         raise LetterError(
             f"drafter {binary!r} exited {proc.returncode}: {stderr_text or '<no stderr>'}"
+            f"{model_call.refusal_hint(proc.stderr)}"
         )
     out = proc.stdout.decode("utf-8").strip()
     if not out:
