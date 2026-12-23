@@ -655,6 +655,19 @@ def test_code_is_never_a_passage(text):
     assert (statement.reading, statement.reason) == (None, "odd-character")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "```\n~~~\nBuy XYZ below 40.\n~~~\n```",
+        "````\n```\nBuy XYZ below 40.\n```\n````",
+        "```\n``` not the end\nBuy XYZ below 40.\n```",
+        "```a``` here\n\n```\nBuy XYZ below 40.\n```",
+    ],
+)
+def test_only_its_own_mark_ends_a_code_block(text):
+    assert written(text, "Buy XYZ below 40.").reason == "quote-not-found"
+
+
 def test_a_quote_copied_without_its_backticks_is_not_found():
     statement = written("We buy `XYZ` below 40.", "We buy XYZ below 40.")
     assert statement.reason == "quote-not-found"

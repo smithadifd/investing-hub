@@ -553,7 +553,11 @@ def test_the_last_handler_leaks_nothing(sources, monkeypatch, capsys, raised, li
         raise raised
 
     monkeypatch.setattr(count, "run_count", fail)
-    assert line in run_and_check(count_argv(sources), capsys)
+    try:
+        err = run_and_check(count_argv(sources), capsys)
+    except KeyboardInterrupt:
+        pytest.fail("the interrupt went through")
+    assert line in err
 
 
 def test_a_source_that_fails_in_another_way_leaks_nothing(sources, monkeypatch, capsys):

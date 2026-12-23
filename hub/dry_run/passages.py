@@ -27,6 +27,7 @@ _LIST_NUMBER = re.compile(r"\(?[0-9]{1,3}[.)]\s+")
 _BULLET = re.compile(r"(?:[-*+]|[0-9]{1,3}[.)])\s+")
 _HEADING = re.compile(r"(#{1,6})\s+(.*?)\s*#*")
 _ITEM = re.compile(r"(?:[-*+]|[0-9]{1,3}[.)])\s+(.*)")
+_FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 _RULE = re.compile(r"([-*_])(?:\s*\1){2,}")
 _BOLD_LINE = re.compile(r"(?:\*\*[^*]+\*\*|__[^_]+__):?")
 _TABLE_RULE = re.compile(r"\|?[\s:|-]*-[\s:|-]*")
@@ -129,16 +130,22 @@ def _blocks(text: str) -> list[_Block]:
     paragraph: _Block | None = None
     items: list[_Block] = []  # the open bullets, outermost first; ``level`` is the indent
     columns: list[str] | None = None
-    fence = quoted = blank = False
+    fence = ""  # the marks that opened the code block we are in
+    quoted = blank = False
     for raw in _COMMENT.sub(" ", text).splitlines():
         line = raw.expandtabs(4)
         stripped = line.strip()
         indent = len(line) - len(line.lstrip())
-        if stripped.startswith(("```", "~~~")):
-            fence = not fence
-            paragraph, items, columns, quoted = None, [], None, False
-            continue
+        marks = _FENCE.fullmatch(stripped)
         if fence:
+            # Only the same mark, at least as long and alone on its line, ends a code block.
+            if marks and marks.group(1).startswith(fence) and not marks.group(2).strip():
+                fence = ""
+            continue
+        # Backticks with more backticks on the line are code within a line, not a block.
+        if marks and not (marks.group(1)[0] == "`" and "`" in marks.group(2)):
+            fence = marks.group(1)
+            paragraph, items, columns, quoted = None, [], None, False
             continue
         if not stripped:
             paragraph, columns, quoted, blank = None, None, False, True
