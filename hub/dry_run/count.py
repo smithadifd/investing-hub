@@ -1,7 +1,8 @@
 """How often past source items state a level the reading can use: numbers only, per 28 days.
 
 Reads the two sources and the alias table, makes one model call per dated item, and prints
-counts. No prices, no pack, no store, no file. It never prints an instrument, a level or a text.
+counts. No prices, no pack, no store, no file. It never prints an instrument, a level or a text,
+and also when something fails only numbers and fixed reasons: no error's own text and no path.
 """
 
 from __future__ import annotations
@@ -14,8 +15,14 @@ from pathlib import Path
 
 from hub.dry_run import reading, rules, shapes
 from hub.dry_run.aliases import DEFAULT_ALIASES_PATH, Alias, load_aliases
-from hub.dry_run.propose import AskFn, ask_model, check_model
-from hub.producers.common import MV_ANALYST, WEEK_AHEAD, SourceItem, SourceUnreadable
+from hub.dry_run.propose import AskFn, Refused, ask_model, check_model
+from hub.producers.common import (
+    MV_ANALYST,
+    SOURCE_PROBLEMS,
+    WEEK_AHEAD,
+    SourceItem,
+    SourceUnreadable,
+)
 from hub.producers.mv_analyst import read_episodes
 from hub.producers.week_ahead import read_call_rows
 
@@ -113,10 +120,13 @@ def run_count(
     mv_analyst_root: Path | None = None,
     ask: AskFn = ask_model,
 ) -> Report:
-    """Read every item of the last ``periods`` periods; raises ``ValueError`` before any call."""
+    """Read every item of the last ``periods`` periods.
+
+    Raises ``Refused`` or ``AliasError``, both with fixed text, before any call.
+    """
     check_model(model)
     if not 1 <= periods <= MAX_PERIODS:
-        raise ValueError(f"--periods must be 1 to {MAX_PERIODS}")
+        raise Refused(f"--periods must be 1 to {MAX_PERIODS}")
     aliases: tuple[Alias, ...] | None
     if aliases_path is None and not DEFAULT_ALIASES_PATH.exists():
         aliases = None
@@ -133,7 +143,10 @@ def run_count(
         try:
             items = reader()
         except SourceUnreadable as exc:
-            problems.append(f"not read: {exc}")
+            problems.append(f"not read: {source}: {SOURCE_PROBLEMS[exc.problem]}")
+            continue
+        except Exception:  # its text could hold a path or a piece of the source
+            problems.append(f"not read: {source}: the source stopped on an unexpected error")
             continue
         placed: dict[int | None, list[reading.ItemReading]] = {n: [] for n in range(periods)}
         placed[None] = []
@@ -145,7 +158,7 @@ def run_count(
                 if not 0 <= period < periods:
                     outside[source] = outside.get(source, 0) + 1
                     continue
-            placed[period].append(reading.read_item(item, aliases or (), ask, model))
+            placed[period].append(_read(item, aliases or (), ask, model))
         for period, results in placed.items():
             if period is None:
                 if results:
@@ -169,6 +182,21 @@ def run_count(
         outside=outside,
         problems=tuple(problems),
     )
+
+
+def _read(
+    item: SourceItem, aliases: Sequence[Alias], ask: AskFn, model: str
+) -> reading.ItemReading:
+    """One item. Whatever goes wrong in it costs that item only, and none of its text is kept."""
+    try:
+        return reading.read_item(item, aliases, ask, model)
+    except Exception:
+        return reading.ItemReading(
+            item,
+            reading.NOT_READ,
+            "source-unreadable",
+            detail="the item stopped on an unexpected error",
+        )
 
 
 def _by_reason(counts: Counter[str]) -> str:

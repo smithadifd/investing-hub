@@ -338,7 +338,8 @@ design: `docs/design/writer-dry-run.md`). It reads every week-ahead ledger row (
 every mv-analyst analysis with its transcript, by the date each states, and prints counts per
 source and per 28 days: items, passages proposed, matched, refused by reason, distinct statements
 and the source items they come from. It makes one model call per dated item and reads no pack, no
-price and no store, writes nothing, and never prints an instrument, a level or a text. Exit 1 means
+price and no store, writes nothing, and never prints an instrument, a level or a text. Also when
+something fails it prints numbers and fixed reasons only. Exit 1 means
 a source or an item was not read, so the numbers are too low. The model only points at a passage:
 code finds it, matches it against the closed lists in `hub/dry_run/rules.py` and reads instrument,
 side and level itself; everything else is refused with one reason from a closed list. Change a

@@ -10,7 +10,7 @@ from decimal import Decimal
 import pytest
 
 from hub import model_call
-from hub.dry_run import propose, rules
+from hub.dry_run import propose, rules, shapes
 from hub.dry_run.aliases import Alias
 from hub.dry_run.propose import NotRead, Proposal, ask_model, build_prompt, parse_answer
 from hub.dry_run.reading import (
@@ -189,8 +189,8 @@ def test_the_record_carries_what_the_later_steps_need():
         # another number
         ("Buy XYZ below 40, then 35", "buy", "other-number"),
         ("Buy XYZ below 40, then thirty-five", "buy", "other-number"),
-        ("Buy XYZ below 40, then 35½", "buy", "other-number"),
-        ("Buy XYZ below 40, then ½", "buy", "other-number"),
+        ("Buy XYZ below 40, then 35½", "buy", "odd-character"),
+        ("Buy XYZ below 40, then ½", "buy", "odd-character"),
         ("Buy XYZ below 40, then 2000", "buy", "other-number"),
         # a question, however it is written
         ("Buy XYZ at 40?", "buy", "question"),
@@ -610,3 +610,135 @@ def test_only_a_claude_model_is_asked(monkeypatch, model):
     monkeypatch.setattr(model_call, "call_model", lambda *a, **k: pytest.fail("called"))
     with pytest.raises(ValueError, match="must name a Claude model"):
         ask_model("prompt", model)
+
+
+# --- Only plain letters and digits, and no code ---
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "n\u1d0ft",  # a small capital o
+        "\u0131f",  # a dotless i
+        "n\u00f3t",  # an accent
+        "\uff14",  # a full-width digit
+        "fine\x01",  # an ASCII control character
+    ],
+)
+def test_a_character_outside_plain_ascii_refuses_in_a_sentence_and_a_heading(hidden):
+    after = read(f"Buy XYZ at 40, {hidden} so")
+    assert (after.reading, after.reason) == (None, "odd-character")
+    above = written(f"## Levels {hidden} here\n\nBuy XYZ below 40.", "Buy XYZ below 40.")
+    assert (above.reading, above.reason) == (None, "odd-character")
+
+
+def test_curly_quote_marks_and_dashes_stay_fine():
+    statement = written(
+        "## The \u201clevels\u201d \u2013 XYZ\u2019s \u2014 now\n\nBuy XYZ below 40.",
+        "Buy XYZ below 40.",
+    )
+    assert (statement.reason, statement.reading.price) == (None, Decimal(40))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "`Buy XYZ below 40.`",
+        "We `buy` XYZ below 40.",
+        "## The `levels`\n\n- Buy XYZ below 40.",
+        "We ran `this. Buy XYZ below 40. Then that` today.",
+    ],
+)
+def test_code_is_never_a_passage(text):
+    quote = "XYZ below 40." if "`buy`" in text else "Buy XYZ below 40."
+    statement = written(text, quote)
+    assert (statement.reading, statement.reason) == (None, "odd-character")
+
+
+def test_a_quote_copied_without_its_backticks_is_not_found():
+    statement = written("We buy `XYZ` below 40.", "We buy XYZ below 40.")
+    assert statement.reason == "quote-not-found"
+
+
+@pytest.mark.parametrize(
+    ("spoken", "reason"),
+    [
+        ("We buy XYZ below 40.\n\n`Fine`.", "transcript-window-refused"),
+        (
+            "We ran `code. Fine. Good. Nice. We buy XYZ below 40. Fine. Good. Nice` today.",
+            "transcript-no-shape",
+        ),
+    ],
+)
+def test_code_in_a_transcript_does_not_confirm(spoken, reason):
+    assert read("Buy XYZ below 40", transcript=spoken).reason == reason
+
+
+# --- A date before a shape, two currencies, titles ---
+
+
+@pytest.mark.parametrize("month", ["May", "March", "Sept."])
+def test_a_bare_month_is_no_date(month):
+    statement = read(f"{month} buy XYZ at $40.")
+    assert (statement.reading, statement.reason) == (None, "no-shape")
+
+
+@pytest.mark.parametrize(
+    "date_text", ["May 5:", "5 May,", "May 2026", "March 5", "March 2026:", "5th of March"]
+)
+def test_a_month_with_a_day_or_a_year_is_a_date(date_text):
+    statement = read(f"{date_text} buy XYZ at $40.")
+    assert (statement.reason, statement.reading.price) == (None, Decimal(40))
+
+
+def spoken_shape(text: str):
+    return shapes.read_shape(text, shapes.tokenise(text, ALIASES), transcript=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We buy XYZ at $40 euros.",
+        "We add XYZ between $40 and $44 euros.",
+        "We add XYZ between 40 dollars and 44 euros.",
+    ],
+)
+def test_two_currencies_in_one_shape_refuse(text):
+    assert spoken_shape(text) == (None, "bad-price")
+
+
+def test_a_sign_and_a_word_that_agree_are_one_currency():
+    shape, reason = spoken_shape("We buy XYZ at $40 dollars.")
+    assert (reason, shape.currency, shape.level) == (None, "dollar", Decimal(40))
+
+
+@pytest.mark.parametrize("title", "Gov Sen Rep Gen Pres Lt Col Capt Sgt Hon Rev No".split())
+def test_a_title_does_not_end_the_sentence(title):
+    statement = written(f"Buy XYZ below 40, {title}. Not so.", "Buy XYZ below 40,")
+    assert (statement.reading, statement.reason) == (None, "refused-word")
+
+
+# --- The digest ---
+
+
+def test_a_rule_of_a_type_the_digest_does_not_cover_is_an_error(monkeypatch):
+    monkeypatch.setattr(rules, "EXTRA_WORDS", frozenset({"x"}), raising=False)
+    with pytest.raises(TypeError, match="EXTRA_WORDS"):
+        rules.rules_digest()
+
+
+def test_the_answer_keys_are_in_the_digest(monkeypatch):
+    before = rules.rules_digest()
+    monkeypatch.setattr(rules, "ANSWER_KEYS", rules.ANSWER_KEYS[:-1])
+    assert rules.rules_digest() != before
+
+
+def test_bullets_nested_past_the_limit_are_refused_before_any_call():
+    def nested(depth: int) -> str:
+        return "\n".join(f"{' ' * level}- Words" for level in range(depth))
+
+    limit = rules.MAX_BULLET_DEPTH
+    for depth, outcome in ((limit, READ), (limit + 1, NOT_READ)):
+        item = SourceItem(MV_ANALYST, "i", DAY, nested(depth), transcript="Words.")
+        result = read_item(item, ALIASES, lambda *_: '{"passages": []}', MODEL)
+        assert result.outcome == outcome

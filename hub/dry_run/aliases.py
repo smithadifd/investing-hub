@@ -7,7 +7,9 @@ A YAML file in the instance directory, never in the repository::
         symbol: XYZ
         carries_over: true
 
-Any other key, a missing one, a value of another type or a name listed twice refuses the file.
+Any other key, a missing one, a value of another type, a name listed twice or a key written twice
+in one mapping refuses the file. An error's text is fixed and holds no path and nothing from the
+file.
 """
 
 from __future__ import annotations
@@ -36,6 +38,16 @@ class Alias:
     name: str
     symbol: str
     carries_over: bool
+
+
+class _Loader(yaml.SafeLoader):
+    """The safe loader, refusing a mapping that writes one key twice instead of keeping the last."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = [(key.tag, key.value) for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
+        if len(keys) != len(set(keys)):
+            raise AliasError("a key is written twice in one mapping of the alias table")
+        return super().construct_mapping(node, deep=deep)
 
 
 def fixed_names() -> frozenset[str]:
@@ -85,9 +97,11 @@ def parse_aliases(document: object) -> tuple[Alias, ...]:
 def load_aliases(path: Path) -> tuple[Alias, ...]:
     """Read the table at ``path``; raises ``AliasError`` when it is missing or malformed."""
     try:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        document = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)
+    except AliasError:
+        raise
     except OSError as exc:
-        raise AliasError(f"alias table not readable: {path}") from exc
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise AliasError(f"alias table is not valid YAML in UTF-8: {path}") from exc
+        raise AliasError("alias table not readable") from exc
+    except Exception as exc:  # the loader also raises plain errors that quote the file
+        raise AliasError("alias table is not valid YAML in UTF-8") from exc
     return parse_aliases(document)

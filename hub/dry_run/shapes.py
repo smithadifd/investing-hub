@@ -285,11 +285,15 @@ def _join_spelled(text: str, tokens: list[Token]) -> list[Token]:
 
 
 def odd_character(text: str) -> bool:
-    """A control, invisible or combining character, or a letter that is not Latin."""
+    """A backtick, an ASCII control, or a letter, number, mark or unseen character outside ASCII.
+
+    Code is never a passage, and a look-alike or accented letter could hide a refused word.
+    """
     for ch in text:
-        if unicodedata.category(ch)[0] in "CM":
+        category = unicodedata.category(ch)
+        if ch == "`" or category == "Cc":
             return True
-        if ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN "):
+        if not ch.isascii() and category[0] in "LNMC":
             return True
     return False
 
@@ -414,7 +418,8 @@ class _Sentence:
 
     def _skip_leads(self, text: str) -> None:
         date = _date_pattern().match(text)
-        if date is not None:
+        # A month on its own is no date: "May buy" says something else.
+        if date is not None and any(ch.isdigit() for ch in date.group()):
             while (token := self.token()) is not None and token.end <= date.end():
                 self.at += 1
             if self.mark() in (",", ":"):
@@ -471,6 +476,8 @@ class _Sentence:
             raise _No("bad-price")
         if _bare_year(token) and currency is None:
             raise _No("maybe-a-year")
+        if token.money and currency not in (None, "dollar", "dollars"):
+            raise _No("bad-price")
         currency = "dollar" if token.money else (currency or "").removesuffix("s") or None
         if self.currency is not None and currency is not None and self.currency != currency:
             raise _No("bad-price")

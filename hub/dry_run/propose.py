@@ -12,14 +12,21 @@ from hub.dry_run import rules
 
 PROPOSE_TIMEOUT_S = 300.0
 MODEL_PREFIX = "claude-"
-_KEYS = {"quote", "symbol", "kind", "side"}
 
 # From a prompt and a model id to the model's answer; raises ``NotRead``.
 AskFn = Callable[[str, str], str]
 
 
+class Refused(ValueError):
+    """The count does not start. The text is fixed, so it may be printed."""
+
+
 class NotRead(Exception):
-    """An item could not be read: a reason from the closed list, and a detail for a person."""
+    """An item could not be read: a reason from the closed list, and a detail for a person.
+
+    The detail is fixed text plus at most a number: never the text of an exception, of stderr or
+    of an answer, never a path and never a piece of a source.
+    """
 
     def __init__(self, reason: str, detail: str = "") -> None:
         if reason not in rules.NOT_READ_REASONS:
@@ -38,9 +45,9 @@ class Proposal:
 
 
 def check_model(model: str) -> str:
-    """Return ``model`` when it names a Claude model; raises ``ValueError`` otherwise."""
+    """Return ``model`` when it names a Claude model; raises ``Refused`` otherwise."""
     if not model.startswith(MODEL_PREFIX) or model == MODEL_PREFIX or model.split() != [model]:
-        raise ValueError(f"--model must name a Claude model ({MODEL_PREFIX}...), got {model!r}")
+        raise Refused(f"--model must name a Claude model ({MODEL_PREFIX}...)")
     return model
 
 
@@ -52,16 +59,11 @@ def ask_model(prompt: str, model: str) -> str:
     except subprocess.TimeoutExpired as exc:
         raise NotRead("model-timeout", f"no answer after {PROPOSE_TIMEOUT_S:.0f}s") from exc
     except FileNotFoundError as exc:
-        raise NotRead("model-not-found", str(exc)) from exc
+        raise NotRead("model-not-found", "the model command was not found") from exc
     except OSError as exc:
-        raise NotRead("model-cannot-start", str(exc)) from exc
+        raise NotRead("model-cannot-start", "the model command could not be started") from exc
     if proc.returncode != 0:
-        lines = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
-        raise NotRead(
-            "model-exit",
-            f"exit {proc.returncode}: {lines[0] if lines else 'no message'}"
-            f"{model_call.refusal_hint(proc.stderr)}",
-        )
+        raise NotRead("model-exit", f"exit {proc.returncode}{model_call.refusal_hint(proc.stderr)}")
     try:
         answer = proc.stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -110,7 +112,7 @@ def parse_answer(answer: str) -> tuple[list[Proposal], int]:
 
 
 def _proposal(entry: object) -> Proposal | None:
-    if not isinstance(entry, dict) or set(entry) != _KEYS:
+    if not isinstance(entry, dict) or set(entry) != set(rules.ANSWER_KEYS):
         return None
     if not all(isinstance(value, str) and value.strip() for value in entry.values()):
         return None

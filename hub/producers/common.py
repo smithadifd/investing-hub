@@ -171,8 +171,21 @@ ROW_ENDED = "ended"
 ROW_UNCLEAR = "unclear"
 
 
+# Why a whole source could not be read. Fixed text: it names no path and no file.
+SOURCE_PROBLEMS = {
+    "ledger-unreadable": "the calls ledger is not readable",
+    "ledger-columns": "the calls ledger has other columns",
+    "ledger-no-table": "the calls ledger has no calls table",
+    "no-analyses": "no analysis folder",
+}
+
+
 class SourceUnreadable(ValueError):
     """A whole source could not be read, so nothing can be said about any of its items."""
+
+    def __init__(self, source: str, problem: str) -> None:
+        super().__init__(f"{source}: {SOURCE_PROBLEMS[problem]}")
+        self.problem = problem
 
 
 @dataclass(frozen=True)

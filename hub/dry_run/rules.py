@@ -435,8 +435,26 @@ NO_SENTENCE_END = (
     "sr",
     "st",
     "vs",
+    "gov",
+    "sen",
+    "rep",
+    "gen",
+    "pres",
+    "lt",
+    "col",
+    "capt",
+    "sgt",
+    "hon",
+    "rev",
+    "no",
     *(m.lower() for m in MONTHS if len(m) <= 4 and m not in ("June", "July", "May")),
 )
+
+# Bullets nested deeper than this make the whole item unreadable.
+MAX_BULLET_DEPTH = 32
+
+# The keys of one entry in the model's answer.
+ANSWER_KEYS = ("quote", "symbol", "kind", "side")
 
 # Sentences before and after the number's own sentence in a transcript window.
 WINDOW_SENTENCES = 2
@@ -505,12 +523,15 @@ Use no other key and no other value. With no such passage answer {{"passages": [
 
 
 def rules() -> dict:
-    """Every reading rule as plain data: this module's lists, the prompt and the version."""
-    return {
-        name: value
-        for name, value in sorted(globals().items())
-        if name.isupper() and isinstance(value, (str, int, tuple, dict))
-    }
+    """Every reading rule as plain data: this module's lists, the prompt and the version.
+
+    A constant of a type the digest does not cover raises instead of being left out.
+    """
+    out = {name: value for name, value in sorted(globals().items()) if name.isupper()}
+    for name, value in out.items():
+        if not isinstance(value, (str, int, tuple, dict)):
+            raise TypeError(f"the digest does not cover the type of {name}")
+    return out
 
 
 def rules_digest() -> str:

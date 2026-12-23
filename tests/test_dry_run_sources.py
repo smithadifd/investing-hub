@@ -433,7 +433,8 @@ def test_the_command_goes_through_the_one_model_call(sources, monkeypatch, capsy
     assert main(argv) == 1
     captured = capsys.readouterr()
     assert "INCOMPLETE" in captured.out
-    assert "model-exit (exit 1: synthetic failure)" in captured.err
+    assert "model-exit (exit 1)" in captured.err
+    assert "synthetic failure" not in captured.err
 
 
 def test_the_command_refuses_another_model_and_a_bad_date(capsys):
@@ -454,3 +455,167 @@ def test_the_dry_run_has_no_way_to_the_app_or_the_store():
                 names = [node.module or "", *(alias.name for alias in node.names)]
             parts = {part for name in names for part in name.split(".")}
             assert not parts & banned, path.name
+
+
+# --- Nothing but numbers and fixed reasons is printed ---
+
+SECRETS = ("sk-invented-key-123", "someone@example.invalid", "/home/invented-person")
+SECRET_TEXT = " ".join(SECRETS)
+
+
+def count_argv(sources, *extra: str) -> list[str]:
+    argv = ["dry-run", "count", "--model", MODEL, "--date", "2026-03-01", "--periods", "1"]
+    argv += ["--week-ahead-root", str(sources["week_ahead_root"])]
+    argv += ["--mv-analyst-root", str(sources["mv_analyst_root"])]
+    return [*argv, *extra]
+
+
+def run_and_check(argv: list[str], capsys, *hidden: str) -> str:
+    """Exit 1 with INCOMPLETE and none of the secrets anywhere; returns stderr."""
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    everything = captured.out + captured.err
+    assert "INCOMPLETE" in everything
+    for secret in (*SECRETS, "invented-person", *hidden):
+        assert secret not in everything
+    return captured.err
+
+
+@pytest.mark.parametrize(
+    ("result", "line"),
+    [
+        (subprocess.CompletedProcess([], 2, b"", SECRET_TEXT.encode()), "model-exit (exit 2)"),
+        (
+            FileNotFoundError(f"command not found: {SECRET_TEXT!r}"),
+            "model-not-found (the model command was not found)",
+        ),
+        (
+            PermissionError(13, "denied", SECRET_TEXT),
+            "model-cannot-start (the model command could not be started)",
+        ),
+        (
+            subprocess.CompletedProcess([], 0, SECRET_TEXT.encode(), b""),
+            "model-bad-answer (not one JSON object)",
+        ),
+        (RuntimeError(SECRET_TEXT), "source-unreadable (the item stopped on an unexpected error)"),
+    ],
+)
+def test_a_failing_model_command_leaks_nothing(sources, monkeypatch, capsys, result, line):
+    def call(*_args, **_kwargs):
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(model_call, "call_model", call)
+    assert line in run_and_check(count_argv(sources), capsys)
+
+
+def test_an_unreadable_source_leaks_nothing(sources, monkeypatch, capsys, tmp_path):
+    def call(prompt, model, *, timeout):
+        return subprocess.CompletedProcess([], 0, b'{"passages": []}', b"")
+
+    monkeypatch.setattr(model_call, "call_model", call)
+    hidden = tmp_path / "invented-person"
+    (hidden / "ledger" / "calls.md").mkdir(parents=True)
+    sources = {"week_ahead_root": hidden, "mv_analyst_root": hidden}
+    err = run_and_check(count_argv(sources), capsys, "calls.md")
+    assert "not read: week-ahead: the calls ledger is not readable" in err
+    assert "not read: mv-analyst: no analysis folder" in err
+
+
+@pytest.mark.parametrize(
+    ("table", "reason"),
+    [
+        (None, "alias table not readable"),
+        (f"aliases: ['{SECRET_TEXT}", "alias table is not valid YAML in UTF-8"),
+        ("aliases: 2026-13-45", "alias table is not valid YAML in UTF-8"),
+        (f"aliases:\n  - name: '{SECRET_TEXT}'\n", "alias 1 must have exactly"),
+    ],
+)
+def test_a_broken_alias_file_leaks_nothing(sources, capsys, tmp_path, table, reason):
+    path = tmp_path / "invented-person-aliases.yaml"
+    if table is not None:
+        path.write_text(table, encoding="utf-8")
+    err = run_and_check(count_argv(sources, "--aliases", str(path)), capsys, "13-45", "month")
+    assert reason in err
+
+
+@pytest.mark.parametrize(
+    ("raised", "line"),
+    [
+        (RuntimeError(SECRET_TEXT), "stopped on an unexpected error"),
+        (ValueError(SECRET_TEXT), "stopped on an unexpected error"),
+        (KeyboardInterrupt(), "interrupted"),
+    ],
+)
+def test_the_last_handler_leaks_nothing(sources, monkeypatch, capsys, raised, line):
+    def fail(**_kwargs):
+        raise raised
+
+    monkeypatch.setattr(count, "run_count", fail)
+    assert line in run_and_check(count_argv(sources), capsys)
+
+
+def test_a_source_that_fails_in_another_way_leaks_nothing(sources, monkeypatch, capsys):
+    def call(prompt, model, *, timeout):
+        return subprocess.CompletedProcess([], 0, b'{"passages": []}', b"")
+
+    def fail(root):
+        raise RuntimeError(SECRET_TEXT)
+
+    monkeypatch.setattr(model_call, "call_model", call)
+    monkeypatch.setattr(count, "read_episodes", fail)
+    err = run_and_check(count_argv(sources), capsys)
+    assert "not read: mv-analyst: the source stopped on an unexpected error" in err
+
+
+def test_a_refused_argument_is_not_echoed(capsys):
+    assert main(["dry-run", "count", "--model", SECRET_TEXT]) == 1
+    assert main(["dry-run", "count", "--model", MODEL, "--date", SECRET_TEXT]) == 1
+    captured = capsys.readouterr()
+    for secret in SECRETS:
+        assert secret not in captured.out + captured.err
+
+
+# --- One bad item, one twice-written key ---
+
+
+def test_deeply_nested_bullets_cost_their_own_item_only(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    nested = "\n".join(f"{' ' * level}- Words" for level in range(5000))
+    root = episode(tmp_path / "mv", nested, spoken="Words.")
+    episode(root, "Buy XYZ below 40.", number=902, spoken="We buy XYZ below 40.")
+    asked = []
+
+    def ask(prompt, model):
+        asked.append(model)
+        return answer(proposal("Buy XYZ below 40."))
+
+    report = count.run_count(
+        on=ON,
+        periods=1,
+        model=MODEL,
+        ask=ask,
+        mv_analyst_root=root,
+        week_ahead_root=ledger(tmp_path),
+    )
+    found = tally(report, "mv-analyst", date(2026, 2, 2))
+    assert found.outcomes == {"read": 1, "not-read: source-unreadable": 1}
+    assert (found.matched, len(asked)) == (1, 1)
+    assert report.problems == (
+        "mv-analyst: 1 item(s) not read: source-unreadable (bullets nested too deep)",
+    )
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "aliases:\n  - name: One\n    name: Two\n    symbol: XYZ\n    carries_over: true\n",
+        "aliases: []\naliases: []\n",
+    ],
+)
+def test_a_key_written_twice_in_the_alias_table_is_refused(tmp_path, table):
+    path = tmp_path / "aliases.yaml"
+    path.write_text(table, encoding="utf-8")
+    with pytest.raises(AliasError, match="written twice"):
+        load_aliases(path)

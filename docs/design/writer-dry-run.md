@@ -32,7 +32,7 @@ count over past source items shows that the bar in section 10 can be reached.
 
 | Source | Read | Not read |
 |---|---|---|
-| weekly analysis | `ledger/calls.md` in the week-ahead folder: the Call cell of each row, whole | the Resolution cell, `beats.md` |
+| weekly analysis | `ledger/calls.md` in the week-ahead folder: the Call cell of each row, whole | the other cells and the headings as part of the passage, `beats.md` |
 | MacroVoices | the per-episode analysis files in the mv-analyst folder, each with that episode's transcript | the index files, `transcripts/latest.md` |
 
 - A run reads every item dated in the last 14 days (default), so a day without a run loses no item.
@@ -42,6 +42,8 @@ count over past source items shows that the bar in section 10 can be reached.
   not passed. It is **ended** when its status is one of the four settled words, or that date has
   passed. Any other row is **unclear** and gives `cannot-tell`, whatever its date says. Only open rows
   are current statements; ended ones serve section 6 and the count.
+- For the weekly ledger the passage is the Call cell alone: the ledger's own title and column header
+  hold a refused word ("calls"), so with them every row would be refused.
 - In a ledger cell `\|` is a pipe inside the cell. A row with a bare extra pipe has shifted columns
   and is unclear.
 - An episode with no transcript of its own gives only `cannot-tell`.
@@ -68,7 +70,11 @@ closed list, is dropped and counted.
 sentence, bullet or table cell, plus what governs it: every heading above it, the line that introduces
 its list, the bullets it hangs under and those under it, and a cell's column and row heading. A
 line in bold alone counts as a heading. Nothing inside a block quote, a code block, a comment or
-struck-out text can be a passage. A quote found in several places must give one reading in all of them.
+struck-out text can be a passage. Code in backticks is never a passage either: the backticks stay, and
+a backtick anywhere in the passage refuses it, so a quote copied without them is not found. A paragraph
+that holds one is taken whole, because a code span can run over several sentences. A quote found in
+several places must give one reading in all of them. Bullets nested more than 32 deep make the whole
+item unreadable.
 
 **The passage must match one accepted shape.** Code reads instrument, side and number itself, and the
 model's fields must agree.
@@ -85,7 +91,8 @@ model's fields must agree.
 - **The direction word must fit the side.** "Buy XYZ above 50" (a breakout) and "sell XYZ under 38" (a
   stop) match no shape: they mean the opposite alert.
 - **The shape starts its sentence, bullet or cell.** Only a list number, a date, an article or "we" may
-  stand before it. So "it is too late to buy ..." does not match.
+  stand before it. So "it is too late to buy ..." does not match. A date here needs a day, or a year
+  with its month: "May buy XYZ at 40" is no date followed by a buy.
 - **Buy side:** buy, add, accumulate, support, entry. **Sell side:** sell, trim, target, resistance.
 - Nothing but articles and the word "price" or "level" may stand between the parts of a shape.
 - **After the price** may come "a share" or "area", then "or better", or "or lower" on the buy side and
@@ -96,8 +103,8 @@ model's fields must agree.
   the opposite alert.
 - Functions, closed list: N-day low, N-day high, N-day average, worked out later from daily closes.
 - A bare number from 1900 to 2099 where a price should stand may be a year and is refused. So is a
-  price with a unit or a run-on ("40k", "40 million", "40,5"), and a range whose first number is not
-  the lower one.
+  price with a unit or a run-on ("40k", "40 million", "40,5"), a range whose first number is not the
+  lower one, and two different currencies in one shape ("$40 euros").
 
 **Nothing else may be in the passage, headings included:**
 
@@ -109,13 +116,20 @@ model's fields must agree.
    percentages are allowed.
 3. No question mark, and no word from a closed list of negations, conditions, past tenses, reported
    speech and option terms ("not", "unless", "if", "was", "said", "strike" and so on).
-4. No invisible character and no letter from another alphabet, which could hide one of the above.
+4. Plain letters and digits only: no letter, digit, combining or invisible character outside ASCII,
+   no ASCII control character and no backtick. A look-alike or an accent could hide one of the above,
+   so an accented name is refused too. Curly quote marks and dashes are fine.
 
 Anything that fails is `cannot-tell`, with the reason and the passage. **This is strict on purpose.** It
 will turn away good sentences ("add if it drops to 40"). Section 9 measures how many.
 
+After a comma or semicolon the rest of the sentence is checked against the closed lists only and is
+not read for a shape ("Buy XYZ at 40, should hold" is read). The count shows whether the lists need
+more words.
+
 **Podcasts: the transcript is the source.** The analysis is written by a model, so its passage only
-says where to look. Code finds the sentences in that episode's transcript that hold the same number,
+says where to look. A speaker's name is dropped before reading only when it is two to four capitalised
+words and opens at least two paragraphs; any other label stays, and its sentence matches no shape. Code finds the sentences in that episode's transcript that hold the same number,
 spelled-out forms included, and takes each with the two sentences before and after it. In at least one
 such window all of these must hold:
 
@@ -227,6 +241,9 @@ sample at the end, and that verdict replaces the reader's.
 - Failing the bar means live writes are not built on this reader.
 
 ## 11. When something fails
+
+The count's output holds numbers and fixed reasons only, also when something fails: never the text of
+an error, of the model command or of an answer, never a path and never a piece of a source.
 
 | Failure | Result |
 |---|---|

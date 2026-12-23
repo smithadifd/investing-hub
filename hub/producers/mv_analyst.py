@@ -357,7 +357,7 @@ def read_episodes(root: Path | str | None = None) -> list[SourceItem]:
     base = Path(root) if root is not None else DEFAULT_MV_ANALYST_ROOT
     folder = base / "analysis"
     if not folder.is_dir():
-        raise SourceUnreadable(f"{MV_ANALYST}: no analysis folder")
+        raise SourceUnreadable(MV_ANALYST, "no-analyses")
     return [_episode(path, base / "transcripts") for path in sorted(folder.glob("*-analysis.md"))]
 
 

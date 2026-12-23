@@ -31,6 +31,8 @@ from hub import (
     wake,
 )
 from hub.dry_run import count as dry_run_count
+from hub.dry_run.aliases import AliasError
+from hub.dry_run.propose import Refused
 from hub.producers.common import truncate
 
 
@@ -1599,7 +1601,8 @@ def cmd_dry_run_count(args: argparse.Namespace) -> int:
     """Count how often past source items state a level code can read. Prints numbers only.
 
     One model call per dated item. No prices, no pack, no store, no file. Exit 1 when a source or
-    an item was not read, because the count is then incomplete.
+    an item was not read, because the count is then incomplete. A failure prints fixed text only:
+    an error's own text could hold a key, an address, a path or a piece of a source.
     """
     name = "dry-run count"
     if args.date is None:
@@ -1608,7 +1611,7 @@ def cmd_dry_run_count(args: argparse.Namespace) -> int:
         try:
             on = sweep.parse_date(args.date)
         except ValueError:
-            return _fail(name, f"invalid --date {args.date!r} (expected YYYY-MM-DD)")
+            return _fail(name, "invalid --date (expected YYYY-MM-DD)")
     try:
         report = dry_run_count.run_count(
             on=on,
@@ -1618,9 +1621,15 @@ def cmd_dry_run_count(args: argparse.Namespace) -> int:
             week_ahead_root=args.week_ahead_root,
             mv_analyst_root=args.mv_analyst_root,
         )
-    except ValueError as exc:
+        print(dry_run_count.render(report), end="")
+    except AliasError as exc:
+        return _fail(name, f"INCOMPLETE: nothing was counted: {exc}")
+    except Refused as exc:
         return _fail(name, exc)
-    print(dry_run_count.render(report), end="")
+    except KeyboardInterrupt:
+        return _fail(name, "INCOMPLETE: the count was interrupted")
+    except Exception:
+        return _fail(name, "INCOMPLETE: the count stopped on an unexpected error")
     for problem in report.problems:
         print(f"hub {name}: {problem}", file=sys.stderr)
     return 1 if report.problems else 0

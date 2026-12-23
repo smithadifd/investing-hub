@@ -160,7 +160,7 @@ def read_call_rows(root: Path | str | None, on: date) -> list[SourceItem]:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as exc:
-        raise SourceUnreadable(f"{WEEK_AHEAD}: ledger/calls.md not readable") from exc
+        raise SourceUnreadable(WEEK_AHEAD, "ledger-unreadable") from exc
     out: list[SourceItem] = []
     in_table = found = False
     for raw in lines:
@@ -170,14 +170,14 @@ def read_call_rows(root: Path | str | None, on: date) -> list[SourceItem]:
             if len(names) != len(_COLUMNS) or not all(
                 name.startswith(column) for name, column in zip(names, _COLUMNS, strict=True)
             ):
-                raise SourceUnreadable(f"{WEEK_AHEAD}: ledger/calls.md has other columns")
+                raise SourceUnreadable(WEEK_AHEAD, "ledger-columns")
             in_table = found = True
         elif not line.startswith("|"):
             in_table = False
         elif in_table and not _HEADER_SEPARATOR.match(line):
             out.append(_call_row(_row_cells(line), on))
     if not found:
-        raise SourceUnreadable(f"{WEEK_AHEAD}: ledger/calls.md has no calls table")
+        raise SourceUnreadable(WEEK_AHEAD, "ledger-no-table")
     return out
 
 

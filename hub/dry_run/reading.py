@@ -286,6 +286,8 @@ def read_item(item: SourceItem, aliases: Sequence[Alias], ask: AskFn, model: str
     podcast = item.source == MV_ANALYST
     if podcast and item.transcript is None:
         return ItemReading(item, CANNOT_TELL, "no-transcript")
+    if podcast and passages.too_deep(item.text):
+        return ItemReading(item, NOT_READ, "source-unreadable", detail="bullets nested too deep")
     try:
         proposals, dropped = parse_answer(ask(build_prompt(item.text), model))
     except NotRead as exc:

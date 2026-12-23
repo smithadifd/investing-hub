@@ -22,7 +22,6 @@ _EMPHASIS = (
     re.compile(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)"),
     re.compile(r"\*(?=\S)([^*]+?)(?<=\S)\*"),
     re.compile(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)"),
-    re.compile(r"`([^`]+)`"),
 )
 _LIST_NUMBER = re.compile(r"\(?[0-9]{1,3}[.)]\s+")
 _BULLET = re.compile(r"(?:[-*+]|[0-9]{1,3}[.)])\s+")
@@ -38,7 +37,10 @@ _SPEAKER = re.compile(r"([A-Z][\w.'-]*(?: [A-Z][\w.'-]*){1,3}): +")
 
 
 def clean(text: str) -> str:
-    """One line of plain text: straight quote marks, no paired emphasis, no struck-out words."""
+    """One line of plain text: straight quote marks, no paired emphasis, no struck-out words.
+
+    Backticks stay, so that code is refused and never read as ordinary text.
+    """
     text = unicodedata.normalize("NFC", text).translate(_QUOTE_MARKS)
     text = _STRUCK.sub(" ~ ", text)
     text = _LINK.sub(r"\1", text)
@@ -107,6 +109,7 @@ class _Block:
     parent: _Block | None = None
     children: list[_Block] = field(default_factory=list)
     labels: tuple[str, ...] = ()
+    depth: int = 0  # how deep a bullet is nested, 1 for an outermost one
 
     @property
     def raw(self) -> str:
@@ -181,6 +184,7 @@ def _blocks(text: str) -> list[_Block]:
             if items:
                 items[-1].children.append(block)
             items.append(block)
+            block.depth = len(items)
             out.append(block)
             paragraph = None
             continue
@@ -202,6 +206,11 @@ def _below(block: _Block) -> list[str]:
     for child in block.children:
         out += [child.text, *_below(child)]
     return out
+
+
+def too_deep(text: str) -> bool:
+    """Whether bullets are nested deeper than the rules allow. Walks without recursion."""
+    return any(block.depth > rules.MAX_BULLET_DEPTH for block in _blocks(text))
 
 
 def markdown_units(text: str) -> list[Unit]:
@@ -228,7 +237,9 @@ def markdown_units(text: str) -> list[Unit]:
             if intro is not None and intro.endswith(":"):
                 above.append(intro)
             intro = block.text
-            units.append(Unit(tuple(split_sentences(block.text)), tuple(above), whole=False))
+            # A code span may run over several sentences: then all of them are the passage.
+            code = "`" in block.text
+            units.append(Unit(tuple(split_sentences(block.text)), tuple(above), whole=code))
             continue
         if intro is not None:
             above.append(intro)
@@ -297,5 +308,6 @@ def transcript_sentences(text: str) -> list[str]:
     for paragraph, label in zip(paragraphs, labels, strict=True):
         if label is not None and labels.count(label) > 1:
             paragraph = paragraph[len(label) + 1 :].strip()
-        out += split_sentences(paragraph)
+        # A paragraph with code in it stays whole, so no sentence inside a code span stands alone.
+        out += [paragraph] if "`" in paragraph else split_sentences(paragraph)
     return out
