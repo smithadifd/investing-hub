@@ -993,6 +993,48 @@ def test_a_failing_landing_exits_1_once_on_each_date_and_then_works(world):
     assert world.words()["2026-03-02"] == "late"
 
 
+def test_a_wake_that_fails_after_midnight_alerts_for_the_new_date_and_only_once(world):
+    world.begin()
+    world.mark(WA, "2026-03-02", "2026-03-05 23:20")
+
+    def fail():
+        raise RuntimeError("synthetic")
+
+    def fail_after_midnight():
+        world.clock.set("2026-03-06 00:05")
+        fail()
+
+    assert world.wake("2026-03-05 23:55", before_sweep=fail_after_midnight).exit_code == 1
+    assert world.landings()[0]["alerted_on"] == "2026-03-06"
+    assert world.wake("2026-03-06 00:30", before_sweep=fail).exit_code == 0
+    assert world.landings()[0]["attempts"] == 2
+    assert world.wake("2026-03-07 00:30", before_sweep=fail).exit_code == 1
+
+
+def test_a_daily_run_that_fails_after_midnight_keeps_its_date_and_alerts_for_the_new_one(world):
+    world.wake("2026-03-05 08:00")
+
+    def fail_after_midnight():
+        world.clock.set("2026-03-06 00:05")
+        raise RuntimeError("synthetic")
+
+    assert world.wake("2026-03-05 23:55", before_sweep=fail_after_midnight).exit_code == 1
+    daily = world.daily("2026-03-05")
+    assert (daily["status"], daily["alerted_on"]) == ("failed", "2026-03-06")
+    assert world.daily("2026-03-06") is None
+
+
+def test_a_folder_found_missing_after_midnight_alerts_once_on_the_new_date(world):
+    world.begin()
+    world.folder(MV).rmdir()
+    # The wake starts in the last second of the day; the folder is found missing in the next one.
+    assert world.wake("2026-03-05 23:59:59").exit_code == 1
+    assert world.folders() == [(MV, "2026-03-06", "failed")]
+    row = world.rows("SELECT alerted_on FROM wake_steps WHERE kind = 'folder'")[0]
+    assert row["alerted_on"] == "2026-03-06"
+    assert world.wake("2026-03-06 00:30").exit_code == 0
+
+
 # --- the daily run ------------------------------------------------------------------------------
 
 

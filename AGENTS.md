@@ -243,8 +243,8 @@ source was read completely (every file present, the producer's status `ok` or `e
 changed while reading; a daily run needs that of both sources. Anything else is a failed attempt,
 stays due and is tried again at a later wake. One sweep serves everything due, recorded oldest
 landing first, each with its own time and shown as `same day`, `next day` (within 3 hours) or `late`.
-Exit 1 comes at the first failure of each landing, daily run or marker folder on a local date, and
-0 for its repeats that day, for waiting, and for a wake that finds the lock held. The findings a
+Exit 1 comes at the first failure of each landing, daily run or marker folder on a local date (the
+date of the failure itself, not of the start of the wake), and 0 for its repeats that day, for waiting, and for a wake that finds the lock held. The findings a
 sweep made from a half-written file stay in the store, so a later step that acts on findings must
 say how it deals with that. State (migration 0015): `source_landings` (one row per landing),
 `wake_steps` (one row per landing, daily run or unreadable marker folder, with its status) and

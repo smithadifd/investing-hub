@@ -433,15 +433,18 @@ def _set_done(conn: sqlite3.Connection, step_id: int, at: str, sweep_name: str |
 
 
 def _set_failed(
-    conn: sqlite3.Connection, row: sqlite3.Row, reason: str, sweep_name: str | None, today: _date
+    conn: sqlite3.Connection, row: sqlite3.Row, reason: str, sweep_name: str | None, on: _date
 ) -> bool:
-    """Record a failed attempt; True when it is the row's first failure on ``today``."""
+    """Record a failed attempt; True when it is the row's first failure on the local date ``on``.
+
+    ``on`` is the date of the failure itself: a wake can start before midnight and fail after it.
+    """
     conn.execute(
         "UPDATE wake_steps SET status = 'failed', reason = ?, sweep_name = ?, alerted_on = ?,"
         " done_at = NULL WHERE id = ?",
-        (reason, sweep_name, today.isoformat(), row["id"]),
+        (reason, sweep_name, on.isoformat(), row["id"]),
     )
-    return row["alerted_on"] != today.isoformat()
+    return row["alerted_on"] != on.isoformat()
 
 
 def _insert_landing(
@@ -557,7 +560,7 @@ def _intake(
                 _set_status(conn, row["id"], "lapsed")
         for name, found in scans.items():
             if found.problem is not None:
-                alert |= _folder_failed(conn, name, found.problem, today, now, zone)
+                alert |= _folder_failed(conn, name, found.problem, now, zone)
                 problems.append(f"{name}: {found.problem}")
             else:
                 for row in open_steps(conn, FOLDER):
@@ -603,16 +606,16 @@ def _folder_failed(
     conn: sqlite3.Connection,
     source: str,
     reason: str,
-    today: _date,
     now: datetime,
     zone: tzinfo | None,
 ) -> bool:
-    """Record a marker folder that cannot be read, one row per source and date.
+    """Record a marker folder that cannot be read, one row per source and local date of ``now``.
 
     True when it is the row's first failure. A folder that came back and is gone again on the
     same date uses the same row, so it is shown again and gives no second alert.
     """
-    key = (STEP, FOLDER, source, today.isoformat())
+    on = local_date(now, zone)
+    key = (STEP, FOLDER, source, on.isoformat())
     conn.execute(
         "INSERT INTO wake_steps (step, kind, source, local_date, status, reason)"
         " VALUES (?, ?, ?, ?, 'failed', ?) ON CONFLICT DO NOTHING",
@@ -627,7 +630,7 @@ def _folder_failed(
         "UPDATE wake_steps SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?",
         (_stamp(now, zone), row["id"]),
     )
-    return _set_failed(conn, row, reason, None, today)
+    return _set_failed(conn, row, reason, None, on)
 
 
 def _plan(
@@ -760,7 +763,7 @@ def run_wake(
         moment = clock()
         with _transaction(conn):
             if why is not None:
-                alert |= _set_failed(conn, row, why, sweep_name, today)
+                alert |= _set_failed(conn, row, why, sweep_name, local_date(moment, zone))
             else:
                 _set_done(conn, row["id"], _stamp(moment, zone), sweep_name)
                 if note is not None:
