@@ -131,6 +131,7 @@ tomorrow's, so they need `--date` to find the sweep of the local day.
 
 ```text
 hub/cli.py       argparse entry point; one function per subcommand
+hub/config_file.py reads `config.yaml` for every reader of it; a value that cannot be built is named by its key, never shown
 hub/importer.py  claude.ai export reader behind `hub import claude-export`
 hub/custodian.py custodian CSV reader behind `hub custodian import` (synonym maps, preamble skip)
 hub/producers/   read-only producer adapters (mv-analyst index/analyses, week-ahead ledger/beats, triage queue) and `consume`, the stateful read

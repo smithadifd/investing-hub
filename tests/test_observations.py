@@ -620,6 +620,20 @@ def test_undecodable_config_uses_the_default_with_a_warning(tmp_path):
     assert value == 60 and "cannot be decoded" in warning
 
 
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [("note: 2026-13-45\n", " (bad value at note)"), ("note: [\n", "")],
+    ids=["bad value", "syntax"],
+)
+def test_the_warning_for_a_config_that_cannot_be_decoded(tmp_path, text, reason):
+    path = tmp_path / "config.yaml"
+    path.write_text(text)
+    assert obs.resolve_history_days(path) == (
+        60,
+        f"{path} cannot be decoded{reason}; using pack_pull.history_days 60",
+    )
+
+
 def test_summary_line_carries_counts_only(conn):
     _record(conn, _pack(G1, alerts=[_alert(status="armed")]))
     pack = _pack(G2, alerts=[_alert(status="approaching", distance="1.00")])

@@ -565,6 +565,32 @@ def test_env_base_url_overrides_config(env, fake_ic):
     assert main(["ic", "pull"]) == 0
 
 
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (None, "no IC base URL: set HUB_IC_BASE_URL or ic.base_url in {path}"),
+        (b"note: [\n", "{path} is not valid YAML"),
+        (b"note: \xff\n", "{path} is not valid YAML"),
+        (b"note: 2026-13-45\n", "{path} is not valid YAML (bad value at note)"),
+    ],
+    ids=["no file", "syntax", "not UTF-8", "bad value"],
+)
+def test_a_config_without_a_usable_address_is_one_clean_line(tmp_path, content, message):
+    path = tmp_path / "config.yaml"
+    if content is not None:
+        path.write_bytes(content)
+    with pytest.raises(ic.IcError) as exc:
+        ic.load_base_url(path, {})
+    assert str(exc.value) == message.format(path=path)
+    _assert_clean_error(exc.value, "2026-13-45")
+
+
+def test_a_config_that_cannot_be_read_says_why(tmp_path):
+    with pytest.raises(ic.IcError) as exc:
+        ic.load_base_url(tmp_path, {})  # a folder where the file should be
+    assert str(exc.value) == f"cannot read {tmp_path}: Is a directory"
+
+
 # --- redaction -----------------------------------------------------------------------------
 
 

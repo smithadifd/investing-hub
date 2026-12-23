@@ -55,9 +55,7 @@ from datetime import UTC, datetime
 from datetime import date as _date
 from pathlib import Path
 
-import yaml
-
-from hub import ic, read, store
+from hub import config_file, ic, read, store
 
 # The schema version that carries read_deliveries.earlier_destinations (migration 0014).
 SEND_SCHEMA_VERSION = 14
@@ -124,12 +122,10 @@ def resolve_config(config_path: Path = ic.CONFIG_FILE, environ=None) -> SendConf
     """The ``read:`` block of config.yaml, with ``HUB_READ_SEND_CMD`` and
     ``HUB_READ_DESTINATION`` winning when set. An undecodable file refuses."""
     environ = os.environ if environ is None else environ
-    try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except OSError:
-        data = None
-    except (UnicodeDecodeError, yaml.YAMLError):
-        raise SendError(f"{config_path} cannot be decoded; refusing to send") from None
+    config = config_file.load(config_path)
+    if config.undecodable:
+        raise SendError(f"{config_path} cannot be decoded{config.reason}; refusing to send")
+    data = config.data
     section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
     section = section if isinstance(section, dict) else {}
     command = environ.get(SEND_CMD_ENV, "").strip()

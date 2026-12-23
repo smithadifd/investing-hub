@@ -17,9 +17,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import yaml
-
-from hub import ic, ic_writes, producers, store
+from hub import config_file, ic, ic_writes, producers, store
 from hub.producers.common import truncate
 
 DEFAULT_STALE_DAYS = 30
@@ -100,15 +98,15 @@ def resolve_stale_days(flag: int | None, config_path: Path = ic.CONFIG_FILE) -> 
     """
     if flag is not None:
         return flag, ""
-    try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except OSError:
+    config = config_file.load(config_path)
+    if config.missing:
         return DEFAULT_STALE_DAYS, ""
-    except (UnicodeDecodeError, yaml.YAMLError):
+    if config.undecodable:
         return DEFAULT_STALE_DAYS, (
-            f"{config_path} cannot be decoded; ignoring {CONFIG_SECTION}.{CONFIG_STALE_KEY}"
-            f" and using {DEFAULT_STALE_DAYS}"
+            f"{config_path} cannot be decoded{config.reason};"
+            f" ignoring {CONFIG_SECTION}.{CONFIG_STALE_KEY} and using {DEFAULT_STALE_DAYS}"
         )
+    data = config.data
     section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
     if not isinstance(section, dict) or CONFIG_STALE_KEY not in section:
         return DEFAULT_STALE_DAYS, ""
@@ -123,15 +121,15 @@ def resolve_stale_days(flag: int | None, config_path: Path = ic.CONFIG_FILE) -> 
 
 def resolve_pack_warn_hours(config_path: Path = ic.CONFIG_FILE) -> tuple[float, str]:
     """``session_open.pack_warn_hours`` in config.yaml, else the default; plus a warning text."""
-    try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except OSError:
+    config = config_file.load(config_path)
+    if config.missing:
         return DEFAULT_PACK_WARN_HOURS, ""
-    except (UnicodeDecodeError, yaml.YAMLError):
+    if config.undecodable:
         return DEFAULT_PACK_WARN_HOURS, (
-            f"{config_path} cannot be decoded; ignoring {CONFIG_SECTION}.{CONFIG_PACK_WARN_KEY}"
-            f" and using {DEFAULT_PACK_WARN_HOURS}"
+            f"{config_path} cannot be decoded{config.reason};"
+            f" ignoring {CONFIG_SECTION}.{CONFIG_PACK_WARN_KEY} and using {DEFAULT_PACK_WARN_HOURS}"
         )
+    data = config.data
     section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
     if not isinstance(section, dict) or CONFIG_PACK_WARN_KEY not in section:
         return DEFAULT_PACK_WARN_HOURS, ""

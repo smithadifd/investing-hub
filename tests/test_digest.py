@@ -1479,6 +1479,13 @@ def test_a_config_that_cannot_be_read_is_the_same_as_none(
     assert said("2026-03-05 08:20") == without
 
 
+def test_a_bad_value_and_no_mode_is_off_and_silent(tmp_path, capsys):
+    config = tmp_path / "config.yaml"
+    config.write_text("note: 2026-13-45\n", encoding="utf-8")
+    assert digest.resolve_mode(config) == digest.OFF
+    assert capsys.readouterr() == ("", "")
+
+
 def test_the_example_block_turns_the_preview_on(tmp_path):
     example = (Path(__file__).parent.parent / "config.example.yaml").read_text(encoding="utf-8")
     config = tmp_path / "config.yaml"

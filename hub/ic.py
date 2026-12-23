@@ -25,7 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import yaml
+from hub import config_file
 
 TOKEN_ENV = "IC_API_TOKEN"
 # The scheduled pull's token: pack:read only. Never IC_API_TOKEN, which can write.
@@ -149,18 +149,14 @@ def load_base_url(config_path: Path = CONFIG_FILE, environ: Mapping[str, str] | 
 
 
 def _base_url_from_config(config_path: Path) -> str:
-    try:
-        raw = config_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise IcError(
-            f"no IC base URL: set {BASE_URL_ENV} or ic.base_url in {config_path}"
-        ) from None
-    except OSError as exc:
-        raise IcError(f"cannot read {config_path}: {exc.strerror}") from None
-    try:
-        data = yaml.safe_load(raw)
-    except yaml.YAMLError:
-        raise IcError(f"{config_path} is not valid YAML") from None
+    config = config_file.load(config_path)
+    if isinstance(config.missing, FileNotFoundError):
+        raise IcError(f"no IC base URL: set {BASE_URL_ENV} or ic.base_url in {config_path}")
+    if config.missing:
+        raise IcError(f"cannot read {config_path}: {config.missing.strerror}")
+    if config.undecodable:
+        raise IcError(f"{config_path} is not valid YAML{config.reason}")
+    data = config.data
     section = data.get("ic") if isinstance(data, dict) else None
     url = section.get("base_url") if isinstance(section, dict) else None
     if not isinstance(url, str) or not url.strip():

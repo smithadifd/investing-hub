@@ -1297,6 +1297,33 @@ def test_in_the_evening_both_commands_use_the_local_date(world, new_york, monkey
     assert (world.root / f"out/sweep/{day}.md").is_file()
 
 
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [("note: 2026-13-45\n", " (bad value at note)"), ("note: [\n", "")],
+    ids=["bad value", "syntax"],
+)
+def test_a_config_that_cannot_be_decoded_is_a_warning_and_the_sweep_is_made(
+    world, new_york, monkeypatch, capsys, text, reason
+):
+    warning = (
+        f"WARN config: config.yaml cannot be decoded{reason};"
+        " ignoring session_open.pack_warn_hours and using 24\n"
+    )
+    report = world.root / "out/sweep/2026-03-05.md"
+    monkeypatch.setattr(wake, "utc_now", world.clock)
+    world.wake("2026-03-05 08:00")
+    Path("config.yaml").write_text(text, encoding="utf-8")
+    world.clock.set("2026-03-05 09:30")
+    assert main(argv(world, "wake")) == 0
+    said = capsys.readouterr()
+    assert said.err == f"hub wake: {warning}"
+    assert "hub wake: daily run 2026-03-05: done" in said.out and report.is_file()
+    report.unlink()
+    assert main(argv(world, "sweep")) == 0
+    assert capsys.readouterr().err == f"hub sweep: {warning}"
+    assert report.is_file()
+
+
 def test_read_write_keeps_the_utc_date_as_its_default(world, new_york, monkeypatch, capsys):
     monkeypatch.setattr(wake, "utc_now", lambda: at("2026-03-05 22:30"))
     monkeypatch.setattr(cli.pulse, "today_utc", lambda: at("2026-03-05 22:30").date())

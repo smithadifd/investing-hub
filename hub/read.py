@@ -41,9 +41,7 @@ from datetime import date as _date
 from datetime import datetime
 from pathlib import Path
 
-import yaml
-
-from hub import ic, letter, model_call, observations, store, sweep
+from hub import config_file, ic, letter, model_call, observations, store, sweep
 
 # The schema version that carries theme-axis state and the run's read inputs (migration 0012).
 READ_SCHEMA_VERSION = 12
@@ -129,12 +127,14 @@ class Settings:
 
 def resolve_settings(config_path: Path = ic.CONFIG_FILE) -> tuple[Settings, list[str]]:
     """The ``read:`` block of config.yaml, else the defaults; plus one warning per bad value."""
-    try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except OSError:
+    config = config_file.load(config_path)
+    if config.missing:
         return Settings(), []
-    except (UnicodeDecodeError, yaml.YAMLError):
-        return Settings(), [f"{config_path} cannot be decoded; using the {CONFIG_SECTION} defaults"]
+    if config.undecodable:
+        return Settings(), [
+            f"{config_path} cannot be decoded{config.reason}; using the {CONFIG_SECTION} defaults"
+        ]
+    data = config.data
     section = data.get(CONFIG_SECTION) if isinstance(data, dict) else None
     if not isinstance(section, dict):
         return Settings(), []

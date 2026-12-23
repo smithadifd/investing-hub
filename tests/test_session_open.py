@@ -358,6 +358,30 @@ def test_undecodable_config_is_one_warning_and_the_block_still_prints(env, capsy
     assert "pending briefs: 0" in out and "documents older than 30d: 0" in out
 
 
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [("note: 2026-13-45\n", " (bad value at note)"), ("note: [\n", "")],
+    ids=["bad value", "syntax"],
+)
+def test_the_warning_for_a_config_that_cannot_be_decoded(tmp_path, text, reason):
+    config = tmp_path / "config.yaml"
+    config.write_text(text)
+    assert session_open.resolve_stale_days(None, config) == (
+        30,
+        f"{config} cannot be decoded{reason}; ignoring session_open.stale_days and using 30",
+    )
+    assert session_open.resolve_pack_warn_hours(config) == (
+        24,
+        f"{config} cannot be decoded{reason}; ignoring session_open.pack_warn_hours and using 24",
+    )
+
+
+def test_without_a_config_the_defaults_come_without_a_warning(tmp_path):
+    absent = tmp_path / "config.yaml"
+    assert session_open.resolve_stale_days(None, absent) == (30, "")
+    assert session_open.resolve_pack_warn_hours(absent) == (24, "")
+
+
 def test_final_redaction_removes_a_token_carried_by_the_pack_metadata(env, capsys):
     meta_path = env / "data" / "ic" / "pack-meta.json"
     meta = json.loads(meta_path.read_text())
