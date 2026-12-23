@@ -490,7 +490,8 @@ def test_a_missing_close_where_the_level_was_hit_is_never_a_pass(sent):
     [
         (date(2027, 6, 1), False),  # the first day of the look-back, 7 days before the source
         (date(2027, 6, 4), False),
-        (date(2027, 5, 28), True),  # the session before the look-back
+        (date(2027, 5, 28), False),  # the session before the look-back
+        (date(2027, 5, 27), True),  # a close follows it before the look-back starts
     ],
 )
 def test_5_cannot_run_with_an_empty_date_in_its_look_back(empty, passes):
@@ -501,6 +502,23 @@ def test_5_cannot_run_with_an_empty_date_in_its_look_back(empty, passes):
     else:
         assert_only(result, 5, "cannot-tell", "cannot-run")
         assert touched(result) == {4: (empty,), 5: (empty,)}
+
+
+@pytest.mark.parametrize("missing", ["85", "50"], ids=["a jump", "no jump"])
+def test_5_a_missing_close_before_the_look_back_can_hide_a_jump(missing):
+    # The look-back starts on 1 June. The session before it is 28 May, and 31 May is a holiday.
+    before = date(2027, 5, 28)
+    data = year({before: missing})
+    given = {"source_date": date(2027, 6, 8)}
+    filled = check(bars=data, **given)
+    if missing == "85":
+        assert_only(filled, 5, "cannot-tell")  # 85 to 50 on the first day of the look-back
+    else:
+        assert_passes(filled)
+    result = check(bars=emptied(data, before), **given)
+    assert_only(result, 5, "cannot-tell", "cannot-run")
+    assert result.checks[4].empty_dates == (before,)
+    assert "no close for 2027-05-28" in result.reason
 
 
 def test_5_a_split_or_a_jump_still_fails_beside_an_empty_date():
@@ -719,6 +737,33 @@ def test_a_missing_or_contradictory_argument_is_cannot_tell(changes):
     assert (result.outcome, result.reason_test) == ("cannot-tell", None)
     assert result.reason.startswith("refused arguments: ")
     assert {c.status for c in result.checks} == {"cannot-run"}
+
+
+@pytest.mark.parametrize(
+    "container",
+    [list, lambda bars: None, lambda bars: (*bars[:-1], "a bar")],
+    ids=["a list", "None", "a wrong element"],
+)
+def test_malformed_bars_are_refused_without_an_exception(container):
+    data = year()
+    result = check(bars=replace(data, bars=container(data.bars)))
+    assert (result.outcome, result.reason_test) == ("cannot-tell", None)
+    assert result.reason == "refused arguments: the bars are not a tuple of Bar values"
+
+
+def test_the_zone_window_is_exactly_252_sessions():
+    # One close inside on the oldest session of the window, and one on the session before it.
+    days = sessions(254)
+    data = year({days[-252]: "44", days[-253]: "44"}, count=254)
+    result = check(level=zone("40", "44"), bars=data)
+    assert_passes(result)
+    assert result.checks[7].detail == "1 of 252 sessions were inside"
+
+
+def test_the_year_of_the_scale_is_exactly_364_days():
+    oldest = LAST - timedelta(days=364)
+    data = year({oldest: "48", oldest - timedelta(days=1): "47"}, count=260)
+    assert check(bars=data).checks[3].detail == "52-week closes from 48 to 50"
 
 
 def test_the_defaults_are_exported_with_a_rules_version():

@@ -41,6 +41,9 @@ from zoneinfo import ZoneInfo
 PROVIDER = "yahoo"
 TIMEOUT_SECONDS = 20.0
 MAX_BYTES = 5_000_000
+# How much of the provider's own text a detail repeats, and the mark that says it was cut.
+MAX_PROVIDER_TEXT = 80
+CUT_MARK = " [cut]"
 
 UNKNOWN: Literal["unknown"] = "unknown"
 NO_VALUE: Literal["no-value"] = "no-value"
@@ -251,13 +254,14 @@ def parse_chart(
         code = error.get("code") if isinstance(error, dict) else None
         if code == "Not Found":
             raise BarsError(Reason.UNKNOWN_SYMBOL, "the provider does not know the symbol")
-        raise BarsError(Reason.REFUSED, f"the provider answered with an error: {code}")
+        detail = f"the provider answered with an error: {_provider_text(code)}"
+        raise BarsError(Reason.REFUSED, detail)
 
     result = _dict(_first(chart.get("result"), "result"), "result")
     meta = _dict(result.get("meta"), "meta")
     named = meta.get("symbol")
     if not isinstance(named, str) or named.upper() != symbol:
-        raise BarsError(Reason.MALFORMED, f"the answer is about {named!r}")
+        raise BarsError(Reason.MALFORMED, f"the answer is about {_provider_text(named)}")
     if meta.get("dataGranularity", "1d") != "1d":
         raise BarsError(Reason.MALFORMED, "the bars are not daily")
     zone = _zone(meta.get("exchangeTimezoneName"))
@@ -309,7 +313,21 @@ def _zone(name: Any) -> ZoneInfo:
     try:
         return ZoneInfo(name)
     except (TypeError, ValueError, OSError, KeyError):
-        raise BarsError(Reason.MALFORMED, f"no such exchange time zone: {name!r}") from None
+        detail = f"no such exchange time zone: {_provider_text(name)}"
+        raise BarsError(Reason.MALFORMED, detail) from None
+
+
+def _provider_text(value: Any) -> str:
+    """What the provider sent, made fit for a detail: one line, printable, and not long."""
+    text = value if isinstance(value, str) else repr(value)
+    # Every character becomes at least one, so one more than the limit is enough to look at.
+    shown = "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text[: MAX_PROVIDER_TEXT + 1]
+    )
+    if len(shown) > MAX_PROVIDER_TEXT:
+        return shown[:MAX_PROVIDER_TEXT] + CUT_MARK
+    return shown
 
 
 def _day(stamp: Any, zone: ZoneInfo) -> date:
@@ -333,9 +351,11 @@ def _close(raw: Any, day: date) -> Decimal:
     value = _number(raw)
     if value is None:
         raise BarsError(Reason.MALFORMED, f"the close for {day} is not a usable number")
-    if value <= 0:
-        raise BarsError(Reason.BAD_CLOSE, f"the close for {day} is zero or negative")
-    return _as_quoted(value)
+    # Judged on the number that is kept: a tiny positive one is turned into zero on the way.
+    quoted = _as_quoted(value)
+    if quoted <= 0:
+        raise BarsError(Reason.BAD_CLOSE, f"the close for {day} is not above zero")
+    return quoted
 
 
 def _as_single(number: float) -> float:
@@ -347,6 +367,9 @@ def _as_quoted(value: Decimal) -> Decimal:
 
     Left as sent, a close exactly at a level would land just beside it. A value that is a single
     precision number becomes the shortest decimal for that same number; any other stays as sent.
+
+    A limit of the source: from about 131,000 up, single precision is coarser than a cent, so the
+    quoted price cannot be recovered.
     """
     number = float(value)
     if _as_single(number) != number:

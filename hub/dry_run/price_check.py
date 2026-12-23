@@ -288,7 +288,10 @@ def _no_split(given: _Input) -> _Result:
         if bar.date >= start and abs(bar.close - before.close) > before.close * MAX_DAY_MOVE:
             between = tuple(day for day in given.empty if before.date < day < bar.date)
             return FAILED, f"a move from {before.close} to {bar.close} on {bar.date}", between
-    gap = given.empty_since(start)
+    # The first day of the window is held against the close before it. With a session missing
+    # between the newest close before the window and the window, that move is not the day's.
+    anchor = max(bar.date for bar in given.bars if bar.date < start)
+    gap = tuple(day for day in given.empty if day > anchor)
     if gap:
         return CANNOT_RUN, f"a jump since {start} cannot be ruled out", gap
     return PASSED, f"no split and no jump since {start}"
@@ -503,6 +506,8 @@ def _bars_problem(symbol: str, data: Any) -> str | None:
         return None
     if not _is_time(data.requested_at):
         return "the time the bars were asked for has no time zone"
+    if not isinstance(data.bars, tuple) or not all(isinstance(bar, Bar) for bar in data.bars):
+        return "the bars are not a tuple of Bar values"
     if not all(_is_date(bar.date) and _is_price(bar.close) for bar in data.bars):
         return "a bar has no date, or no decimal close above zero"
     if any(a.date >= b.date for a, b in zip(data.bars, data.bars[1:], strict=False)):

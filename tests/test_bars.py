@@ -257,6 +257,44 @@ def test_an_answer_without_usable_bars_is_no_data(text, reason):
     assert data.reason == reason
 
 
+def test_a_close_that_becomes_zero_is_a_bad_close():
+    # Above zero as sent, and too small for the number it is turned into.
+    text = with_closes([45.0, "tiny", 45.0, 45.0, 45.0]).replace('"tiny"', "1e-400")
+    data = ask(text)
+    assert isinstance(data, NoData)
+    assert data.reason == Reason.BAD_CLOSE
+
+
+def other_symbol(text: str) -> str:
+    return changed(lambda r: r["meta"].update(symbol=text))
+
+
+def other_zone(text: str) -> str:
+    return changed(lambda r: r["meta"].update(exchangeTimezoneName=text))
+
+
+def error_code(text: str) -> str:
+    return json.dumps({"chart": {"result": None, "error": {"code": text}}})
+
+
+SAYS = {
+    other_symbol: "the answer is about ",
+    other_zone: "no such exchange time zone: ",
+    error_code: "the provider answered with an error: ",
+}
+
+
+@pytest.mark.parametrize("answer", list(SAYS), ids=lambda answer: answer.__name__)
+def test_long_provider_text_is_cut_in_a_detail(answer):
+    assert ask(answer("Z" * 300_000)).detail == SAYS[answer] + "Z" * 80 + " [cut]"
+    assert ask(answer("Z" * 80)).detail == SAYS[answer] + "Z" * 80
+
+
+def test_provider_text_that_is_not_printable_is_escaped():
+    data = ask(error_code("Bad\nWARN\r\u2028\x1b"))
+    assert data.detail == SAYS[error_code] + "Bad\\nWARN\\r\\u2028\\x1b"
+
+
 class _Response(io.BytesIO):
     status = 200
 
