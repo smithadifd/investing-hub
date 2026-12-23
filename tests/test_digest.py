@@ -770,7 +770,9 @@ def test_an_own_time_far_from_the_listed_one_is_another_firing(world):
     ("first", "then"),
     [(a, b) for a in ("list", "own", "state") for b in ("list", "own", "state") if a != b],
 )
-def test_a_firing_seen_one_way_and_then_another_makes_one_line(world, first, then):
+@pytest.mark.parametrize("earlier", [None, "2026-03-02T15:00:00-05:00"], ids=["new", "known"])
+def test_a_firing_seen_one_way_and_then_another_makes_one_line(world, first, then, earlier):
+    """Also when the alert's own time of an earlier firing is known."""
     fired = "2026-03-05 15:00"
 
     def pack(when: str, way: str) -> None:
@@ -781,7 +783,7 @@ def test_a_firing_seen_one_way_and_then_another_makes_one_line(world, first, the
         }[way]
         world.pack(when, "triggered_recently", **shows)
 
-    world.pack("2026-03-05 09:00")
+    world.pack("2026-03-05 09:00", last=earlier)
     world.start()
     pack("2026-03-06 09:00", first)
     world.wake("2026-03-06 09:30")
