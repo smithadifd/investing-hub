@@ -75,7 +75,8 @@ OPEN_STATUSES = ("open", "failed")
 
 SAME_DAY, NEXT_DAY, LATE = "same day", "next day", "late"
 
-LOCK_NAME = "wake.lock"
+# In the instance directory: the one the command runs in, which also holds the output folder.
+LOCK_FILE = Path("data") / "wake.lock"
 SWEEP_LOCK_WAIT = 60.0  # seconds a `hub sweep` typed by hand waits for a running wake
 _LOCK_POLL = 0.5
 
@@ -299,9 +300,13 @@ def _scan_all(sources: Sequence[Source]) -> dict[str, Scan]:
 # --- the lock ---------------------------------------------------------------------------------
 
 
-def lock_path(db: Path) -> Path:
-    """The lock file: one per instance, beside its database."""
-    return Path(db).parent / LOCK_NAME
+def lock_path() -> Path:
+    """The instance's one lock file, whatever database a command is given.
+
+    Two commands run from one instance write the same output files, so they must exclude each
+    other also when their databases differ.
+    """
+    return LOCK_FILE
 
 
 @contextmanager
@@ -315,7 +320,9 @@ def run_lock(
     """Hold the instance's lock; yields its file descriptor. Raises :class:`LockHeld`.
 
     The operating system frees the lock when the process ends, however it ends. The file stays.
+    Its folder is made when it is not there yet (an instance whose database is somewhere else).
     """
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
         deadline = monotonic() + wait

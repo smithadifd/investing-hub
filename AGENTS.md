@@ -179,8 +179,10 @@ empty result says no findings are recorded; it is not an all-clear.
 
 `hub sweep` (`--db PATH`, `--date D` default today in the machine's time zone, `--out-dir DIR`
 default `out/sweep`, and the three producer root overrides) is deterministic: no model, no
-network. A real run holds the lock it shares with `hub wake` (`wake.lock` beside the database):
-while a wake runs it waits up to 60 seconds, then says so and exits 1. It reads the cached pack (`data/ic`), the
+network. A real run holds the lock it shares with `hub wake`: `data/wake.lock` in the instance
+directory (the one the command runs in), whatever `--db` says, because both write the same output
+files; a missing `data/` folder is made. While a wake runs it waits up to 60 seconds, then says so
+and exits 1. It reads the cached pack (`data/ic`), the
 store and the producers' files, and says what it checked before what it found. The coverage
 block comes first: the pack (fresh, stale with its age, or missing), the thesis documents (how
 many gave views; skipped on purpose, malformed or unavailable, by slug), held symbols with no
@@ -245,7 +247,9 @@ say how it deals with that. State (migration 0015): `source_landings` (one row p
 `wake_starts` (when each source started). "What is still due" is asked only through
 `hub.wake.open_steps`. `hub session-open` prints at most one line per source and a `WARN` for the
 job when no wake ran for 24 hours or today's daily run failed. `--dry-run` says what it would run
-and what waits, takes no lock and writes nothing.
+and what waits, takes no lock and writes nothing. Every other wake holds `data/wake.lock` (the
+lock of `hub sweep`) for its whole run and writes its time into it; `hub session-open` reads that
+time from the same file.
 
 `hub read write` (`--db PATH`, `--date D` default today, `--model M` required, `--dry-run`,
 `--out-dir DIR` default `out/reads`) composes at most one page a day from the named run

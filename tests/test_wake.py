@@ -180,7 +180,7 @@ class World:
     def shown(self, when: str) -> list[str]:
         """What session-open prints for the wake."""
         with sweep.open_readonly(self.db) as conn:
-            return wake.status_lines(conn, lock_file=wake.lock_path(self.db), now=at(when), zone=NY)
+            return wake.status_lines(conn, lock_file=wake.lock_path(), now=at(when), zone=NY)
 
 
 @pytest.fixture
@@ -1146,7 +1146,7 @@ def test_a_wake_that_finds_the_lock_held_exits_0_and_a_sweep_gives_up_with_1(
     world, new_york, monkeypatch, capsys
 ):
     monkeypatch.setattr(wake, "SWEEP_LOCK_WAIT", 0.0)
-    path = wake.lock_path(world.db)
+    path = wake.lock_path()
     with wake.run_lock(path) as lock:
         wake.write_run_time(lock, at("2026-03-05 09:00"), NY)
         # The lock still holds after the time was written into the file.
@@ -1158,6 +1158,74 @@ def test_a_wake_that_finds_the_lock_held_exits_0_and_a_sweep_gives_up_with_1(
         assert main(argv(world, "wake", "--dry-run")) == 0
     assert world.rows("SELECT * FROM sweep_runs") == []
     assert main(argv(world, "sweep")) == 0
+
+
+def _other_store(world: World) -> Path:
+    """A second database, outside the instance's data folder."""
+    path = world.root / "elsewhere" / "hub.db"
+    conn = store.connect(path)
+    store.migrate(conn)
+    conn.close()
+    return path
+
+
+@pytest.mark.parametrize("first", ["wake", "sweep"])
+def test_commands_with_different_databases_contend_on_the_lock_of_the_instance(
+    world, new_york, monkeypatch, capsys, first
+):
+    """Both write the instance's output files, so ``--db`` must not choose the lock."""
+    monkeypatch.setattr(wake, "SWEEP_LOCK_WAIT", 0.0)
+    monkeypatch.setattr(wake, "utc_now", world.clock)
+    world.clock.set("2026-03-05 09:30")
+    own, other = world.db, _other_store(world)
+    real, codes = sweep.write_outputs, []
+
+    def run_the_other_command(*args, **kwargs):
+        if not codes:
+            codes.append(None)
+            world.db = other
+            codes[0] = main(argv(world, "sweep" if first == "wake" else "wake"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sweep, "write_outputs", run_the_other_command)
+    assert main(argv(world, first)) == 0
+    said = capsys.readouterr()
+    if first == "wake":
+        assert codes == [1] and "hub sweep: a wake is running" in said.err
+    else:
+        assert codes == [0] and "nothing was done" in said.out
+    conn = store.connect(other)
+    try:
+        assert conn.execute("SELECT count(*) FROM sweep_runs").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert (world.root / "data" / "wake.lock").is_file()
+    assert not (other.parent / "wake.lock").exists()
+    world.db = own
+
+
+def test_session_open_reads_the_time_from_the_lock_of_the_instance(world, capsys):
+    other = _other_store(world)
+    old = datetime.now(UTC) - timedelta(hours=30)
+    with wake.run_lock(world.root / "data" / "wake.lock") as lock:
+        wake.write_run_time(lock, old)
+    assert main(["session-open", "--db", str(other)]) == 0
+    assert "WARN wake job: last ran 1d 6h ago" in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("command", ["sweep", "wake"])
+def test_an_instance_without_a_data_folder_still_runs(world, new_york, monkeypatch, command):
+    monkeypatch.setattr(wake, "utc_now", world.clock)
+    world.clock.set("2026-03-05 09:30")
+    world.db = _other_store(world)
+    instance = world.root / "instance"
+    instance.mkdir()
+    monkeypatch.chdir(instance)
+    assert main(argv(world, command, "--dry-run")) == 0
+    assert list(instance.iterdir()) == [], "a dry run makes nothing"
+    assert main(argv(world, command)) == 0
+    assert (instance / "data" / "wake.lock").is_file()
+    assert (instance / "out/sweep/2026-03-05.md").is_file()
 
 
 def test_a_typed_sweep_waits_60_seconds_for_the_lock(tmp_path):
@@ -1278,7 +1346,7 @@ def test_a_full_run_opens_no_connection_and_starts_only_the_week_ahead_reader(
 
 
 def test_the_job_line_warns_after_24_hours_and_never_where_no_wake_ran(world):
-    path = wake.lock_path(world.db)
+    path = wake.lock_path()
     assert world.shown("2026-03-05 10:00") == []
     with wake.run_lock(path):
         pass  # a typed sweep makes the file and writes no time

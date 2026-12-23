@@ -316,13 +316,11 @@ def _read_deliveries_section(conn: sqlite3.Connection) -> list[str]:
     return lines
 
 
-def _wake_section(
-    conn: sqlite3.Connection, db: Path, now: datetime, zone: tzinfo | None
-) -> list[str]:
+def _wake_section(conn: sqlite3.Connection, now: datetime, zone: tzinfo | None) -> list[str]:
     """What `hub wake` did and what is still due; nothing where it has never run."""
     from hub import wake  # hub.wake imports this module
 
-    return wake.status_lines(conn, lock_file=wake.lock_path(db), now=now, zone=zone)
+    return wake.status_lines(conn, lock_file=wake.lock_path(), now=now, zone=zone)
 
 
 def _stale_section(conn: sqlite3.Connection, now: datetime, stale_days: int) -> list[str]:
@@ -412,7 +410,7 @@ def build_block(
         try:
             with _open_readonly(db) as conn:
                 zone, _ = _local_zone(env, localtime)
-                lines += _store_sections(conn, now, days, db, zone)
+                lines += _store_sections(conn, now, days, zone)
         except (sqlite3.Error, OSError) as exc:
             lines.append(f"WARN store: cannot open {db}: {exc}")
 
@@ -431,7 +429,7 @@ def build_block(
 
 
 def _store_sections(
-    conn: sqlite3.Connection, now: datetime, days: int, db: Path, zone: tzinfo | None
+    conn: sqlite3.Connection, now: datetime, days: int, zone: tzinfo | None
 ) -> list[str]:
     lines: list[str] = []
     for name, section in (
@@ -439,7 +437,7 @@ def _store_sections(
         ("ic_writes", lambda: _ic_writes_section(conn, now)),
         ("handoffs", lambda: _legacy_handoffs_section(conn)),
         ("read deliveries", lambda: _read_deliveries_section(conn)),
-        ("wake", lambda: _wake_section(conn, db, now, zone)),
+        ("wake", lambda: _wake_section(conn, now, zone)),
         ("documents", lambda: _stale_section(conn, now, days)),
     ):
         try:

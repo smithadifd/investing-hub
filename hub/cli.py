@@ -1256,7 +1256,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         with (
             nullcontext()
             if args.dry_run
-            else wake.run_lock(wake.lock_path(args.db), wait=wake.SWEEP_LOCK_WAIT)
+            else wake.run_lock(wake.lock_path(), wait=wake.SWEEP_LOCK_WAIT)
         ):
             sweep_once(
                 name,
@@ -1314,7 +1314,7 @@ def cmd_wake(args: argparse.Namespace) -> int:
                 lines = wake.preview(conn, sources=sources, clock=wake.utc_now)
             print("\n".join(["dry run: nothing was written", *lines]))
             return 0
-        with wake.run_lock(wake.lock_path(args.db)) as lock:
+        with wake.run_lock(wake.lock_path()) as lock:
             wake.write_run_time(lock, wake.utc_now())
             conn = store.connect(args.db)
             try:
