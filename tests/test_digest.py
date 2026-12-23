@@ -848,6 +848,49 @@ def test_a_first_known_time_is_a_firing_only_when_it_is_later_than_the_baseline(
     assert len(world.items()) == lines
 
 
+def test_a_first_known_time_that_comes_with_the_move_to_fired_is_that_firing(world):
+    """The app can evaluate the alert just before the pack and store it just after."""
+    world.pack("2026-03-05 09:00", recent_triggers=FULL)
+    world.start()
+    fired = iso("2026-03-05 08:59")
+    world.pack("2026-03-06 09:00", "triggered_recently", last=fired, recent_triggers=FULL)
+    world.wake("2026-03-06 09:30")
+    assert len(world.items()) == 1 and "fired on 2026-03-05 08:59" in world.texts()[0]
+
+
+def test_an_own_time_that_goes_back_is_no_firing(world):
+    newer, older = iso("2026-03-04 15:00"), iso("2026-03-03 15:00")
+    world.pack("2026-03-05 09:00", "triggered_recently", last=newer, recent_triggers=FULL)
+    world.start()
+    for day, last in (("06", older), ("07", newer)):
+        world.pack(f"2026-03-{day} 09:00", "triggered_recently", last=last, recent_triggers=FULL)
+        world.wake(f"2026-03-{day} 09:30")
+    assert world.items() == []
+
+
+def test_a_firing_before_the_first_intake_is_no_news_when_it_is_listed_later(world):
+    world.pack("2026-03-05 09:00", "triggered_recently", recent_triggers=FULL)
+    world.start()
+    world.pack("2026-03-06 09:00", "triggered_recently", ["2026-03-04 15:00"])
+    world.wake("2026-03-06 09:30")
+    assert world.items() == []
+
+
+def test_an_own_time_settles_a_firing_told_by_the_state(world):
+    """After it, an earlier firing that is listed late is not taken for the one already told."""
+    world.pack("2026-03-05 09:00")
+    world.start()
+    world.pack("2026-03-06 09:00", "triggered_recently", recent_triggers=FULL)
+    world.wake("2026-03-06 09:30")
+    last = iso("2026-03-05 15:00")
+    world.pack("2026-03-07 09:00", "triggered_recently", last=last, recent_triggers=FULL)
+    world.wake("2026-03-07 09:30")
+    assert len(world.items()) == 1
+    world.pack("2026-03-08 09:00", "triggered_recently", ["2026-03-05 11:00"], last=last)
+    world.wake("2026-03-08 09:30")
+    assert len(world.items()) == 2 and "2026-03-05 11:00" in world.texts()[1]
+
+
 def test_an_own_time_of_an_alert_with_a_new_level_is_a_new_baseline(world):
     fired = "2026-03-05 15:00"
     world.pack("2026-03-05 09:00", last=iso("2026-03-02 15:00"))
