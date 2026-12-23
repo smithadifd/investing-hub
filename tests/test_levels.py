@@ -265,6 +265,11 @@ def test_a_large_exponent_is_worked_with_and_not_a_crash():
     assert level.facts.distance.word == "above"
 
 
+def test_a_long_number_keeps_all_its_digits():
+    out = text(pack(item(target="1" * 38)), closes("1"))
+    assert f"    the level is {'1' * 37}0 (" in out
+
+
 def test_rows_without_a_symbol_are_counted_in_one_line():
     the_pack = pack(
         item(None, target="1"),

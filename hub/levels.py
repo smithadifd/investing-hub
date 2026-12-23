@@ -563,7 +563,8 @@ def _distance_text(level: Level, distance: Distance) -> str:
         return "the level is at the latest close"
     what = "the level" if level.kind != "zone" else f"the nearest bound {_plain(distance.bound)}"
     return (
-        f"{what} is {_plain(abs(distance.difference))} ({_plain(abs(distance.percent))}%)"
+        f"{what} is {_plain(distance.difference.copy_abs())}"
+        f" ({_plain(distance.percent.copy_abs())}%)"
         f" {distance.word} the latest close"
     )
 
