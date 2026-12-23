@@ -43,7 +43,7 @@ from pathlib import Path
 
 import yaml
 
-from hub import ic, letter, observations, store, sweep
+from hub import ic, letter, model_call, observations, store, sweep
 
 # The schema version that carries theme-axis state and the run's read inputs (migration 0012).
 READ_SCHEMA_VERSION = 12
@@ -88,8 +88,7 @@ MAX_EVENT_WINDOW_DAYS = 365
 DEFAULT_ALERT_NOISE_COUNT = 3
 MIN_ALERT_NOISE_COUNT = 2
 
-# The production drafter: the `claude` command, never an executable named by the environment.
-DRAFTER_COMMAND = "claude"
+# The production drafter is hub.model_call's own command, never one named by the environment.
 DRAFTER_TIMEOUT_S = 180.0
 DRAFT_MAX_CHARS = 300
 NOT_DRAFTED = "(not drafted)"
@@ -868,19 +867,14 @@ def parse_draft(text: str, numbers: set[int]) -> Draft:
 
 
 def claude_drafter(prompt: str, model: str, *, timeout: float = DRAFTER_TIMEOUT_S) -> str:
-    """Run ``claude -p --model <model>`` with the prompt on stdin; return its answer.
+    """Ask ``claude`` through :func:`hub.model_call.call_model`; return its answer.
 
     The executable is always ``claude``: no environment variable can name another one. A
     non-zero exit, a timeout or a missing command raises ``ReadError``.
     """
     check_model(model)
     try:
-        proc = subprocess.run(
-            [DRAFTER_COMMAND, "-p", "--model", model],
-            input=prompt.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-        )
+        proc = model_call.call_model(prompt, model, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise ReadError(f"the drafter timed out after {timeout:.0f}s") from exc
     except OSError as exc:
@@ -889,6 +883,7 @@ def claude_drafter(prompt: str, model: str, *, timeout: float = DRAFTER_TIMEOUT_
         detail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
         raise ReadError(
             f"the drafter exited {proc.returncode}: {detail[0] if detail else '<no stderr>'}"
+            f"{model_call.refusal_hint(proc.stderr)}"
         )
     return proc.stdout.decode("utf-8", errors="replace")
 
