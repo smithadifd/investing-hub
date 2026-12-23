@@ -157,6 +157,19 @@ def test_ic_unreachable_warns_and_redacts_token(env, capsys, monkeypatch):
     assert TOKEN not in out and ic.REDACTED in out
 
 
+def test_the_wake_lines_show_only_where_a_wake_has_run(env, capsys):
+    assert "wake" not in _run(capsys)
+    _sql(
+        env,
+        "INSERT INTO wake_starts (source, started_at) VALUES"
+        " ('mv-analyst', '2026-03-05T12:00:00+00:00')",
+    )
+    (env / "data" / "wake.lock").write_text(_iso(timedelta(hours=30)) + "\n")
+    lines = _run(capsys).splitlines()
+    assert "wake mv-analyst: nothing since the start on 2026-03-05" in lines
+    assert "WARN wake job: last ran 1d 6h ago" in lines
+
+
 def test_missing_store_warns(env, capsys):
     (env / "data" / "hub.db").unlink()
     out = _run(capsys)

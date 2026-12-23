@@ -1011,7 +1011,8 @@ def _store_at_0013_with_a_failed_delivery(path: Path) -> sqlite3.Connection:
 def test_migration_0014_applies_to_a_0013_store_and_keeps_its_delivery(tmp_path):
     conn = _store_at_0013_with_a_failed_delivery(tmp_path / "hub.db")
     before = dict(_row(conn))
-    assert store.migrate(conn) == ["0014_read_destination.sql"]
+    through_0014 = [m for m in store.load_migrations() if m.version < 15]
+    assert store.migrate(conn, through_0014) == ["0014_read_destination.sql"]
     assert store.schema_version(conn) == 14
     assert dict(_row(conn)) == {**before, "earlier_destinations": None}
     conn.close()
