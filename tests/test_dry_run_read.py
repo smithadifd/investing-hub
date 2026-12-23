@@ -471,6 +471,7 @@ def test_a_transcript_window_that_says_the_level_confirms_it(spoken):
         ("We buy ABC below 40. Like XYZ.", "transcript-other-level"),
         ("XYZ support is at the 40-day low.", "transcript-other-level"),
         ("We sell XYZ above 40.", "transcript-opposite-side"),
+        ("We buy XYZ below 40. Others sell it.", "transcript-opposite-side"),
         (
             "We buy XYZ below 40. Fine. Good. Nice. Sure. We sell XYZ at 40.",
             "transcript-opposite-side",

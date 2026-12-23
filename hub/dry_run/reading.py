@@ -214,7 +214,10 @@ def check_transcript(
             if i != at or (mention.start, mention.end) not in used
         ]
         same = [mention for mention in named if mention.key == key]
-        if same and opposite & {token.word for token in tokens}:
+        # Where the number's sentence states a level, no sentence around it may turn it round;
+        # elsewhere the number may be a count, so only its own sentence is asked.
+        near = span if shape is not None else (at,)
+        if same and opposite & {token.word for i in near for token in transcript.tokens[i]}:
             return None, "transcript-opposite-side"
         if shape is None:
             reasons.add("transcript-no-shape")

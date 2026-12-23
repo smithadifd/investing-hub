@@ -128,7 +128,8 @@ such window all of these must hold:
   after the price;
 - no question mark, no word from list 3, and no price beyond the level itself.
 
-No window may show the opposite side.
+No window may show the opposite side: a word of the other side in the number's own sentence, or
+anywhere in a window whose number sentence states a level.
 
 **The alias table** is a file in the instance: a name, its symbol, and whether a level quoted for that
 name carries over to the symbol. A futures or spot price never carries over to a fund or company, and
