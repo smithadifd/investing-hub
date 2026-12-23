@@ -356,10 +356,13 @@ hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, cover
 hub/wake.py      `hub wake`: landings, the quiet wait, the daily run, the lock shared with `hub sweep`
 hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
 hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states, a move of destination and settle
+hub/bars.py      daily closes and split events of one symbol for a year, the last completed session, the N-day functions
+hub/dry_run/     a dry run of planned IC changes; `price_check.py` holds the nine tests of one level, a pure function
 docs/design/     design pages (the daily read)
 hub/restore.py   backup restore check (integrity, tables, row counts)
 hub/migrations/  numbered SQL migrations (NNNN_name.sql), shipped as package data
 hub/__main__.py  python -m hub
+scripts/check_bars_source.py asks the live bars provider what `hub/bars.py` assumes; run by hand, never by a test
 tests/           pytest suite
 ROADMAP.md       architecture and phases
 .claude/         shared Claude Code settings (hooks only, no secrets)
