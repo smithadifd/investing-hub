@@ -280,6 +280,11 @@ def test_settings_json_has_one_session_start_hook():
     assert set(settings["hooks"]) == {"SessionStart"}
 
 
+def test_settings_json_turns_the_claude_ai_connectors_off():
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
+    assert settings.get("disableClaudeAiConnectors") is True
+
+
 def test_hook_command_does_not_fail_without_hub(tmp_path):
     settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
     command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
