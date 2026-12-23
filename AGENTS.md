@@ -56,6 +56,7 @@ hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TO
 hub ic show [--counts]     # counts-only view of the cached context pack
 hub session-open           # print the session status block; always exits 0, read-only
 hub sweep [--date D] [--dry-run] [--titles]  # coverage first, then findings; out/sweep/<date>.md
+hub wake [--dry-run]       # run the sweep when an analysis has landed, and once a day
 hub read write [--date D] --model M [--dry-run]  # at most one read a day from sweep-<date>; out/reads/<date>.md
 hub read send [--date D] [--dry-run]  # send out/reads/<date>.md once through the instance's sender (HUB_READ_SEND_CMD)
 hub read send --date D --to-configured-destination [--dry-run]  # retry a failed read at the address configured now; refuses any other
@@ -177,8 +178,12 @@ when its evidence identity changes. A write with no key or empty evidence is ref
 no row. The pulse composer selects `new` and `queued` findings with their evidence, and an
 empty result says no findings are recorded; it is not an all-clear.
 
-`hub sweep` (`--db PATH`, `--out-dir DIR` default `out/sweep`, and the three producer root
-overrides) is deterministic: no model, no network. It reads the cached pack (`data/ic`), the
+`hub sweep` (`--db PATH`, `--date D` default today in the machine's time zone, `--out-dir DIR`
+default `out/sweep`, and the three producer root overrides) is deterministic: no model, no
+network. A real run holds the lock it shares with `hub wake`: `data/wake.lock` in the instance
+directory (the one the command runs in), whatever `--db` says, because both write the same output
+files; a missing `data/` folder is made. While a wake runs it waits up to 60 seconds, then says so
+and exits 1. It reads the cached pack (`data/ic`), the
 store and the producers' files, and says what it checked before what it found. The coverage
 block comes first: the pack (fresh, stale with its age, or missing), the thesis documents (how
 many gave views; skipped on purpose, malformed or unavailable, by slug), held symbols with no
@@ -218,6 +223,38 @@ what the daily read needs (migration 0012): the theme-axis state of each slug on
 board, from the board's structured fields and never the truncated summary (`theme_axes` on
 the run, keyed by slug), and `read_inputs` on the run (the views, and the fresh pack's held
 symbols, events, firings and playbook triggers).
+
+`hub wake` (`--db PATH`, the three producer root overrides, `--dry-run`) is made for a scheduler to
+run often; this repository schedules nothing. It reads the "finished" markers in `state/done/` of
+the two sources that wake the hub, week-ahead (`YYYY-MM-DD`) and mv-analyst (`mv<episode>`), and
+runs the one step that exists today, the sweep, for each analysis that has landed. It uses no
+model, no network and no token, and never calls `hub read`. A landing is a marker name with its
+exact content, so a redone analysis is a new landing and a marker put back unchanged is not. The
+open and failed landings of a redone item become `superseded`. When a marker goes back to content
+the hub already knows, that landing counts again: a superseded one is open again, with its own
+landing time, attempts, used attempt and alert date; a done or baseline one stays as it is; and the
+other open or failed landings of the item become superseded. The
+first wake of each source stores the markers already there as `baseline`; they are never processed
+one by one. A sweep starts only when no marker and no file the hub reads has changed for 20 minutes
+in either source. A landing older than 3 hours, or a daily run still due at 12:00, gets one attempt
+without that wait, and that attempt counts only for the landings past the limit and, from 12:00,
+for the daily run. From 09:15 local time a daily run is due until one is done for that date;
+missed days are not made up. A landing is done only when the sweep was recorded with its files, its
+source was read completely (every file present, the producer's status `ok` or `empty`) and nothing
+changed while reading; a daily run needs that of both sources. Anything else is a failed attempt,
+stays due and is tried again at a later wake. One sweep serves everything due, recorded oldest
+landing first, each with its own time and shown as `same day`, `next day` (within 3 hours) or `late`.
+Exit 1 comes at the first failure of each landing, daily run or marker folder on a local date (the
+date of the failure itself, not of the start of the wake), and 0 for its repeats that day, for waiting, and for a wake that finds the lock held. The findings a
+sweep made from a half-written file stay in the store, so a later step that acts on findings must
+say how it deals with that. State (migration 0015): `source_landings` (one row per landing),
+`wake_steps` (one row per landing, daily run or unreadable marker folder, with its status) and
+`wake_starts` (when each source started). "What is still due" is asked only through
+`hub.wake.open_steps`. `hub session-open` prints at most one line per source and a `WARN` for the
+job when no wake ran for 24 hours or today's daily run failed. `--dry-run` says what it would run
+and what waits, takes no lock and writes nothing. Every other wake holds `data/wake.lock` (the
+lock of `hub sweep`) for its whole run and writes its time into it; `hub session-open` reads that
+time from the same file.
 
 `hub read write` (`--db PATH`, `--date D` default today, `--model M` required, `--dry-run`,
 `--out-dir DIR` default `out/reads`) composes at most one page a day from the named run
@@ -291,6 +328,9 @@ and never calls a model. Pointing the seam at a mailer and scheduling the send a
 steps outside this repository, and the first real send waits until the morning brief's inbox
 rule that skips `[hub-read]` mail is live. Design: `docs/design/daily-read.md` "Delivery".
 
+In the evening `hub read write` and `hub read send` look for the UTC date, which is already
+tomorrow's, so they need `--date` to find the sweep of the local day.
+
 `hub dry-run count` (`--model M` required, a `claude-...` id; `--date D` default today,
 `--periods N` default 3; `--aliases F` default `data/aliases.yaml`; `--week-ahead-root`,
 `--mv-analyst-root`) is the first part of the dry run of planned app changes (`hub/dry_run/`,
@@ -309,7 +349,8 @@ for the name is a level of the symbol); without the file no name carries over.
 After updating a checkout, run `hub db migrate` from the instance directory: nothing migrates
 on open. The finding writers and `hub pulse write` refuse a store below 0008 with a line naming
 `hub db migrate`, `hub sweep` refuses one below 0012 (`--dry-run` reads either) and
-`hub read write` refuses one below 0012 and `hub read send` (and `settle`) one below 0014;
+`hub read write` refuses one below 0012, `hub read send` (and `settle`) one below 0014 and
+`hub wake` one below 0015;
 `hub producers list` and `hub session-open` still work on it. Below 0011 a pull still pulls but
 skips the IC write check with one line naming `hub db migrate`, and `hub ic writes settle` refuses.
 
@@ -328,13 +369,16 @@ hub/ic_visibility.py the check of recent IC writes against a later pack (visible
 hub/ic_cli.py    argparse wiring for the `hub ic` write verbs
 hub/store.py     SQLite connection, migrations, document revisions, custodian snapshots, backups
 hub/sweep.py     `hub sweep`: the coverage checks, the producers' consume, coverage findings, the run record
+hub/wake.py      `hub wake`: landings, the quiet wait, the daily run, the lock shared with `hub sweep`
 hub/read.py      `hub read write`: the daily read's findings, page, drafter contract and activity
 hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states, a move of destination and settle
-hub/dry_run/     the dry run of planned app changes: reading rules, passages, shapes, alias table, the proposing call, the count; no way to the app
+hub/bars.py      daily closes and split events of one symbol for a year, the last completed session, the N-day functions
+hub/dry_run/     the dry run of planned app changes: reading rules, passages, shapes, alias table, the proposing call, the count; `price_check.py` holds the nine tests of one level, a pure function; no way to the app
 docs/design/     design pages (the daily read, the dry run)
 hub/restore.py   backup restore check (integrity, tables, row counts)
 hub/migrations/  numbered SQL migrations (NNNN_name.sql), shipped as package data
 hub/__main__.py  python -m hub
+scripts/check_bars_source.py asks the live bars provider what `hub/bars.py` assumes; run by hand, never by a test
 tests/           pytest suite
 ROADMAP.md       architecture and phases
 .claude/         shared Claude Code settings (hooks only, no secrets)
@@ -434,6 +478,8 @@ ignore that path.
   date --cue-value YYYY-MM-DD --source investing-hub`; use `table followup add` and `table thread
   touch` for follow-ups and the conversation thread. The binary is `$TABLE_BIN` (default
   `table`); if it is absent, say so in one line and carry on.
+- Before closing a session, name each thing that was settled in it and is not yet applied, ask
+  about the ones that need a yes, apply them with the `hub ic` verbs, and say what stays open.
 - The flow is one way. Put the action text and date in kitchen-table, but never let kitchen-table
   read hub or IC data, and do not paste holdings, values or account names into it.
 

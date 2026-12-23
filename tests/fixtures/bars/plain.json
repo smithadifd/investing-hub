@@ -1,0 +1,36 @@
+{
+  "chart": {
+    "result": [
+      {
+        "meta": {
+          "symbol": "ZQXA",
+          "currency": "USD",
+          "exchangeTimezoneName": "America/New_York",
+          "dataGranularity": "1d",
+          "range": "1y"
+        },
+        "timestamp": [
+          1780925400,
+          1781011800,
+          1781098200,
+          1781184600,
+          1781271000
+        ],
+        "indicators": {
+          "quote": [
+            {
+              "close": [
+                45.0,
+                45.279998779296875,
+                45.5,
+                46.1,
+                46.25
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "error": null
+  }
+}
