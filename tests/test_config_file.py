@@ -95,6 +95,7 @@ def test_a_failure_while_looking_for_the_key_gives_no_reason(tmp_path, monkeypat
         ),
         pytest.param(f"- 1\n- {BAD}", "[1]", id="a list at the top"),
         pytest.param(f"a:\n  b: {BAD}\nc: {BAD}", "a.b", id="twice"),
+        pytest.param(f"note: [{BAD}, {BAD}]", "note[0]", id="twice in a list"),
         pytest.param(f"a: {{b: [1, {BAD}]}}\n{BAD}: 1", "a.b[1]", id="a value before a key"),
         pytest.param(f"note: {'[' * 60}{BAD}{']' * 60}", "note" + "[0]" * 60, id="deep"),
         # The key's own text

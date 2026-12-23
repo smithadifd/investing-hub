@@ -515,8 +515,6 @@ def _validate_history_days(value: int) -> None:
 def resolve_history_days(config_path: Path) -> tuple[int, str]:
     """``pack_pull.history_days`` from config.yaml, else the default; plus a warning text."""
     config = config_file.load(config_path)
-    if config.missing:
-        return DEFAULT_HISTORY_DAYS, ""
     if config.undecodable:
         return DEFAULT_HISTORY_DAYS, (
             f"{config_path} cannot be decoded{config.reason};"

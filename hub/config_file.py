@@ -27,7 +27,8 @@ class ConfigFile:
     """What ``config.yaml`` gave: its data, no file (``missing``), or nothing (``undecodable``).
 
     ``reason`` is `` (bad value at KEY)`` when a value is at fault and its key was found, else
-    empty. It goes directly after "cannot be decoded" in a reader's message.
+    empty. It goes directly after "cannot be decoded" in a reader's message. ``data`` is None
+    unless the file was read, so a reader that treats no file as an empty one need not ask.
     """
 
     data: object = None

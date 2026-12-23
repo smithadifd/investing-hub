@@ -128,8 +128,6 @@ class Settings:
 def resolve_settings(config_path: Path = ic.CONFIG_FILE) -> tuple[Settings, list[str]]:
     """The ``read:`` block of config.yaml, else the defaults; plus one warning per bad value."""
     config = config_file.load(config_path)
-    if config.missing:
-        return Settings(), []
     if config.undecodable:
         return Settings(), [
             f"{config_path} cannot be decoded{config.reason}; using the {CONFIG_SECTION} defaults"

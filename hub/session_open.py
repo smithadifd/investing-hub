@@ -99,8 +99,6 @@ def resolve_stale_days(flag: int | None, config_path: Path = ic.CONFIG_FILE) -> 
     if flag is not None:
         return flag, ""
     config = config_file.load(config_path)
-    if config.missing:
-        return DEFAULT_STALE_DAYS, ""
     if config.undecodable:
         return DEFAULT_STALE_DAYS, (
             f"{config_path} cannot be decoded{config.reason};"
@@ -122,8 +120,6 @@ def resolve_stale_days(flag: int | None, config_path: Path = ic.CONFIG_FILE) -> 
 def resolve_pack_warn_hours(config_path: Path = ic.CONFIG_FILE) -> tuple[float, str]:
     """``session_open.pack_warn_hours`` in config.yaml, else the default; plus a warning text."""
     config = config_file.load(config_path)
-    if config.missing:
-        return DEFAULT_PACK_WARN_HOURS, ""
     if config.undecodable:
         return DEFAULT_PACK_WARN_HOURS, (
             f"{config_path} cannot be decoded{config.reason};"
