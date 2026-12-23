@@ -185,6 +185,19 @@ def test_a_trigger_row_with_another_symbol_stops_the_comparison():
     assert level.not_compared == levels.OTHER_SYMBOL
 
 
+@pytest.mark.parametrize("names", [("AAA", "BBB"), ("BBB", "AAA"), (5, "aaa")])
+def test_one_trigger_row_with_the_symbol_is_enough_beside_another(names):
+    the_pack = pack(alerts=[alert()], recent_triggers=[fired(name) for name in names])
+    (level,) = report(the_pack, closes("5")).alerts
+    assert (level.not_compared, level.remark) == (None, None) and level.facts is not None
+
+
+@pytest.mark.parametrize("names", [("AAA", None), (None, "AAA"), (None, "BBB"), ("BBB", None)])
+def test_one_trigger_row_with_a_null_symbol_makes_it_a_ratio_beside_any_other(names):
+    the_pack = pack(alerts=[alert()], recent_triggers=[fired(name) for name in names])
+    assert report(the_pack).alerts[0].not_compared == levels.IS_RATIO
+
+
 def test_a_trigger_row_of_another_alert_says_nothing():
     the_pack = pack(alerts=[alert()], recent_triggers=[fired("AAA", ident=8)])
     assert report(the_pack).alerts[0].not_compared == levels.STOCK_OR_RATIO
@@ -258,6 +271,47 @@ def test_one_bad_zone_does_not_hide_the_others(bad, why):
 def test_zones_that_are_no_list_cannot_be_read():
     (level,) = report(pack(item(zones={"low": 1}))).levels
     assert level.not_compared == "cannot be read: the zones are not a list"
+
+
+FREE_TEXT = ["my words", "my 12.50", "12 50", "e", ".", "", "12\n", "\u0661\u0662", "1" * 41]
+
+
+@pytest.mark.parametrize("words", FREE_TEXT)
+@pytest.mark.parametrize("titles", [False, True])
+def test_free_text_in_the_place_of_a_price_is_not_shown(words, titles):
+    the_pack = pack(
+        item(target=words, zones=[zone(words, "5"), zone("5", words)]),
+        alerts=[alert(words), alert(words, "percent_up")],
+    )
+    lines = text(the_pack, titles=titles).splitlines()
+    tier = ' "Hidden tier"' if titles else ""
+    assert lines[3:] == [
+        "  target: text, not shown: cannot be read: not a price above zero",
+        f"  zone 1{tier}: low text, not shown, high 5: cannot be read: the low is not a price",
+        f"  zone 2{tier}: low 5, high text, not shown:"
+        " cannot be read: the high is not a price above zero",
+        "alert 1: below text, not shown: cannot be read: not a price above zero",
+        "alert 2: percent_up text, not shown: not a price level",
+    ]
+
+
+@pytest.mark.parametrize("raw", ["12,50", "+-1", "1.2.3", "1E", "1" * 39 + ","])
+def test_a_string_that_looks_like_a_number_is_shown(raw):
+    assert f'  target: "{raw}": cannot be read' in text(pack(item(target=raw)))
+
+
+@pytest.mark.parametrize(
+    "words", ["my words", "Above", "two\nlines", "caf\u00e9", "", "a" * 41, None, 5, ["my words"]]
+)
+@pytest.mark.parametrize("titles", [False, True])
+def test_a_condition_that_is_no_plain_name_is_not_shown(words, titles):
+    out = text(pack(alerts=[alert("5", words)]), titles=titles)
+    assert out.splitlines()[2:] == [
+        "alert 1: a condition that cannot be shown 5: not a price level"
+    ]
+    assert "alert 1: odd_2 5: not a price level" in text(pack(alerts=[alert("5", "odd_2")]))
+    longest = "a" * 40
+    assert f"alert 1: {longest} 5: not" in text(pack(alerts=[alert("5", longest)]))
 
 
 def test_a_large_exponent_is_worked_with_and_not_a_crash():
@@ -589,6 +643,60 @@ def test_the_walk_back_stops_where_the_level_was_not_the_same(db, name):
 def test_an_ambiguous_recorded_row_stops_the_walk(db):
     record(db, pack(ROW, at=on(5)), pack(ROW, ROW, at=on(9)), pack(ROW, at=on(11)))
     assert states(pack(ROW), db, Split(d(8), Decimal(2), Decimal(1))) == [["not-stored"]] * 2
+
+
+GOOD_ITEM = {"target_price": "100", "zones": [["Hidden tier", "90", "95"]]}
+ODD_ITEMS = {
+    "zones a string": {**GOOD_ITEM, "zones": "words"},
+    "zones a number": {**GOOD_ITEM, "zones": 5},
+    "zones true": {**GOOD_ITEM, "zones": True},
+    "zones an object": {**GOOD_ITEM, "zones": {"low": "90"}},
+    "an odd zone": {**GOOD_ITEM, "zones": [*GOOD_ITEM["zones"], "words"]},
+    "a short zone": {**GOOD_ITEM, "zones": [*GOOD_ITEM["zones"], ["T", "1"]]},
+    "an odd bound": {**GOOD_ITEM, "zones": [*GOOD_ITEM["zones"], ["T", 1, "2"]]},
+    "an odd target": {**GOOD_ITEM, "target_price": ["100"]},
+    "no object": [GOOD_ITEM],
+}
+
+
+def rewrite(db, kind, definition):
+    """Replace what was recorded on 06-08 with another definition."""
+    conn = store.connect(db)
+    changed = conn.execute(
+        "UPDATE pack_observations SET definition = ? WHERE kind = ? AND generated_ts LIKE ?",
+        (definition, kind, "2026-06-08%"),
+    )
+    assert changed.rowcount == 1
+    conn.close()
+
+
+@pytest.mark.parametrize("name", ODD_ITEMS)
+def test_an_odd_recorded_item_stops_the_walk_for_its_target_and_zones(db, name):
+    record(db, *(pack(ROW, at=on(day)) for day in (5, 8, 11)))
+    rewrite(db, "watchlist_item", json.dumps(GOOD_ITEM))
+    assert states(pack(ROW), db, SPLIT) == [["stale"]] * 2
+    rewrite(db, "watchlist_item", json.dumps(ODD_ITEMS[name]))
+    assert states(pack(ROW), db, SPLIT) == [["not-stored"]] * 2
+
+
+@pytest.mark.parametrize("content", ["not json", "[" * 200_000, "5", "null"])
+def test_a_recorded_definition_that_cannot_be_read_stops_the_walk(db, content):
+    record(db, *(pack(ROW, at=on(day)) for day in (5, 8, 11)))
+    rewrite(db, "watchlist_item", content)
+    assert states(pack(ROW), db, SPLIT) == [["not-stored"]] * 2
+
+
+@pytest.mark.parametrize(
+    "odd", [{"threshold_value": ["100"]}, {"symbol": {"a": 1}}, {"condition_type": True}, "words"]
+)
+def test_an_odd_recorded_alert_stops_the_walk(db, odd):
+    mine = alert(ident=None)
+    good = {"symbol": "AAA", "condition_type": "below", "threshold_value": "100"}
+    record(db, *(pack(alerts=[mine], at=on(day)) for day in (5, 8, 11)))
+    rewrite(db, "alert", json.dumps(good))
+    assert states(pack(ROW, alerts=[mine]), db, SPLIT)[-1] == ["stale"]
+    rewrite(db, "alert", json.dumps({**good, **odd} if isinstance(odd, dict) else odd))
+    assert states(pack(ROW, alerts=[mine]), db, SPLIT)[-1] == ["not-stored"]
 
 
 def test_the_newest_recorded_pack_must_hold_the_level(db):

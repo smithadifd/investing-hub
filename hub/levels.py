@@ -46,6 +46,12 @@ _COVERED = re.compile(r"[A-Z0-9]+(-[A-Z]{1,2})?(\.[A-Z]{1,4})?")
 _NUMBER = re.compile(r"[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]{1,3})?")
 # The longest number that is read, and how much of a value that cannot be read is shown.
 MAX_SHOWN = 40
+# What a string has to be made of to be shown: a number that cannot be read, or a type of alert.
+# Any other string may be somebody's own words.
+_LIKE_A_NUMBER = re.compile(r"(?=.*[0-9])[0-9.,+eE-]+")
+_LIKE_A_CONDITION = re.compile(r"[a-z0-9_]+")
+HIDDEN_VALUE = "text, not shown"
+HIDDEN_CONDITION = "a condition that cannot be shown"
 # Enough digits to work with any number of that length without rounding it.
 _DIGITS = 3000
 # A split's date is in its exchange's own zone, which is not known, so each date is taken where it
@@ -192,8 +198,12 @@ def _number(raw: Any) -> Decimal | None:
     return Decimal(text) if len(text) <= MAX_SHOWN and _NUMBER.fullmatch(text) else None
 
 
+def _fits(pattern: re.Pattern[str], raw: Any) -> bool:
+    return isinstance(raw, str) and len(raw) <= MAX_SHOWN and pattern.fullmatch(raw) is not None
+
+
 def _shown(raw: Any) -> str:
-    """A stored value, for a line. Never the content of a list or an object."""
+    """A stored value, for a line. Never free text, nor the content of a list or an object."""
     number = _number(raw)
     if number is not None:
         return format(number, "f")
@@ -201,11 +211,12 @@ def _shown(raw: Any) -> str:
         return "none"
     if isinstance(raw, bool):
         return "true" if raw else "false"
-    if not isinstance(raw, int | float | str):
+    if isinstance(raw, str):
+        return f'"{raw}"' if _fits(_LIKE_A_NUMBER, raw) else HIDDEN_VALUE
+    if not isinstance(raw, int | float):
         return "a list or an object"
     text = str(raw)
-    cut = _printable(text[:MAX_SHOWN]) + ("..." if len(text) > MAX_SHOWN else "")
-    return f'"{cut}"' if isinstance(raw, str) else cut
+    return text[:MAX_SHOWN] + ("..." if len(text) > MAX_SHOWN else "")
 
 
 def _symbol_of(row: Any) -> str | None:
@@ -315,10 +326,10 @@ def _stock_or_ratio(row: dict, symbol: str, pack: dict) -> tuple[str | None, str
     ]
     if any(name is None for name in named):
         return IS_RATIO, None
-    if any(not isinstance(name, str) or name.upper() != symbol for name in named):
-        return OTHER_SYMBOL, None
-    if named:
+    if any(isinstance(name, str) and name.upper() == symbol for name in named):
         return None, None
+    if named:
+        return OTHER_SYMBOL, None
     if any(_symbol_of(r) == symbol for section in STOCK_SECTIONS for r in _rows(pack, section)):
         return None, NOT_PROVEN
     return STOCK_OR_RATIO, None
@@ -326,7 +337,7 @@ def _stock_or_ratio(row: dict, symbol: str, pack: dict) -> tuple[str | None, str
 
 def _alert(row: dict, number: int, symbol: str, covered: bool, pack: dict) -> Level:
     condition, raw = row.get("condition_type"), row.get("threshold_value")
-    shown = _printable(condition) if isinstance(condition, str) else "condition cannot be read"
+    shown = condition if _fits(_LIKE_A_CONDITION, condition) else HIDDEN_CONDITION
     if condition == ZONE_CONDITION:
         return Level("alert", number, "", condition=shown, not_compared=FOLLOWS_ZONE)
     level = Level("alert", number, _shown(raw), condition=shown)
@@ -413,6 +424,23 @@ def _date_in(when: Any, zone: timezone) -> date | None:
         return None
 
 
+def _as_recorded(definition: Any) -> bool:
+    """Whether a recorded definition has the form in which the recording writes its values."""
+
+    def text(*values: Any) -> bool:
+        return all(value is None or isinstance(value, str) for value in values)
+
+    if not isinstance(definition, dict):
+        return False
+    zones = definition.get("zones")
+    if not text(definition.get("target_price"), definition.get("threshold_value")):
+        return False
+    return zones is None or (
+        isinstance(zones, list)
+        and all(isinstance(zone, list) and len(zone) == 3 and text(*zone) for zone in zones)
+    )
+
+
 def _stood_since(level: Level, recorded: tuple[Recorded, ...]) -> date | None:
     """The date of the oldest recorded pack in an unbroken run that holds this same level."""
     oldest = None
@@ -421,9 +449,9 @@ def _stood_since(level: Level, recorded: tuple[Recorded, ...]) -> date | None:
             break
         try:
             definition = json.loads(entry.definition)
-        except ValueError:
+        except (ValueError, RecursionError):
             break
-        if not isinstance(definition, dict):
+        if not _as_recorded(definition):
             break
         if level.trace.value not in _values(level.kind, definition):
             break
