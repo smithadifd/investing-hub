@@ -23,6 +23,7 @@ from hub import (
     letter,
     levels,
     levels_check,
+    material,
     observations,
     preflight,
     producers,
@@ -486,7 +487,8 @@ def _producers_list_args(parser: argparse.ArgumentParser) -> None:
     _producer_root_args(parser)
 
 
-def _producer_root_args(parser: argparse.ArgumentParser) -> None:
+def _call_root_args(parser: argparse.ArgumentParser) -> None:
+    """The homes of the two producers that keep a ledger of calls."""
     parser.add_argument(
         "--mv-analyst-root",
         type=Path,
@@ -499,6 +501,10 @@ def _producer_root_args(parser: argparse.ArgumentParser) -> None:
         default=producers.DEFAULT_WEEK_AHEAD_ROOT,
         help="week-ahead home directory (default: %(default)s)",
     )
+
+
+def _producer_root_args(parser: argparse.ArgumentParser) -> None:
+    _call_root_args(parser)
     parser.add_argument(
         "--triage-queue-dir",
         type=Path,
@@ -870,6 +876,39 @@ def cmd_levels(args: argparse.Namespace) -> int:
     )
     print(levels.render(report, titles=args.titles), end="")
     return report.exit_code
+
+
+def _covered_symbol(text: str) -> str:
+    symbol = text.upper()
+    if not text.isascii() or not levels.COVERED.fullmatch(symbol):
+        raise argparse.ArgumentTypeError("a symbol that `hub levels` covers is needed")
+    return symbol
+
+
+def _material_args(parser: argparse.ArgumentParser) -> None:
+    parser.description = (
+        "Print what the hub knows about one symbol. The output is private: it holds the owner's"
+        " own thesis text and watchlist names, and belongs in the room, not in a log."
+    )
+    parser.add_argument(
+        "symbol", type=_covered_symbol, metavar="SYMBOL", help="the symbol, as IC writes it"
+    )
+    _db_path_arg(parser)
+    _call_root_args(parser)
+
+
+def cmd_material(args: argparse.Namespace) -> int:
+    """Lay out what the hub knows about one symbol. Writes nothing, needs no token."""
+    page = material.build(
+        args.symbol,
+        db=args.db,
+        mv_analyst_root=args.mv_analyst_root,
+        week_ahead_root=args.week_ahead_root,
+        fetch=bars.fetch_text,
+        clock=wake.utc_now,
+    )
+    print(page.text, end="")
+    return page.exit_code
 
 
 def _pulse_write_args(parser: argparse.ArgumentParser) -> None:
@@ -1787,6 +1826,11 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
             " --check, --stale and --leave keep notes on levels from before a split",
             cmd_levels,
         ),
+        "material": (
+            "print what the hub knows about one symbol; the output is private and belongs in the"
+            " room, not in a log",
+            cmd_material,
+        ),
         "session-open": ("run the session-open checks", cmd_session_open),
         "sweep": ("say what was checked, then what was found (coverage first)", cmd_sweep),
         "wake": ("run the sweep when an analysis has landed, and once a day", cmd_wake),
@@ -1869,6 +1913,7 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "read send": _read_send_args,
     "letter midweek": _letter_midweek_args,
     "levels": _levels_args,
+    "material": _material_args,
     "session-open": _session_open_args,
     "sweep": _sweep_args,
     "wake": _wake_args,

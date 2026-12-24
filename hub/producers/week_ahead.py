@@ -30,10 +30,13 @@ from hub.producers.common import (
     STATUS_EMPTY,
     STATUS_OK,
     WEEK_AHEAD,
+    Call,
     Candidate,
+    OpenCalls,
     ProducerReport,
     as_iso_date,
     file_mtime_iso,
+    ledger_date,
     truncate,
 )
 
@@ -73,7 +76,7 @@ def read_week_ahead(root: Path | str | None = None) -> tuple[ProducerReport, lis
     candidates: list[Candidate] = []
     calls_path = ledger / "calls.md"
     if calls_path.is_file():
-        candidates.extend(_read_calls(calls_path))
+        candidates.extend(_read_calls(calls_path).candidates)
     beats, notes, degraded = _read_beats(base)
     if degraded:
         status = STATUS_DEGRADED
@@ -87,28 +90,57 @@ def read_week_ahead(root: Path | str | None = None) -> tuple[ProducerReport, lis
     return report, beats
 
 
-def _read_calls(path: Path) -> list[Candidate]:
+def open_calls(root: Path | str | None = None) -> OpenCalls:
+    """The ledger's open calls alone, for ``hub material``.
+
+    Reads one file and writes nothing. The beats are left out: their reader is a script of
+    week-ahead's own, and a page on one symbol has no use for them.
+    """
+    base = Path(root) if root is not None else DEFAULT_WEEK_AHEAD_ROOT
+    if not base.is_dir():
+        return OpenCalls([], not_read="the week-ahead folder is missing")
+    path = base / "ledger" / "calls.md"
+    if not path.is_file():
+        return OpenCalls([], not_read="ledger/calls.md is missing")
+    return _read_calls(path)
+
+
+def _resolved(cells: list[str]) -> bool:
+    return len(cells) > 3 and cells[3].lower() in _RESOLVED_STATES
+
+
+def _read_calls(path: Path) -> OpenCalls:
     """Each open call row in ``ledger/calls.md`` becomes one candidate."""
     out: list[Candidate] = []
+    odd: list[str] = []
+    columns = 0
     in_table = False
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if _TABLE_HEADERS.match(line):
             in_table = True
+            columns = len(line.strip("|").split("|"))
             continue
         if in_table and _HEADER_SEPARATOR.match(line):
             continue
         if in_table and line.startswith("|"):
             cells = [c.strip() for c in line.strip("|").split("|")]
             if len(cells) < 4:
+                odd.append(line)
                 continue
-            made, call, resolves_by, status_value = cells[0], cells[1], cells[2], cells[3]
+            # The shape before the status: with too many cells the fourth may be part of the call.
+            whole = len(cells) <= columns
+            if not whole:
+                odd.append(line)
+            made, call, resolves_by = cells[0], cells[1], cells[2]
             made_iso = as_iso_date(made)
             resolves_iso = as_iso_date(resolves_by)
             if made_iso is None and resolves_iso is None:
+                if whole and not _resolved(cells):
+                    odd.append(line)
                 continue
             # Open calls are the ones the ledger says are not yet resolved.
-            if status_value.strip().lower() in _RESOLVED_STATES:
+            if _resolved(cells):
                 continue
             out.append(
                 Candidate(
@@ -124,13 +156,18 @@ def _read_calls(path: Path) -> list[Candidate]:
                     # are what the ledger never rewrites.
                     source_id=f"{made.strip()} {call.strip()}".strip(),
                     deadline=resolves_by.strip() if resolves_iso is not None else None,
+                    call=Call(call, ledger_date(made), resolves_by) if whole else None,
                 )
             )
             continue
         # A blank line or non-table line ends the table block.
         if in_table and not line.startswith("|"):
             in_table = False
-    return out
+        elif columns and line.startswith("|"):  # after the block's end, but like a row of it
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if as_iso_date(cells[0]) is not None and (len(cells) > columns or not _resolved(cells)):
+                odd.append(line)
+    return OpenCalls(out, tuple(odd), "" if columns else "ledger/calls.md has no table of calls")
 
 
 def _read_beats(base: Path) -> tuple[list[Beat], list[str], bool]:

@@ -33,6 +33,60 @@ WA_TEMPLATE = FIXTURES / "week-ahead"
 TQ_TEMPLATE = FIXTURES / "triage-queue"
 
 
+def test_a_row_with_too_many_cells_gives_the_candidates_it_gave(tmp_path):
+    """What the sweep and `hub producers list` get, for odd rows too, in the order of the file."""
+    (tmp_path / "ledger").mkdir()
+    rows = [
+        "2026-06-01 | QQA rises | 2026-07-01 | open | -",
+        "2026-06-02 | QQB over 5 | or under 4 | miss | 2026-07-01 | open | -",
+        "2026-06-03 | QQC over 5 | or under 4 | 2026-07-01 | open | -",
+        "2026-06-04 | QQD falls | 2026-07-01 | hit | -",
+        "2026-06-05 | QQE rises | 2026-07-01 | open | -",
+    ]
+    head = "| Made | Call | Resolves by | Status | Resolution |\n|---|---|---|---|---|\n"
+    text = head + "".join(f"| {row} |\n" for row in rows)
+    (tmp_path / "ledger" / "calls.md").write_text(text, encoding="utf-8")
+    found = producers.week_ahead_candidates(tmp_path).candidates
+    assert [(c.source_id, c.call is None) for c in found] == [
+        ("2026-06-01 QQA rises", False),
+        ("2026-06-03 QQC over 5", True),
+        ("2026-06-05 QQE rises", False),
+    ]
+
+
+def test_an_index_that_lacks_a_section_still_gives_its_candidates(tmp_path):
+    (tmp_path / "index").mkdir()
+    text = (
+        "## Past due\n\nNone.\n\n## Open, with a resolution date\n\n"
+        "| Resolves by | Guest | Call | Made | Where it stands |\n|---|---|---|---|---|\n"
+        "| 2026-08-01 | Guest | QQA over 5 | or under 4 | 2026-06-08 | - |\n"
+        "| 2026-08-01 | Guest | QQB rises | 2026-06-08 | - |\n"
+    )
+    (tmp_path / "index" / "calls.md").write_text(text, encoding="utf-8")
+    found = producers.mv_analyst_candidates(tmp_path).candidates
+    assert [c.source_id for c in found] == ["Guest \u2014 QQA over 5", "Guest \u2014 QQB rises"]
+
+
+def test_a_row_with_a_cell_that_reads_made_changes_no_candidate(tmp_path):
+    """It gives none, as before, and the rows after it are still measured by the real header."""
+    (tmp_path / "index").mkdir()
+    text = (
+        "## Open, with a resolution date\n\n"
+        "| Resolves by | Guest | Call | Made | Where it stands |\n|---|---|---|---|---|\n"
+        "| 2026-08-01 | Guest | QQA rises | 2026-06-08 | - |\n"
+        "| 2026-08-01 | Guest | QQB over 5 | made | 2026-06-08 | x | y |\n"
+        "| 2026-08-01 | Guest | QQC over 5 | or under 4 | 2026-06-08 | - |\n"
+        "| 2026-08-01 | Guest | QQD falls | 2026-06-08 | - |\n"
+    )
+    (tmp_path / "index" / "calls.md").write_text(text, encoding="utf-8")
+    found = producers.mv_analyst_candidates(tmp_path).candidates
+    assert [(c.source_id, c.call is None) for c in found] == [
+        ("Guest \u2014 QQA rises", False),
+        ("Guest \u2014 QQC over 5", True),
+        ("Guest \u2014 QQD falls", False),
+    ]
+
+
 @pytest.fixture
 def fresh_db(tmp_path):
     """A migrated hub.db in a temp directory the tests own."""

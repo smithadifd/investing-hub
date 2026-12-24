@@ -97,6 +97,19 @@ class ThemeAxis:
 
 
 @dataclass(frozen=True)
+class Call:
+    """One open call as its ledger states it, whole.
+
+    A candidate's ``summary`` is clipped; ``hub material`` prints the call from here.
+    """
+
+    text: str
+    made: str | None  # an ISO date; None when the cell holds none
+    resolves_by: str  # the cell as written, whether it is a date or not
+    speaker: str = ""
+
+
+@dataclass(frozen=True)
 class Candidate:
     """One stage-0 finding from a producer, ready to score in the sweep.
 
@@ -130,6 +143,23 @@ class Candidate:
     record_key: str = ""
     # A ``theme_axis`` candidate's structured board fields; not part of its evidence.
     axis: ThemeAxis | None = None
+    # An ``open_call`` candidate's whole call; not part of its evidence. None when the row has more
+    # cells than its table, so that it is not known where the call ends.
+    call: Call | None = None
+
+
+@dataclass(frozen=True)
+class OpenCalls:
+    """What one ledger of calls holds, for a reader that has to tell "none" from "not read"."""
+
+    candidates: list[Candidate]
+    odd_rows: tuple[str, ...] = ()  # rows that may be an open call and cannot be read as one
+    not_read: str = ""  # why the ledger does not count as read
+
+
+def ledger_date(value: str) -> str | None:
+    """The date a ledger cell holds, as ``YYYY-MM-DD``; None when it holds none."""
+    return value.strip() if as_iso_date(value) is not None else None
 
 
 def candidate_evidence(candidate: Candidate) -> dict[str, str]:

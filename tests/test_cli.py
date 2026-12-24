@@ -40,6 +40,7 @@ SURFACE_COMMANDS = [
     "read send",
     "letter midweek",
     "levels",
+    "material",
     "session-open",
     "sweep",
     "wake",

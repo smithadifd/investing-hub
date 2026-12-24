@@ -50,11 +50,14 @@ from hub.producers.common import (
     STATUS_EMPTY,
     STATUS_OK,
     AxisPosition,
+    Call,
     Candidate,
+    OpenCalls,
     ProducerReport,
     ThemeAxis,
     as_iso_date,
     file_mtime_iso,
+    ledger_date,
     truncate,
 )
 
@@ -66,9 +69,8 @@ _BEAT_LINE = re.compile(r"^\*\*(.+?)\*\*")
 _WEIGHT_HEADINGS = {"lead", "standing", "watch", "skip"}
 # The generated index moves a call between these sections; its finding kind never changes.
 _CALL_SECTIONS = {
-    "overdue",
-    "open, with a resolution date",
-    "open, with no resolution date",
+    heading.lower(): heading
+    for heading in ("Overdue", "Open, with a resolution date", "Open, with no resolution date")
 }
 _TABLE_SEPARATOR = re.compile(r"^[\s:|-]*$")
 # An axis block on the curated positions board: `## Title`, a `` `slug` `` line
@@ -90,7 +92,7 @@ def mv_analyst_candidates(root: Path | str | None = None) -> ProducerReport:
     candidates.extend(_episode_done_candidates(base))
     calls_index = base / "index" / "calls.md"
     if calls_index.is_file():
-        candidates.extend(_read_calls_index(calls_index))
+        candidates.extend(_read_calls_index(calls_index).candidates)
     attention_index = base / "index" / "attention.md"
     if attention_index.is_file():
         candidates.extend(_read_attention_index(attention_index))
@@ -155,35 +157,66 @@ def _episode_done_candidates(base: Path) -> list[Candidate]:
     return out
 
 
-def _read_calls_index(path: Path) -> list[Candidate]:
+def open_calls(root: Path | str | None = None) -> OpenCalls:
+    """The open podcast calls alone, for ``hub material``. Reads one file and writes nothing."""
+    base = Path(root) if root is not None else DEFAULT_MV_ANALYST_ROOT
+    if not base.is_dir():
+        return OpenCalls([], not_read="the mv-analyst folder is missing")
+    path = base / "index" / "calls.md"
+    if not path.is_file():
+        return OpenCalls([], not_read="index/calls.md is missing")
+    return _read_calls_index(path)
+
+
+def _read_calls_index(path: Path) -> OpenCalls:
     """One candidate per open call row in ``index/calls.md``, ``as_of`` the Made date."""
     fallback = file_mtime_iso(path)
     out: list[Candidate] = []
+    odd: list[str] = []
+    columns = 0
+    present: set[str] = set()  # the open sections that are there
+    headed: set[str] = set()  # those whose table header has been read
+    complete: set[str] = set()  # those with their table header, or an "Overdue" that is empty
     section: str | None = None
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if line.startswith("## ") and not line.startswith("### "):
             heading = line[3:].strip().lower()
             section = heading if heading in _CALL_SECTIONS else None
+            if section is not None:
+                present.add(section)
             continue
+        if section == "overdue" and line == "None.":
+            complete.add(section)
         if section is None or not line.startswith("|"):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
         if not cells or all(_TABLE_SEPARATOR.fullmatch(c) for c in cells):
             continue  # header separator row
         if any(c.lower() == "made" for c in cells):
-            continue  # the table's own header row
+            if section in headed:
+                odd.append(line)  # a call with such a cell, not a second header
+            else:
+                headed.add(section)
+                columns = len(cells)
+                complete.add(section)
+            continue  # neither gives a candidate
         deadline = ""
         if section == "open, with no resolution date":
             if len(cells) < 3:
+                odd.append(line)
                 continue
             guest, call, made = cells[0], cells[1], cells[2]
             extra = ""
         else:
             if len(cells) < 4:
+                odd.append(line)
                 continue
             deadline, guest, call, made = cells[0], cells[1], cells[2], cells[3]
             extra = f" (was due {deadline})" if section == "overdue" else f" (resolves {deadline})"
+        whole = len(cells) <= columns
+        if not whole:
+            odd.append(line)
         out.append(
             Candidate(
                 producer=MV_ANALYST,
@@ -194,9 +227,24 @@ def _read_calls_index(path: Path) -> list[Candidate]:
                 as_of=as_iso_date(made) or fallback,
                 source_id=f"{guest} — {call}",
                 deadline=deadline if as_iso_date(deadline) is not None else None,
+                call=Call(call, ledger_date(made), deadline, guest) if whole else None,
             )
         )
-    return out
+    return OpenCalls(out, tuple(odd), _index_gap(present, complete))
+
+
+def _index_gap(present: set[str], complete: set[str]) -> str:
+    """Why the index does not count as read; empty when all its open sections are whole.
+
+    The generator always writes all three, each with its table header, except that an empty
+    "Overdue" holds the line ``None.``.
+    """
+    for key, heading in _CALL_SECTIONS.items():
+        if key not in present:
+            return f'index/calls.md has no section "{heading}"'
+        if key not in complete:
+            return f'index/calls.md has no table header in "{heading}"'
+    return ""
 
 
 def _read_attention_index(path: Path) -> list[Candidate]:
