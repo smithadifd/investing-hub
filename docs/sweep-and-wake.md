@@ -45,8 +45,7 @@ run, no file. In the same transaction a real run stores what the daily read need
 fields and never the truncated summary (`theme_axes` on the run, keyed by slug), and `read_inputs`
 on the run (the views, and the fresh pack's held symbols, events, firings and playbook triggers).
 A run that did not read mv-analyst whole stores no theme state, so a change of the board is found
-by the next whole run. When a read was already made from an earlier run of the same date, that
-run's state is kept.
+by the next whole run. A change that a read had already found is not found again by that run.
 
 `hub wake` (`--db PATH`, the three producer root overrides, `--dry-run`) is made for a scheduler to
 run often; this repository schedules nothing. It reads the "finished" markers in `state/done/` of

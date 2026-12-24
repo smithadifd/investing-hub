@@ -308,6 +308,25 @@ def _check(name: str, status: str, summary: str, lines: tuple[str, ...] = ()) ->
     return sweep.Check(name, status, summary, lines)
 
 
+def _found_since(conn: sqlite3.Connection, key: str, since: str) -> bool:
+    """Whether a read of a date after ``since`` and before this key's date found this transition.
+
+    A rerun that did not read mv-analyst whole leaves its date without theme state, so a later run
+    is compared with an older state again, also for a change that was found in between.
+    """
+    subject, on, transition = key.rsplit("|", 2)
+    rows = conn.execute(
+        "SELECT subject_key FROM findings WHERE kind = ? AND source_identity = ?",
+        (THEME_VS_THESIS, SOURCE_IDENTITY),
+    )
+    for row in rows:
+        other, _, tail = row["subject_key"].rpartition("|")
+        other, _, found_on = other.rpartition("|")
+        if (other, tail) == (subject, transition) and since < found_on < on:
+            return True
+    return False
+
+
 def derive_themes(
     conn: sqlite3.Connection, run: Run, views: list[dict]
 ) -> tuple[sweep.Check, list[ReadFinding]]:
@@ -360,6 +379,9 @@ def derive_themes(
             unmapped += 1
             continue
         for view in mapped:
+            key = _change_key(f"{slug}|{view['id']}", then_state, now_state, run.date)
+            if _found_since(conn, key, prior_date):
+                continue
             evidence = {
                 "view_id": view["id"],
                 "view": view,
@@ -378,7 +400,7 @@ def derive_themes(
             found.append(
                 ReadFinding(
                     THEME_VS_THESIS,
-                    _change_key(f"{slug}|{view['id']}", then_state, now_state, run.date),
+                    key,
                     f"theme {slug} moved; view {view['id']} maps it",
                     evidence,
                     theme=theme,

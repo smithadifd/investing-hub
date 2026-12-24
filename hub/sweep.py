@@ -1021,11 +1021,6 @@ def _apply_reads(
 
 
 def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
-    """Store the run; a rerun of the date replaces it.
-
-    One thing stays: when the rerun has no theme state and a read was already made from the
-    earlier run (``activity``), that run's state is kept, so its changes are not found again.
-    """
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     evidence = {
         # Candidate outcomes live only in the append-only sweep_reads table.
@@ -1046,8 +1041,7 @@ def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
         " checks = excluded.checks, observations = excluded.observations,"
         " evidence = excluded.evidence, baseline_name = excluded.baseline_name,"
         " pack_generation = excluded.pack_generation, last_run_at = excluded.last_run_at,"
-        " runs = sweep_runs.runs + 1, theme_axes = COALESCE(excluded.theme_axes,"
-        " CASE WHEN sweep_runs.activity IS NOT NULL THEN sweep_runs.theme_axes END),"
+        " runs = sweep_runs.runs + 1, theme_axes = excluded.theme_axes,"
         " read_inputs = excluded.read_inputs",
         (
             sweep.name,

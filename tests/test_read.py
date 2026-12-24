@@ -320,15 +320,17 @@ def test_a_theme_change_while_the_source_is_not_read_whole_is_found_afterwards(d
     assert _theme_findings(db, 5) == []
 
 
+@pytest.mark.parametrize("reruns", [1, 2])
 @pytest.mark.parametrize("was_read", [True, False])
 def test_a_later_run_of_the_day_that_is_not_whole_neither_loses_nor_doubles_a_theme_change(
-    db, tmp_path, roots, was_read
+    db, tmp_path, roots, was_read, reruns
 ):
     _two_days(db, tmp_path, roots, move=True)
     if was_read:
         _read(db, tmp_path)
     _calls_index(roots, whole=False)
-    _sweep_day(db, tmp_path, roots, 0, hours=3)
+    for n in range(reruns):
+        _sweep_day(db, tmp_path, roots, 0, hours=3 + n)
     _calls_index(roots, whole=True)
     _sweep_day(db, tmp_path, roots, 1)
     # A read has queued the change of day two; without one it is found on the next whole day.
