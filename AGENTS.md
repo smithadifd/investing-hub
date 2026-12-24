@@ -56,6 +56,7 @@ hub levels --check [--max N] [--db PATH]  # ask the price source about splits an
 hub levels --stale [--titles] [--db PATH]  # the open notes, and the symbols the last check did not check; no network call
 hub levels --leave ID [--db PATH]  # close one note: the level stays as it is
 hub material SYMBOL [--db PATH] [--mv-analyst-root R] [--week-ahead-root R]  # one page on one symbol: thesis, changes, levels, firings, open calls; private output; writes nothing
+hub owed list|add|ask|cannot|done|drop  # what calls for the owner to act and is still open; read docs/owed.md before you run or change it (private output)
 hub ic pull [--max-age H] [--db PATH]  # fetch the context pack into data/ic/ (IC_API_TOKEN) and check recent IC writes against it; no-op if the cache is younger than H hours
 hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TOKEN only, refuses a write-capable token, records observations
 hub ic show [--counts]     # counts-only view of the cached context pack
@@ -220,6 +221,7 @@ ignore that path.
   date --cue-value YYYY-MM-DD --source investing-hub`; use `table followup add` and `table thread
   touch` for follow-ups and the conversation thread. The binary is `$TABLE_BIN` (default
   `table`); if it is absent, say so in one line and carry on.
+- When the `owed:` line of `hub session-open` names `hub owed ask`, run it, ask Andrew and record his answer.
 - Before closing a session, name each thing that was settled in it and is not yet applied, ask
   about the ones that need a yes, apply them with the `hub ic` verbs, and say what stays open.
 - The flow is one way. Put the action text and date in kitchen-table, but never let kitchen-table

@@ -324,6 +324,13 @@ def _levels_section(conn: sqlite3.Connection, now: datetime, zone: tzinfo | None
     return levels_check.status_lines(conn, now, zone)
 
 
+def _owed_section(conn: sqlite3.Connection, now: datetime, zone: tzinfo | None) -> list[str]:
+    """How many items call for the owner to act, how many are due, and what is unread."""
+    from hub import owed  # it imports this module, by way of hub.wake
+
+    return owed.status_lines(conn, now, zone)
+
+
 def _stale_section(conn: sqlite3.Connection, now: datetime, stale_days: int) -> list[str]:
     stale = []
     for doc in store.list_documents(conn):
@@ -440,6 +447,7 @@ def _store_sections(
         ("read deliveries", lambda: _read_deliveries_section(conn)),
         ("wake", lambda: _wake_section(conn, now, zone)),
         ("levels", lambda: _levels_section(conn, now, zone)),
+        ("owed", lambda: _owed_section(conn, now, zone)),
         ("documents", lambda: _stale_section(conn, now, days)),
     ):
         try:

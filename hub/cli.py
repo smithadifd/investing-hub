@@ -25,6 +25,7 @@ from hub import (
     levels_check,
     material,
     observations,
+    owed,
     preflight,
     producers,
     pulse,
@@ -909,6 +910,135 @@ def cmd_material(args: argparse.Namespace) -> int:
     )
     print(page.text, end="")
     return page.exit_code
+
+
+def _iso_day(text: str) -> _date:
+    try:
+        day = _date.fromisoformat(text)
+    except ValueError:
+        day = None
+    if day is None or day.isoformat() != text:
+        raise argparse.ArgumentTypeError("a date written YYYY-MM-DD is needed")
+    return day
+
+
+def _owed_list_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "--titles",
+        action="store_true",
+        help="also show names, rules, actions, symbols and reasons (hidden by default)",
+    )
+
+
+def _owed_add_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "--alert",
+        required=True,
+        metavar="NAME",
+        help="the full name of one alert in the cached pack",
+    )
+
+
+def _owed_id_args(parser: argparse.ArgumentParser) -> None:
+    _db_path_arg(parser)
+    parser.add_argument(
+        "id", type=_whole_number, metavar="ID", help="the number that `hub owed list` prints"
+    )
+
+
+def _owed_cannot_args(parser: argparse.ArgumentParser) -> None:
+    _owed_id_args(parser)
+    parser.add_argument("--reason", metavar="TEXT", help="why; shown only by `list --titles`")
+    parser.add_argument(
+        "--until",
+        type=_iso_day,
+        metavar="DATE",
+        help=f"ask again on this day (default: {owed.CANNOT_DAYS} days ahead)",
+    )
+
+
+def _owed(name: str, db: Path, act: Callable[[sqlite3.Connection], int]) -> int:
+    """Run one of the owed commands on an existing store. None of them asks the network."""
+    name = f"owed {name}"
+    try:
+        conn = _open_existing(name, db)
+        if isinstance(conn, int):
+            return conn
+        try:
+            store.require_schema(conn, owed.SCHEMA_VERSION, name)
+            return act(conn)
+        finally:
+            conn.close()
+    except (
+        levels_check.PackError,
+        store.StoreError,
+        sqlite3.Error,
+        OSError,
+        UnicodeEncodeError,  # a text the store cannot hold
+    ) as exc:
+        return _fail(name, exc)
+
+
+def cmd_owed_list(args: argparse.Namespace) -> int:
+    """Read the new recorded packs, then list what is open."""
+    return _owed(
+        "list",
+        args.db,
+        lambda conn: owed.show_list(conn, now=wake.utc_now(), titles=args.titles, show=print),
+    )
+
+
+def cmd_owed_add(args: argparse.Namespace) -> int:
+    """Remember one alert of the cached pack that the owner names."""
+
+    def act(conn: sqlite3.Connection) -> int:
+        ident, ask_on = owed.add_alert(conn, args.alert, now=wake.utc_now())
+        print(f"item {ident} is open; not asked about before {ask_on}")
+        return 0
+
+    return _owed("add", args.db, act)
+
+
+def cmd_owed_ask(args: argparse.Namespace) -> int:
+    """Read the new recorded packs, then ask one question about everything that is due."""
+    return _owed("ask", args.db, lambda conn: owed.ask(conn, now=wake.utc_now(), show=print))
+
+
+def cmd_owed_cannot(args: argparse.Namespace) -> int:
+    """Store that the owner cannot act now, and print the commands that would change the order."""
+    return _owed(
+        "cannot",
+        args.db,
+        lambda conn: owed.cannot(
+            conn,
+            args.id,
+            reason=args.reason,
+            until=args.until,
+            now=wake.utc_now(),
+            show=print,
+        ),
+    )
+
+
+def _owed_close(name: str, args: argparse.Namespace, outcome: str) -> int:
+    def act(conn: sqlite3.Connection) -> int:
+        owed.close(conn, args.id, outcome, now=wake.utc_now())
+        print(f"item {args.id} ended: {outcome}")
+        return 0
+
+    return _owed(name, args.db, act)
+
+
+def cmd_owed_done(args: argparse.Namespace) -> int:
+    """End one item: the owner acted."""
+    return _owed_close("done", args, owed.DONE)
+
+
+def cmd_owed_drop(args: argparse.Namespace) -> int:
+    """End one item: it is no longer relevant."""
+    return _owed_close("drop", args, owed.DROPPED)
 
 
 def _pulse_write_args(parser: argparse.ArgumentParser) -> None:
@@ -1800,6 +1930,21 @@ COMMANDS: dict[str | None, dict[str, tuple[str, Callable[[argparse.Namespace], i
             cmd_producers_list,
         ),
     },
+    "owed": {
+        "list": ("list what calls for the owner to act and is open", cmd_owed_list),
+        "add": ("remember an alert that the owner names", cmd_owed_add),
+        "ask": (
+            "ask one question about everything that is due; the output is private",
+            cmd_owed_ask,
+        ),
+        "cannot": (
+            "record that the owner cannot act now, and print the commands that would"
+            " change the order",
+            cmd_owed_cannot,
+        ),
+        "done": ("end an item: the owner acted", cmd_owed_done),
+        "drop": ("end an item: it is no longer relevant", cmd_owed_drop),
+    },
     "pulse": {
         "write": ("draft today's book section into out/book/<date>.md", cmd_pulse_write),
     },
@@ -1908,6 +2053,12 @@ ARGUMENTS: dict[str, Callable[[argparse.ArgumentParser], None]] = {
     "custodian import": _custodian_import_args,
     "custodian list": _db_path_arg,
     "producers list": _producers_list_args,
+    "owed list": _owed_list_args,
+    "owed add": _owed_add_args,
+    "owed ask": _db_path_arg,
+    "owed cannot": _owed_cannot_args,
+    "owed done": _owed_id_args,
+    "owed drop": _owed_id_args,
     "pulse write": _pulse_write_args,
     "read write": _read_write_args,
     "read send": _read_send_args,
