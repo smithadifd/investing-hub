@@ -67,6 +67,26 @@ def test_an_index_that_lacks_a_section_still_gives_its_candidates(tmp_path):
     assert [c.source_id for c in found] == ["Guest \u2014 QQA over 5", "Guest \u2014 QQB rises"]
 
 
+def test_a_row_with_a_cell_that_reads_made_changes_no_candidate(tmp_path):
+    """It gives none, as before, and the rows after it are still measured by the real header."""
+    (tmp_path / "index").mkdir()
+    text = (
+        "## Open, with a resolution date\n\n"
+        "| Resolves by | Guest | Call | Made | Where it stands |\n|---|---|---|---|---|\n"
+        "| 2026-08-01 | Guest | QQA rises | 2026-06-08 | - |\n"
+        "| 2026-08-01 | Guest | QQB over 5 | made | 2026-06-08 | x | y |\n"
+        "| 2026-08-01 | Guest | QQC over 5 | or under 4 | 2026-06-08 | - |\n"
+        "| 2026-08-01 | Guest | QQD falls | 2026-06-08 | - |\n"
+    )
+    (tmp_path / "index" / "calls.md").write_text(text, encoding="utf-8")
+    found = producers.mv_analyst_candidates(tmp_path).candidates
+    assert [(c.source_id, c.call is None) for c in found] == [
+        ("Guest \u2014 QQA rises", False),
+        ("Guest \u2014 QQC over 5", True),
+        ("Guest \u2014 QQD falls", False),
+    ]
+
+
 @pytest.fixture
 def fresh_db(tmp_path):
     """A migrated hub.db in a temp directory the tests own."""

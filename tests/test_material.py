@@ -934,6 +934,22 @@ def test_an_overdue_section_with_its_table_is_read(world):
     assert (code, lines[1]) == (0, f"{PODCASTS}: none")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        podcasts("2026-08-01 | Guest One | ZQX over 5 | made | 2026-06-08 | -"),
+        podcasts(undated=["Guest One | ZQX over 5 | made | 2026-06-08 | -"]),
+    ],
+    ids=["dated", "undated"],
+)
+def test_a_row_with_a_cell_that_reads_made_is_no_second_header(world, text):
+    world.podcasts(text)
+    code, lines = world.section(5)
+    reason = "not read: rows that contain it and cannot be read: 1"
+    assert (code, lines[1]) == (1, f"{PODCASTS}: {reason}")
+    assert f"{PODCASTS}: none" not in lines
+
+
 # --- 9. the price source --------------------------------------------------------------------
 
 

@@ -175,6 +175,7 @@ def _read_calls_index(path: Path) -> OpenCalls:
     odd: list[str] = []
     columns = 0
     present: set[str] = set()  # the open sections that are there
+    headed: set[str] = set()  # those whose table header has been read
     complete: set[str] = set()  # those with their table header, or an "Overdue" that is empty
     section: str | None = None
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -193,9 +194,13 @@ def _read_calls_index(path: Path) -> OpenCalls:
         if not cells or all(_TABLE_SEPARATOR.fullmatch(c) for c in cells):
             continue  # header separator row
         if any(c.lower() == "made" for c in cells):
-            columns = len(cells)
-            complete.add(section)
-            continue  # the table's own header row
+            if section in headed:
+                odd.append(line)  # a call with such a cell, not a second header
+            else:
+                headed.add(section)
+                columns = len(cells)
+                complete.add(section)
+            continue  # neither gives a candidate
         deadline = ""
         if section == "open, with no resolution date":
             if len(cells) < 3:
