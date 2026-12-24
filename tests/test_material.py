@@ -89,9 +89,9 @@ def weekly(*rows):
     return "# Made-up ledger\n\n" + head + "".join(f"| {row} |\n" for row in rows)
 
 
-def podcasts(*dated, undated=()):
+def podcasts(*dated, undated=(), overdue="None."):
     head = "| Resolves by | Guest | Call | Made | Where it stands |\n|---|---|---|---|---|\n"
-    text = "## Open, with a resolution date\n\n" + head
+    text = f"## Overdue\n\n{overdue}\n\n## Open, with a resolution date\n\n" + head
     text += "".join(f"| {row} |\n" for row in dated)
     text += "\n## Open, with no resolution date\n\n| Guest | Call | Made | Where it stands |\n"
     return text + "|---|---|---|---|\n" + "".join(f"| {row} |\n" for row in undated)
@@ -235,7 +235,7 @@ watchlist "Made-up list"
   > First line.
   > Second line.
 thesis documents:
-view "Made-up view" (document made-up-doc, revised 2026-05-02)
+view "Made-up view" (document "made-up-doc", revised 2026-05-02)
   > Claim: A made-up claim.
   > Watching: ZQX
   > Confirms when: ZQX rs20 >= 2.50
@@ -245,8 +245,8 @@ view "Made-up view" (document made-up-doc, revised 2026-05-02)
 writes to the app:
   2026-06-01 UPDATE_WATCHLIST_ITEM: notes, thesis
 revisions of the documents above:
-  made-up-doc revision 2, 2026-05-02, session "made-up-session"
-  made-up-doc revision 1, 2026-05-01, session "made-up-session"
+  "made-up-doc" revision 2, 2026-05-02, session "made-up-session"
+  "made-up-doc" revision 1, 2026-05-01, session "made-up-session"
 
 ## 3. Levels
 symbol: ZQX
@@ -371,7 +371,7 @@ def test_a_document_that_cannot_be_read_is_not_none(world):
     conn.close()
     code, page = world.run()
     found = sections(page)
-    reason = "not read: unknown revision None of document: made-up-empty"
+    reason = 'not read: document "made-up-empty": it has no revision'
     assert code == 1 and found[1][1] == f"thesis documents: {reason}"
     assert found[2][1] == f"revisions of the documents above: {reason}"
 
@@ -406,7 +406,7 @@ def test_a_thesis_that_is_no_text_is_not_read(world):
         (lambda w: w.weekly("# ZQX\n"), WEEKLY, "ledger/calls.md has no table of calls"),
         (lambda w: (w.mv / "index" / "calls.md").unlink(), PODCASTS, "index/calls.md is missing"),
         (lambda w: w.mv.rename(w.root / "gone"), PODCASTS, "the mv-analyst folder is missing"),
-        (lambda w: w.podcasts("# ZQX\n"), PODCASTS, "index/calls.md has no section of open calls"),
+        (lambda w: w.podcasts("# ZQX\n"), PODCASTS, 'index/calls.md has no section "Overdue"'),
     ],
     ids=["ledger", "week-ahead", "no table", "index", "mv-analyst", "no section"],
 )
@@ -467,7 +467,7 @@ def test_a_row_of_the_podcast_index_that_cannot_be_read_is_not_none(world, text)
 
 @pytest.mark.parametrize(
     "row",
-    ["2026-06-05 | ZQX over 5 | 2026-07-01 | hit | a | b", "soon | ZQX over 5 | - | miss | -"],
+    ["2026-06-05 | ZQX over 5 | 2026-07-01 | hit | a", "soon | ZQX over 5 | - | miss | -"],
 )
 def test_a_resolved_call_is_no_open_point(world, row):
     world.weekly(weekly(row) + f"\n| 2026-06-05 | ZQX | - | hit | {row[:4]} |\n")
@@ -685,9 +685,9 @@ def test_views_that_are_not_shown_are_counted(world):
     code, lines = world.section(1)
     assert code == 0 and lines[1:] == [
         "thesis documents:",
-        "document made-up-doc: malformed views that contain it, not shown: 1",
-        "document made-up-doc: views marked to be skipped that contain it, not shown: 1",
-        "document made-up-prose contains it and has no view heading; not shown",
+        'document "made-up-doc": malformed views that contain it, not shown: 1',
+        'document "made-up-doc": views marked to be skipped that contain it, not shown: 1',
+        'document "made-up-prose" contains it and has no view heading; not shown',
     ]
 
 
@@ -739,7 +739,7 @@ def test_open_writes_come_first_and_no_old_value_is_printed(world):
         *[f"  2026-06-{day:02d} UPDATE_WATCHLIST_ITEM{names}" for day in (7, 6, 5, 4, 3)],
         "revisions of the documents above:",
         *[
-            f'  made-up-doc revision {n}, 2026-05-{n:02d}, session "made-up-session"'
+            f'  "made-up-doc" revision {n}, 2026-05-{n:02d}, session "made-up-session"'
             for n in (4, 3, 2)
         ],
     ]
@@ -809,10 +809,10 @@ def test_the_newest_ten_firings_and_how_many_more(world):
         pack(recent_triggers=[fired("odd"), *rows, fired(symbol="ZQXA"), "odd", fired(symbol=5)])
     )
     code, lines = world.section(4)
-    assert code == 0 and lines == [
+    assert code == 1 and lines == [
         *[f'  2026-06-{day:02d} 15:00 UTC "Made-up alert"' for day in range(11, 1, -1)],
         "  and 2 more",
-        "rows without a readable symbol: 2",
+        "not read: rows without a readable symbol: 2",
     ]
 
 
@@ -832,6 +832,106 @@ def test_a_firing_on_a_ratio_is_marked_by_the_rule_of_the_levels(world):
         f'{at} "Stock"',
         f'{at} "Both"; this alert is on a ratio',
     ]
+
+
+NO_KEY = {"alert_id": 7, "alert_name": "No key", "triggered_at": "2026-06-11T15:00:00Z"}
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["odd", fired(symbol=5), fired(symbol=" "), NO_KEY],
+    ids=["no object", "a number", "blank", "no key"],
+)
+def test_a_firing_without_a_readable_symbol_is_not_none(world, row):
+    world.pack(pack(recent_triggers=[row]))
+    code, lines = world.section(4)
+    assert (code, lines) == (1, ["not read: rows without a readable symbol: 1"])
+
+
+def test_a_firing_of_a_ratio_of_another_name_leaves_none(world):
+    world.pack(pack(active_alerts=[alert()], recent_triggers=[fired(symbol=None, ident=8)]))
+    assert world.section(4) == (0, ["none"])
+
+
+def test_a_slug_stands_in_quotation_marks(world):
+    world.document(view(), slug="made up, revised")
+    conn = store.connect(world.db)
+    conn.execute("INSERT INTO documents (slug, kind) VALUES ('made up blob', 'thesis')")
+    conn.execute(
+        "INSERT INTO document_revisions (document_id, revision, body, source_kind, source_ref)"
+        " SELECT id, 1, X'00', 'session', 'made-up' FROM documents WHERE slug = 'made up blob'"
+    )
+    conn.close()
+    code, lines = world.section(1)
+    assert code == 1
+    assert 'view "Made-up view" (document "made up, revised", revised 2026-05-01)' in lines
+    reason = 'not read: document "made up blob": the document could not be read'
+    assert f"thesis documents: {reason}" in lines
+
+
+# --- the weekly ledger: the shape of a row before its status ---------------------------------
+
+
+TOO_LONG = "2026-06-05 | ZQX over 5 | or under 4 | miss | 2026-07-01 | open | -"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        weekly(TOO_LONG),
+        weekly() + f"\n| {TOO_LONG} |\n",
+        weekly("soon | ZQX over 5 | or under 4 | miss | later | open | -"),
+        weekly("soon | ZQX over 5 | or under 4 | later | open | -"),
+    ],
+    ids=["in the table", "after the table", "without a date", "without a date, open"],
+)
+def test_a_row_with_too_many_cells_is_odd_whatever_its_status_cell_says(world, text):
+    world.weekly(text)
+    code, lines = world.section(5)
+    reason = "not read: rows that contain it and cannot be read: 1"
+    assert (code, lines[0]) == (1, f"{WEEKLY}: {reason}")
+
+
+# --- the podcast index: read only when all of it is there ------------------------------------
+
+
+SECTION_NAMES = ["Overdue", "Open, with a resolution date", "Open, with no resolution date"]
+DATED_HEAD = "| Resolves by | Guest | Call | Made | Where it stands |\n"
+UNDATED_HEAD = "| Guest | Call | Made | Where it stands |\n"
+
+
+def assert_index_not_read(world, text, reason):
+    world.podcasts(text)
+    code, lines = world.section(5)
+    assert code == 1
+    assert f"{PODCASTS}: not read: index/calls.md {reason}" in lines
+    assert f"{PODCASTS}: none" not in lines
+
+
+@pytest.mark.parametrize("name", SECTION_NAMES)
+def test_an_index_with_a_renamed_section_is_not_read(world, name):
+    text = podcasts().replace(f"## {name}\n", "## Something else\n")
+    assert_index_not_read(world, text, f'has no section "{name}"')
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        (podcasts(overdue=""), "Overdue"),
+        (podcasts(overdue="Nothing yet."), "Overdue"),
+        (podcasts().replace(DATED_HEAD, "None.\n"), "Open, with a resolution date"),
+        (podcasts().replace("\n" + UNDATED_HEAD, "\nNone.\n"), "Open, with no resolution date"),
+    ],
+    ids=["overdue empty", "overdue other words", "dated", "undated"],
+)
+def test_an_index_with_a_section_without_its_table_header_is_not_read(world, text, name):
+    assert_index_not_read(world, text, f'has no table header in "{name}"')
+
+
+def test_an_overdue_section_with_its_table_is_read(world):
+    world.podcasts(podcasts(overdue=DATED_HEAD + "|---|---|---|---|---|"))
+    code, lines = world.section(5)
+    assert (code, lines[1]) == (0, f"{PODCASTS}: none")
 
 
 # --- 9. the price source --------------------------------------------------------------------
@@ -875,7 +975,7 @@ def test_a_store_at_either_version_gives_the_same_page(world, version):
     fill(world)
     code, page = world.run()
     assert code == 0 and "  2026-06-01 UPDATE_WATCHLIST_ITEM: notes, thesis" in page
-    assert 'view "Made-up view" (document made-up-doc, revised 2026-05-02)' in page
+    assert 'view "Made-up view" (document "made-up-doc", revised 2026-05-02)' in page
 
 
 def test_no_model_is_started_and_no_token_is_read(world, monkeypatch):

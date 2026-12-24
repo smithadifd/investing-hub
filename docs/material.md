@@ -35,13 +35,14 @@ The first line is the age of the pack. Then come five sections, always all of th
    is stated, newest first, at most ten. The full analyses are not searched, nor company names.
 
 Every line of a source's text starts with `>`, and characters that could disturb a terminal are
-shown as escapes. A line without that mark is the hub's own; short names in it are in quotes.
+shown as escapes. A line without that mark is the hub's own; short names in it, a document's slug among
+them, are in quotes.
 
 ## Which texts name the symbol
 
 A text names the symbol when it holds it as a whole word in upper case, or with `$` before it. A
 symbol of one or two letters counts only with `$`, because it is also a word; the tickers of a
-`Watching:` or condition line that the parser reads count without it. `BRK-B` and `BRK.B` are the
+`Watching:` or condition line that the parser reads count without it. `QQZ-B` and `QQZ.B` are the
 same symbol in a text. A longer ticker is another symbol: `ABC` is not found in `ABCD`, `ABC-B`,
 `ABC.TO` or `ABC=F`.
 
@@ -50,7 +51,15 @@ same symbol in a text. A longer ticker is another symbol: `ABC` is not found in 
 "none" means that the source was read and holds nothing about the symbol. "not read" comes with a
 reason and means that nothing is known about what it holds: no pack, no store, a missing folder or
 file, a file without its table of calls, or rows that contain the symbol and cannot be read, for
-example because a `|` inside the call makes it unclear where the call ends.
+example because a `|` inside the call makes it unclear where the call ends. A row of the weekly
+ledger with more cells than its table is such a row whatever its status cell says.
+
+The podcast index counts as read only when it has all three open sections ("Overdue", "Open, with a
+resolution date", "Open, with no resolution date"), each with its table header; an empty "Overdue"
+holds the line `None.` in its place.
+
+A row of the recent firings without a readable symbol may be about this symbol, so it is counted as
+not read. A firing whose symbol is null is one on a ratio (`docs/levels.md`) and is not counted.
 
 | Case | Exit |
 |---|---|

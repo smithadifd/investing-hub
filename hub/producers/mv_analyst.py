@@ -69,9 +69,8 @@ _BEAT_LINE = re.compile(r"^\*\*(.+?)\*\*")
 _WEIGHT_HEADINGS = {"lead", "standing", "watch", "skip"}
 # The generated index moves a call between these sections; its finding kind never changes.
 _CALL_SECTIONS = {
-    "overdue",
-    "open, with a resolution date",
-    "open, with no resolution date",
+    heading.lower(): heading
+    for heading in ("Overdue", "Open, with a resolution date", "Open, with no resolution date")
 }
 _TABLE_SEPARATOR = re.compile(r"^[\s:|-]*$")
 # An axis block on the curated positions board: `## Title`, a `` `slug` `` line
@@ -175,15 +174,19 @@ def _read_calls_index(path: Path) -> OpenCalls:
     out: list[Candidate] = []
     odd: list[str] = []
     columns = 0
-    sections = 0
+    present: set[str] = set()  # the open sections that are there
+    complete: set[str] = set()  # those with their table header, or an "Overdue" that is empty
     section: str | None = None
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if line.startswith("## ") and not line.startswith("### "):
             heading = line[3:].strip().lower()
             section = heading if heading in _CALL_SECTIONS else None
-            sections += section is not None
+            if section is not None:
+                present.add(section)
             continue
+        if section == "overdue" and line == "None.":
+            complete.add(section)
         if section is None or not line.startswith("|"):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
@@ -191,6 +194,7 @@ def _read_calls_index(path: Path) -> OpenCalls:
             continue  # header separator row
         if any(c.lower() == "made" for c in cells):
             columns = len(cells)
+            complete.add(section)
             continue  # the table's own header row
         deadline = ""
         if section == "open, with no resolution date":
@@ -221,9 +225,21 @@ def _read_calls_index(path: Path) -> OpenCalls:
                 call=Call(call, ledger_date(made), deadline, guest) if whole else None,
             )
         )
-    return OpenCalls(
-        out, tuple(odd), "" if sections else "index/calls.md has no section of open calls"
-    )
+    return OpenCalls(out, tuple(odd), _index_gap(present, complete))
+
+
+def _index_gap(present: set[str], complete: set[str]) -> str:
+    """Why the index does not count as read; empty when all its open sections are whole.
+
+    The generator always writes all three, each with its table header, except that an empty
+    "Overdue" holds the line ``None.``.
+    """
+    for key, heading in _CALL_SECTIONS.items():
+        if key not in present:
+            return f'index/calls.md has no section "{heading}"'
+        if key not in complete:
+            return f'index/calls.md has no table header in "{heading}"'
+    return ""
 
 
 def _read_attention_index(path: Path) -> list[Candidate]:

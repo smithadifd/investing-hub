@@ -196,13 +196,13 @@ def _documents(conn: sqlite3.Connection, symbol: str) -> _Documents:
     for slug in [row["slug"] for row in slugs]:
         try:
             latest = store.get_document_revision(conn, slug)
-        except store.StoreError as exc:
-            found.problems.append(printable(str(exc)))
+        except store.StoreError:  # the store's own message has the slug without quotes
+            found.problems.append(f"document {_name(slug)}: it has no revision")
             continue
         body = latest["body"] if isinstance(latest["body"], str) else None
         doc = letter.classify_thesis_document(slug, body)
         if doc.outcome == letter.DOC_UNAVAILABLE:
-            found.problems.append(f"document {printable(slug)}: {doc.reason}")
+            found.problems.append(f"document {_name(slug)}: {doc.reason}")
             continue
         lines = list(_views(doc, body, symbol, named, latest["revised_at"]))
         if lines:
@@ -214,7 +214,7 @@ def _documents(conn: sqlite3.Connection, symbol: str) -> _Documents:
 def _views(
     doc: letter.DocumentViews, body: str, symbol: str, named: Callable[[str], bool], revised: Any
 ) -> Iterator[str]:
-    slug = printable(doc.slug)
+    slug = _name(doc.slug)
     if not doc.blocks and named(body):
         yield f"document {slug} contains it and has no view heading; not shown"
     not_shown = {letter.VIEW_MALFORMED: 0, letter.VIEW_SKIPPED: 0}
@@ -327,7 +327,7 @@ def _revisions(conn: sqlite3.Connection, slugs: list[str]) -> list[str]:
             (slug, MAX_REVISIONS),
         )
         lines += [
-            f"  {printable(slug)} revision {row['revision']}, {_day(row['created_at'])},"
+            f"  {_name(slug)} revision {row['revision']}, {_day(row['created_at'])},"
             f" {row['source_kind']} {_name(row['source_ref'])}"
             for row in rows
         ]
@@ -421,6 +421,8 @@ def _firings(symbol: str, pack: dict) -> _Section:
         elif isinstance(row, dict) and row.get("symbol") is None:
             ratio = any(levels.same_id(row.get("alert_id"), known.get("id")) for known in ratios)
             if not ratio:
+                # A null symbol is a firing on a ratio; a row without the key is not one.
+                unreadable += "symbol" not in row
                 continue
         else:
             unreadable += named is None
@@ -432,10 +434,10 @@ def _firings(symbol: str, pack: dict) -> _Section:
         section.lines.append(f"  {at} {_name(row.get('alert_name'))}{remark}")
     section.lines += _more(len(found) - MAX_LISTED)
     section.known = bool(found)
-    if not found:
+    if unreadable:  # such a row may be about this symbol
+        section.not_read(f"rows without a readable symbol: {unreadable}")
+    elif not found:
         section.lines.append("none")
-    if unreadable:
-        section.lines.append(f"rows without a readable symbol: {unreadable}")
     return section
 
 

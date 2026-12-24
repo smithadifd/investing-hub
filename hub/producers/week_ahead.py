@@ -128,19 +128,20 @@ def _read_calls(path: Path) -> OpenCalls:
             if len(cells) < 4:
                 odd.append(line)
                 continue
+            # The shape before the status: with too many cells the fourth may be part of the call.
+            whole = len(cells) <= columns
+            if not whole:
+                odd.append(line)
             made, call, resolves_by = cells[0], cells[1], cells[2]
             made_iso = as_iso_date(made)
             resolves_iso = as_iso_date(resolves_by)
             if made_iso is None and resolves_iso is None:
-                if not _resolved(cells):
+                if whole and not _resolved(cells):
                     odd.append(line)
                 continue
             # Open calls are the ones the ledger says are not yet resolved.
             if _resolved(cells):
                 continue
-            whole = len(cells) <= columns
-            if not whole:
-                odd.append(line)
             out.append(
                 Candidate(
                     producer=WEEK_AHEAD,
@@ -164,7 +165,7 @@ def _read_calls(path: Path) -> OpenCalls:
             in_table = False
         elif columns and line.startswith("|"):  # after the block's end, but like a row of it
             cells = [c.strip() for c in line.strip("|").split("|")]
-            if as_iso_date(cells[0]) is not None and not _resolved(cells):
+            if as_iso_date(cells[0]) is not None and (len(cells) > columns or not _resolved(cells)):
                 odd.append(line)
     return OpenCalls(out, tuple(odd), "" if columns else "ledger/calls.md has no table of calls")
 
