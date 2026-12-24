@@ -2,6 +2,7 @@
 
 import json
 import re
+import shlex
 import sqlite3
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -10,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from hub import ic, observations, owed, restore, store, wake
-from hub.cli import main
+from hub.cli import build_parser, main
+from hub.ic_cli import cmd_ic_alert_modify, cmd_ic_trigger_retire, cmd_ic_trigger_update
 
 D1 = datetime(2026, 6, 1, 16, 0, tzinfo=UTC)  # noon in New York
 LIST = ("list",)
@@ -273,6 +275,17 @@ def test_an_executed_trigger_is_done_although_its_definition_is_another(desk):
     found = desk.run(*LIST, at=on(3))
     assert desk.states() == [("ended", "done", f"pack:{key_of(on(3))}")]
     assert "item 1 ended: done\n" in found.out and "open items: 0\n" in found.out
+
+
+def test_an_executed_row_that_cannot_be_read_ends_nothing_and_a_write_still_does(desk):
+    desk.opened()
+    desk.record(pack(on(3), trigger("armed", status="executed", rule=None)))
+    desk.run(*LIST, at=on(3))
+    assert desk.states() == [STILL_OPEN]
+    desk.write("owed:1", at=on(4))
+    desk.record(pack(on(5), trigger("armed", status="executed", rule=None)))
+    desk.run(*LIST, at=on(5))
+    assert desk.states() == [("ended", "changed", "write:1")]
 
 
 @pytest.mark.parametrize("other", [{"rule": "IF another"}, {"action": "another"}, {"tier": "one"}])
@@ -649,13 +662,13 @@ def test_the_commands_for_an_alert_leave_the_level_blank(desk):
     desk.run("add", "--alert", "Zone")
     name = "'It'\"'\"'s hidden'"
     assert desk.run("cannot", "1").out.splitlines()[2:] == [
-        f"    hub ic alert modify {name} --threshold <LEVEL> --source-ref owed:1"
-        "  (needs his yes, then --yes)",
-        f"    hub ic alert modify {name} --inactive --source-ref owed:1"
-        "  (needs his yes, then --yes)",
+        f"    hub ic alert modify {name} --threshold <LEVEL> --source-ref owed:1",
+        f"    hub ic alert modify {name} --inactive --source-ref owed:1",
+        "each of them needs his yes, then --yes",
     ]
     assert desk.run("cannot", "2").out.splitlines()[2:] == [
-        "    hub ic alert modify Zone --inactive --source-ref owed:2  (needs his yes, then --yes)"
+        "    hub ic alert modify Zone --inactive --source-ref owed:2",
+        "each of them needs his yes, then --yes",
     ]
 
 
@@ -663,6 +676,63 @@ def test_the_commands_for_a_trigger_with_an_id_use_the_id(desk):
     desk.record(pack(on(1), trigger("hit", ident=41)))
     desk.run(*LIST)
     assert "    hub ic trigger retire --id 41 --source-ref owed:1\n" in desk.run("cannot", "1").out
+
+
+def printed_commands(out):
+    """The printed commands as ``hub`` parses them, with every placeholder filled in."""
+    lines = [line.strip() for line in out.splitlines() if line.startswith("    hub ic ")]
+    parsed = []
+    for line in lines:
+        filled = line.replace("<LEVEL>", "5").replace("<RULE>", "r").replace("<ACTION>", "a")
+        program, *argv = shlex.split(filled)
+        assert program == "hub"
+        parsed.append(build_parser().parse_args(argv))
+    return parsed
+
+
+@pytest.mark.parametrize(
+    "name", ["Plain", 'It\'s "$HOME" `x` \\ <y>', "-dash first", "-5", "--yes", "--threshold=3"]
+)
+def test_the_printed_commands_name_the_right_thing_when_they_are_parsed(desk, name):
+    ic.store_cached_pack(pack(on(1), alerts=[alert(name)]), now=on(1))
+    assert desk.run("add", f"--alert={name}").code == 0
+    desk.record(pack(on(1), trigger("hit", name)))
+    desk.run(*LIST)
+    level, off = printed_commands(desk.run("cannot", "1").out)
+    assert (level.handler, level.name, level.threshold) == (cmd_ic_alert_modify, name, "5")
+    assert (off.handler, off.name, off.is_active) == (cmd_ic_alert_modify, name, False)
+    update, retire = printed_commands(desk.run("cannot", "2").out)
+    assert (update.handler, update.name, update.id) == (cmd_ic_trigger_update, name, None)
+    assert (update.rule, update.action) == ("r", "a")
+    assert (retire.handler, retire.name, retire.id) == (cmd_ic_trigger_retire, name, None)
+    assert [one.source_ref for one in (level, off, update, retire)] == ["owed:1"] * 2 + [
+        "owed:2"
+    ] * 2
+    assert not any(one.yes for one in (level, off, update, retire))
+
+
+@pytest.mark.parametrize("ident", [41, "-7", "--yes", "a b"])
+def test_the_printed_commands_give_the_right_id_when_they_are_parsed(desk, ident):
+    desk.record(pack(on(1), trigger("hit", ident=ident)))
+    desk.run(*LIST)
+    commands = printed_commands(desk.run("cannot", "1").out)
+    assert [(one.name, one.id, one.yes) for one in commands] == [(None, str(ident), False)] * 2
+
+
+@pytest.mark.parametrize("name", ["Two\nlines", "Bell\x07", "Turned \u202eround"])
+def test_a_name_that_cannot_be_printed_gives_no_command(desk, name):
+    ic.store_cached_pack(pack(on(1), alerts=[alert(name)]), now=on(1))
+    desk.run("add", "--alert", name)
+    desk.record(pack(on(1), trigger("hit", name), trigger("hit", ident=name)))
+    desk.run(*LIST)
+    for ident in ("1", "2", "3"):
+        found = desk.run("cannot", ident)
+        assert found.code == 0
+        assert found.out.splitlines() == [
+            f"item {ident} stays open; not asked about before 2026-06-08",
+            "its name or id cannot be printed as a command: look it up in the app, and put"
+            f" --source-ref owed:{ident} on the hub ic command",
+        ]
 
 
 @pytest.mark.parametrize("until", ["2026-06-02", "2026-06-01"])
@@ -764,6 +834,31 @@ def test_wrong_arguments_are_a_usage_error(desk, argv):
     with pytest.raises(SystemExit) as exc:
         desk.run(*argv)
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("form", [LIST, ASK, ("done", "1")])
+def test_a_store_that_another_connection_has_locked_is_left_as_it_is(desk, monkeypatch, form):
+    desk.opened()
+    desk.record(pack(on(3), trigger("armed", status="executed")))
+    before, connect = desk.stored(), store.connect
+
+    def impatient(path):
+        conn = connect(path)
+        conn.execute("PRAGMA busy_timeout = 10")
+        return conn
+
+    monkeypatch.setattr(store, "connect", impatient)
+    other = sqlite3.connect(desk.db, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        found = desk.run(*form, at=on(10))
+        assert (found.code, found.out) == (1, "")
+        assert found.err == f"hub owed {form[0]}: database is locked\n"
+        assert desk.stored() == before
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+    assert desk.run(*form).code == 0
 
 
 def test_the_migration_keeps_the_rows_of_the_version_before_it(tmp_path):

@@ -364,14 +364,16 @@ def _ending(
     """How a newer pack ends an item: its outcome and by what. None when it does not.
 
     The definition of a trigger holds its status, so an executed trigger has another definition
-    too: "executed" is looked at first.
+    too: "executed" is looked at first. A row that cannot be read says nothing.
     """
+    if row is not None and not row.readable:
+        row = None
     if row is not None and row.kind == TRIGGER and row.status == "executed":
         return DONE, f"pack:{pack_ts}"
     write = _write_for(conn, item["id"], before=pack_ts)
     if write is not None:
         return CHANGED, f"write:{write}"
-    if row is not None and row.readable and row.definition != item["definition"]:
+    if row is not None and row.definition != item["definition"]:
         return CHANGED, f"pack:{pack_ts}"
     return None
 
@@ -646,35 +648,45 @@ def cannot(
             ),
         )
     show(f"item {ident} stays open; not asked about before {until}")
+    commands = _proposals(item)
+    if not commands:
+        show(
+            "its name or id cannot be printed as a command: look it up in the app, and put"
+            f" --source-ref owed:{ident} on the hub ic command"
+        )
+        return 0
     show("to change it, settle how with him, fill in what stands in <>, then run one of these:")
-    for command in _proposals(item):
+    for command in commands:
         show(f"    {command}")
+    if item["kind"] == ALERT:
+        show("each of them needs his yes, then --yes")
     return 0
 
 
 def _proposals(item: sqlite3.Row) -> list[str]:
-    """The fitting ``hub ic`` commands. What he has to decide stays a placeholder in <>.
+    """The fitting ``hub ic`` commands; none when the name or id cannot be printed as it is.
 
-    The placeholders are not quoted on purpose: a command run as it stands fails in the shell.
+    What he has to decide stays a placeholder in <>. The placeholders are not quoted on purpose:
+    a command run as it stands fails in the shell.
     """
+    by_id = item["kind"] == TRIGGER and item["key_scheme"] == "id"
+    wanted = str(json.loads(item["item_key"])) if by_id else item["name"]
+    if levels.printable(wanted) != wanted:
+        return []
     ref = f"--source-ref owed:{item['id']}"
     if item["kind"] == TRIGGER:
-        if item["key_scheme"] == "id":
-            which = f"--id {shlex.quote(_id_of(item))}"
-        else:
-            which = shlex.quote(levels.printable(item["name"]))
-        return [
-            f"hub ic trigger update {which} --rule <RULE> --action <ACTION> {ref}",
-            f"hub ic trigger retire {which} {ref}",
-        ]
-    name = shlex.quote(levels.printable(item["name"]))
-    commands = [f"hub ic alert modify {name} --inactive {ref}  (needs his yes, then --yes)"]
-    if json.loads(item["definition"])["condition_type"] != "entry_zone":
-        commands.insert(
-            0,
-            f"hub ic alert modify {name} --threshold <LEVEL> {ref}  (needs his yes, then --yes)",
-        )
-    return commands
+        verbs = [("trigger update", "--rule <RULE> --action <ACTION> "), ("trigger retire", "")]
+    else:
+        verbs = [("alert modify", "--threshold <LEVEL> "), ("alert modify", "--inactive ")]
+        if json.loads(item["definition"])["condition_type"] == "entry_zone":
+            del verbs[0]
+    dash, which = wanted.startswith("-"), shlex.quote(wanted)
+    if by_id:
+        which = f"--id={which}" if dash else f"--id {which}"
+    elif dash:
+        # A name that looks like a flag goes last, behind the end of the flags.
+        return [f"hub ic {verb} {flags}{ref} -- {which}" for verb, flags in verbs]
+    return [f"hub ic {verb} {which} {flags}{ref}" for verb, flags in verbs]
 
 
 def close(conn: sqlite3.Connection, ident: int, outcome: str, *, now: datetime) -> None:

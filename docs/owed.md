@@ -68,13 +68,14 @@ once. A quiet item is still listed and no longer asked about. Silence never ends
 commands that would change the order. They are proposals and the hub never runs them: settle the
 change with him, replace each placeholder in `<>`, and run one. A command that moves a level or
 switches an alert off needs `--yes`, after his yes. Keep its `--source-ref owed:ID`: that is how
-the hub sees that the item is answered.
+the hub sees that the item is answered. For a name or id with a character that cannot be printed,
+a line break for example, it prints no command and says so: look the name up in the app.
 
 An item ends once, and stays ended:
 
 | Outcome | When |
 |---|---|
-| `done` | he says so, or a newer recorded pack shows the trigger executed |
+| `done` | he says so, or a newer recorded pack shows the trigger executed, in a row that can be read |
 | `changed` | an applied write carries `owed:ID` and was not reverted, or a newer recorded pack shows another definition |
 | `dropped` | he says so |
 
