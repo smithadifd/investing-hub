@@ -53,6 +53,15 @@ BEGIN
     SELECT RAISE(ABORT, 'owed item: an ended item does not change');
 END;
 
+-- The last known signal of each playbook trigger in the packs read so far. It is kept here because
+-- the recorded packs are deleted after a while (`history_days`); no row: no known signal yet.
+CREATE TABLE owed_signals (
+    key_scheme TEXT NOT NULL CHECK (key_scheme IN ('id', 'name')),
+    item_key   TEXT NOT NULL CHECK (item_key <> ''),
+    signal     TEXT NOT NULL CHECK (signal <> ''),
+    PRIMARY KEY (key_scheme, item_key)
+);
+
 -- The last recorded pack that was read. No row: none has been read yet.
 CREATE TABLE owed_cursor (
     id      INTEGER PRIMARY KEY CHECK (id = 1),

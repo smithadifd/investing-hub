@@ -6,7 +6,7 @@ longer relevant, until an applied write carries ``owed:ID``, or until a newer re
 the trigger executed or another definition. A signal that fades, a missing row, silence and
 "I cannot" end nothing.
 
-Everything is kept in two tables of the hub's own store (migration 0018). Nothing is written to
+Everything is kept in three tables of the hub's own store (migration 0018). Nothing is written to
 the app, nothing is sent and no model is called. The clock, the zone and the output are handed in.
 """
 
@@ -156,32 +156,25 @@ def _rows(conn: sqlite3.Connection, pack_ts: str) -> list[Row]:
     ]
 
 
-def _signal_before(
-    conn: sqlite3.Connection, pack_ts: str, key_scheme: str, item_key: str
-) -> str | None:
-    """The last known signal recorded for this key before that pack."""
-    for found in conn.execute(
-        "SELECT kind, key_scheme, item_key, definition, fields FROM pack_observations"
-        " WHERE kind = 'trigger' AND key_scheme = ? AND item_key = ? AND ambiguous = 0"
-        " AND generated_ts < ? ORDER BY generated_ts DESC",
-        (key_scheme, item_key, pack_ts),
-    ):
-        row = Row(TRIGGER, key_scheme, item_key, found["definition"], _loads(found["fields"]))
-        if row.signal is not None:
-            return row.signal
-    return None
+def _remembered(conn: sqlite3.Connection, key_scheme: str, item_key: str) -> str | None:
+    """The last known signal of a trigger in the packs read so far, also when they are deleted."""
+    found = conn.execute(
+        "SELECT signal FROM owed_signals WHERE key_scheme = ? AND item_key = ?",
+        (key_scheme, item_key),
+    ).fetchone()
+    return found["signal"] if found is not None else None
 
 
-def _became_hit(conn: sqlite3.Connection, pack_ts: str, row: Row) -> bool:
-    """Whether the last known signal before this ``hit`` was another one, or there was none.
+def _last_known(conn: sqlite3.Connection, row: Row) -> str | None:
+    """The last known signal of this trigger before the pack that is being read, None without one.
 
     The first pack with ids has no earlier row under the same key. The trigger is then the one
     row of the pack before it with the same definition; when that is not exactly one row, it
-    cannot be told whether the trigger was at ``hit`` before, and that opens nothing.
+    cannot be told whether the trigger was at ``hit`` before, and it counts as one that was.
     """
-    known = _signal_before(conn, pack_ts, row.key_scheme, row.item_key)
+    known = _remembered(conn, row.key_scheme, row.item_key)
     if known is not None or row.key_scheme == "name":
-        return known != HIT
+        return known
     first = conn.execute(
         "SELECT MIN(generated_ts) FROM pack_observations"
         " WHERE kind = 'trigger' AND key_scheme = 'id' AND item_key = ?",
@@ -194,9 +187,27 @@ def _became_hit(conn: sqlite3.Connection, pack_ts: str, row: Row) -> bool:
         (first,),
     ).fetchall()
     if not names:
-        return True
+        return None
     same = [name["item_key"] for name in names if name["definition"] == row.definition]
-    return len(same) == 1 and _signal_before(conn, first, "name", same[0]) != HIT
+    return _remembered(conn, "name", same[0]) if len(same) == 1 else HIT
+
+
+def _remember(conn: sqlite3.Connection, rows: list[Row]) -> None:
+    """Keep the last known signal of each trigger: the recorded packs are deleted after a while.
+
+    A row without a known signal changes nothing, except that a new id takes over what is known
+    of its row with a name while that pack is still there.
+    """
+    for row in rows:
+        if row.kind != TRIGGER:
+            continue
+        signal = row.signal or _last_known(conn, row)
+        if signal is not None:
+            conn.execute(
+                "INSERT INTO owed_signals (key_scheme, item_key, signal) VALUES (?, ?, ?)"
+                " ON CONFLICT (key_scheme, item_key) DO UPDATE SET signal = excluded.signal",
+                (row.key_scheme, row.item_key, signal),
+            )
 
 
 # --- taking in --------------------------------------------------------------------------------
@@ -212,6 +223,14 @@ def take_in(conn: sqlite3.Connection, now: datetime, zone: tzinfo | None = None)
     with _transaction(conn):
         first = conn.execute("SELECT 1 FROM owed_cursor").fetchone() is None
         unread = _unread(conn)
+        if first and unread:
+            # The packs before the first one read open nothing, but what they say is known.
+            for earlier in conn.execute(
+                "SELECT generated_ts FROM pack_generations WHERE generated_ts < ?"
+                " ORDER BY generated_ts",
+                (unread[0],),
+            ).fetchall():
+                _remember(conn, _rows(conn, earlier["generated_ts"]))
         for pack_ts in unread:
             _read_pack(conn, pack_ts, taken, first=first, now=now, zone=zone)
         for item in _open_items(conn):
@@ -252,8 +271,9 @@ def _read_pack(
     for row in rows:
         if row.kind != TRIGGER or row.signal != HIT or row.status != "active" or not row.readable:
             continue
-        if first or _became_hit(conn, pack_ts, row):
+        if first or _last_known(conn, row) != HIT:
             _call(conn, row, pack_ts, taken, now=now, zone=zone)
+    _remember(conn, rows)
 
 
 def _call(

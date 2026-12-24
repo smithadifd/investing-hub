@@ -35,6 +35,7 @@ ROADMAP_TABLES = {
     "level_check_symbols",
     "level_notes",
     "owed_items",
+    "owed_signals",
     "owed_cursor",
 }
 T0 = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC)

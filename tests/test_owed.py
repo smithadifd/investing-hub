@@ -190,6 +190,64 @@ def test_an_unknown_signal_between_two_hits_is_no_new_hit(desk, between):
     assert len(desk.items()) == 1
 
 
+def days_after(at, days):
+    return at + timedelta(days=days)
+
+
+def kept_packs(desk):
+    return [r["generated_ts"] for r in desk.sql("SELECT generated_ts FROM pack_generations")]
+
+
+@pytest.mark.parametrize("between", [[], [trigger(None)], [trigger("some new word")]])
+def test_an_answered_hit_is_no_new_hit_after_its_packs_are_deleted(desk, between):
+    desk.opened()
+    desk.run("done", "1")
+    for days in (30, 61):
+        desk.record(pack(days_after(on(2), days), *between))
+        desk.run(*LIST, at=days_after(on(2), days))
+    last = days_after(on(2), 95)
+    desk.record(pack(last, trigger("hit")))
+    assert key_of(on(2)) not in kept_packs(desk)
+    desk.run(*LIST, at=last)
+    assert [item["state"] for item in desk.items()] == ["ended"]
+
+
+def test_a_trigger_that_was_armed_opens_after_its_packs_are_deleted(desk):
+    desk.opened()
+    desk.run("done", "1")
+    desk.record(pack(on(3), trigger("armed")))
+    desk.run(*LIST, at=on(3))
+    last = days_after(on(3), 70)
+    desk.record(pack(last, trigger("hit")))
+    assert kept_packs(desk) == [key_of(last)]
+    desk.run(*LIST, at=last)
+    assert [item["state"] for item in desk.items()] == ["ended", "open"]
+
+
+def test_a_hit_from_before_the_first_run_is_known_after_its_pack_is_deleted(desk):
+    desk.record(pack(on(1), trigger("hit")), pack(on(2)))
+    desk.run(*LIST, at=on(2))
+    last = days_after(on(2), 70)
+    desk.record(pack(last, trigger("hit")))
+    assert kept_packs(desk) == [key_of(last)]
+    desk.run(*LIST, at=last)
+    assert desk.items() == []
+
+
+@pytest.mark.parametrize("rule", ["IF hidden rung fills", "IF changed"])
+def test_a_hit_from_before_the_ids_is_known_after_its_packs_are_deleted(desk, rule):
+    """The rows with ids have no known signal until the packs with names are gone."""
+    desk.opened()
+    desk.run("done", "1")
+    desk.record(pack(on(3), trigger(None, ident=41, rule=rule)))
+    desk.run(*LIST, at=on(3))
+    last = days_after(on(3), 70)
+    desk.record(pack(last, trigger("hit", ident=41, rule=rule)))
+    assert kept_packs(desk) == [key_of(last)]
+    desk.run(*LIST, at=last)
+    assert [item["state"] for item in desk.items()] == ["ended"]
+
+
 OPENS_NOTHING = {
     "approaching": [trigger("approaching")],
     "unwatched": [trigger("unwatched")],
@@ -240,7 +298,7 @@ def test_the_store_refuses_a_second_open_item_for_one_key(desk):
 # --- one transaction --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("table", ["owed_items", "owed_cursor"])
+@pytest.mark.parametrize("table", ["owed_items", "owed_signals", "owed_cursor"])
 def test_a_crash_between_the_items_and_the_cursor_loses_and_doubles_nothing(desk, table):
     desk.record(pack(on(1), trigger("hit")))
     desk.sql(
@@ -249,7 +307,7 @@ def test_a_crash_between_the_items_and_the_cursor_loses_and_doubles_nothing(desk
     )
     found = desk.run(*LIST)
     assert found.code == 1 and "made-up crash" in found.err
-    assert desk.stored() == ([], [])
+    assert desk.stored() == ([], []) and desk.sql("SELECT * FROM owed_signals") == []
     desk.sql("DROP TRIGGER broken")
     assert desk.run(*LIST).code == 0
     assert len(desk.items()) == 1 and desk.cursor() == [key_of(on(1))]

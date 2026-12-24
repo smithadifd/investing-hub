@@ -40,7 +40,8 @@ the asks are counted from the start and the date of the next ask stays.
 `list` and `ask` first read every recorded pack since the last one read, oldest first. The very
 first run reads only the newest pack and opens an item for each active trigger that stands at `hit`
 in it. The items and the place in the history are stored together, so a run that is stopped loses
-nothing and doubles nothing.
+nothing and doubles nothing. The last known signal of each trigger is stored with them, so it is
+still known after the recorded packs are deleted (`history_days`, `docs/pack-pull.md`).
 
 A row that is missing, occurs twice or cannot be read opens nothing and ends nothing. When the
 packs change from names to ids, an open item takes the id of the one row that has its definition;
@@ -98,5 +99,6 @@ read.
   together.
 - A trigger or alert that is removed outside the hub leaves its item open until he closes it.
 - A pack from `hub ic pull` without `--scheduled` is not recorded, so it opens and ends nothing.
+- A recorded pack that is deleted before `list` or `ask` has read it says nothing.
 - In a pack that has ids, the recorded row has no name. The name comes from the cached pack; without
   it the item shows the id.
