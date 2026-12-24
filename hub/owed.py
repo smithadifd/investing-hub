@@ -33,7 +33,7 @@ ASK_EVERY_DAYS = 7  # `hub owed ask` asks at most once in this many days
 QUIET_AFTER_ASKS = 3  # after this many asks an item is listed and no longer asked about
 CANNOT_DAYS = 7  # how far ahead `hub owed cannot` puts the next ask, without --until
 
-OPEN, ENDED = "open", "ended"
+OPEN = "open"
 DONE, CHANGED, DROPPED = "done", "changed", "dropped"
 OWNER = "owner"
 DUE, QUIET, LATER = "due", "quiet", "later"
