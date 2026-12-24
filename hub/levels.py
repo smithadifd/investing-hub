@@ -42,7 +42,7 @@ PRICE_CONDITIONS = ("above", "below", "crosses_above", "crosses_below")
 ZONE_CONDITION = "entry_zone"
 
 # A ticker, then a share class or unit after a hyphen, then a foreign listing after a dot.
-_COVERED = re.compile(r"[A-Z0-9]+(-[A-Z]{1,2})?(\.[A-Z]{1,4})?")
+COVERED = re.compile(r"[A-Z0-9]+(-[A-Z]{1,2})?(\.[A-Z]{1,4})?")
 _NUMBER = re.compile(r"[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]{1,3})?")
 # The longest number that is read, and how much of a value that cannot be read is shown.
 MAX_SHOWN = 40
@@ -228,7 +228,7 @@ def _shown(raw: Any) -> str:
     return text[:MAX_SHOWN] + ("..." if len(text) > MAX_SHOWN else "")
 
 
-def _symbol_of(row: Any) -> str | None:
+def symbol_of(row: Any) -> str | None:
     symbol = row.get("symbol") if isinstance(row, dict) else None
     return symbol.upper() if isinstance(symbol, str) and symbol.strip() else None
 
@@ -318,12 +318,12 @@ def _item(row: dict, number: int, covered: bool) -> Item:
     return Item(number, _text(row.get("watchlist")), tuple(levels))
 
 
-def _same_id(one: Any, other: Any) -> bool:
+def same_id(one: Any, other: Any) -> bool:
     usable = all(isinstance(x, int | str) and not isinstance(x, bool) for x in (one, other))
     return usable and str(one).strip() == str(other).strip() != ""
 
 
-def _stock_or_ratio(row: dict, symbol: str, pack: dict) -> tuple[str | None, str | None]:
+def stock_or_ratio(row: dict, symbol: str, pack: dict) -> tuple[str | None, str | None]:
     """Why an alert is not compared, or else the remark that goes with comparing it.
 
     For an alert on a ratio the pack puts the ratio's free name where the symbol goes.
@@ -331,7 +331,7 @@ def _stock_or_ratio(row: dict, symbol: str, pack: dict) -> tuple[str | None, str
     named = [
         fired.get("symbol")
         for fired in _rows(pack, "recent_triggers")
-        if isinstance(fired, dict) and _same_id(fired.get("alert_id"), row.get("id"))
+        if isinstance(fired, dict) and same_id(fired.get("alert_id"), row.get("id"))
     ]
     if any(name is None for name in named):
         return IS_RATIO, None
@@ -339,7 +339,7 @@ def _stock_or_ratio(row: dict, symbol: str, pack: dict) -> tuple[str | None, str
         return None, None
     if named:
         return OTHER_SYMBOL, None
-    if any(_symbol_of(r) == symbol for section in STOCK_SECTIONS for r in _rows(pack, section)):
+    if any(symbol_of(r) == symbol for section in STOCK_SECTIONS for r in _rows(pack, section)):
         return None, NOT_PROVEN
     return STOCK_OR_RATIO, None
 
@@ -358,16 +358,16 @@ def _alert(row: dict, number: int, symbol: str, covered: bool, pack: dict) -> Le
     level = replace(level, low=price, high=price)
     if not covered:
         return replace(level, not_compared=NOT_COVERED)
-    reason, remark = _stock_or_ratio(row, symbol, pack)
+    reason, remark = stock_or_ratio(row, symbol, pack)
     if reason is not None:
         return replace(level, not_compared=reason)
     return replace(level, remark=remark, trace=_trace(ALERTS, row, "alert"))
 
 
 def _read(symbol: str, pack: dict) -> tuple[tuple[Item, ...], tuple[Level, ...]]:
-    covered = _COVERED.fullmatch(symbol) is not None
-    targets = [row for row in _rows(pack, TARGETS) if _symbol_of(row) == symbol]
-    alerts = [row for row in _rows(pack, ALERTS) if _symbol_of(row) == symbol]
+    covered = COVERED.fullmatch(symbol) is not None
+    targets = [row for row in _rows(pack, TARGETS) if symbol_of(row) == symbol]
+    alerts = [row for row in _rows(pack, ALERTS) if symbol_of(row) == symbol]
     return (
         tuple(_item(row, n, covered) for n, row in enumerate(targets, start=1)),
         tuple(_alert(row, n, symbol, covered, pack) for n, row in enumerate(alerts, start=1)),
@@ -387,7 +387,7 @@ def needs_closes(symbol: str, pack: dict) -> bool:
 
 def symbols_compared(pack: dict) -> list[str]:
     """Every symbol with at least one level that can be compared with closes, by name."""
-    named = {_symbol_of(row) for section in (TARGETS, ALERTS) for row in _rows(pack, section)}
+    named = {symbol_of(row) for section in (TARGETS, ALERTS) for row in _rows(pack, section)}
     return sorted(symbol for symbol in named - {None} if needs_closes(symbol, pack))
 
 
@@ -402,7 +402,7 @@ def values_held(section: str, row: dict, kind: str) -> list | None:
             return None
     else:
         condition = row.get("condition_type")
-        if _symbol_of(row) is None or not _fits(_LIKE_A_CONDITION, condition):
+        if symbol_of(row) is None or not _fits(_LIKE_A_CONDITION, condition):
             return None
         price = _number(row.get("threshold_value"))
         if condition in PRICE_CONDITIONS and (price is None or price <= 0):
@@ -569,7 +569,7 @@ def build_report(
         tuple(name for name in (TARGETS, ALERTS) if not isinstance(pack.get(name), list)),
         items,
         alerts,
-        sum(_symbol_of(row) is None for name in (TARGETS, ALERTS) for row in _rows(pack, name)),
+        sum(symbol_of(row) is None for name in (TARGETS, ALERTS) for row in _rows(pack, name)),
         pack_day(pack.get("generated_at")),
     )
     compared = [level for level in report.levels if level.not_compared is None]

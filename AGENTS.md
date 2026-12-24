@@ -55,6 +55,7 @@ hub levels SYMBOL [--titles] [--db PATH]  # facts about one symbol's levels in t
 hub levels --check [--max N] [--db PATH]  # ask the price source about splits and note each level proven to be from before one; at most N requests (40)
 hub levels --stale [--titles] [--db PATH]  # the open notes, and the symbols the last check did not check; no network call
 hub levels --leave ID [--db PATH]  # close one note: the level stays as it is
+hub material SYMBOL [--db PATH] [--mv-analyst-root R] [--week-ahead-root R]  # one page on one symbol: thesis, changes, levels, firings, open calls; private output; writes nothing
 hub ic pull [--max-age H] [--db PATH]  # fetch the context pack into data/ic/ (IC_API_TOKEN) and check recent IC writes against it; no-op if the cache is younger than H hours
 hub ic pull --scheduled [--max-age H] [--db PATH]  # unattended pull: IC_PACK_TOKEN only, refuses a write-capable token, records observations
 hub ic show [--counts]     # counts-only view of the cached context pack
@@ -108,6 +109,8 @@ on, change it or interpret a preview. `digest.mode` is `off` by default, and not
 
 `docs/levels.md` covers `hub levels`: read it before you change it or interpret its output.
 
+`docs/material.md` covers `hub material`: read it before you run it, change it or quote its output.
+
 `docs/read-and-send.md` covers `hub read write` and `hub read send` (design:
 `docs/design/daily-read.md`): read it before you run or change either, write a sender, settle a
 delivery or touch the drafter's model call. That call, like every model call in the hub, goes
@@ -155,6 +158,7 @@ hub/read.py      `hub read write`: the daily read's findings, page, drafter cont
 hub/read_send.py `hub read send`: freezing a read, the sender seam, the delivery states, a move of destination and settle
 hub/bars.py      daily closes and split events of one symbol for a year, the last completed session, the N-day functions
 hub/levels.py    `hub levels`: one symbol's levels in the pack, and facts about each against the closes
+hub/material.py  `hub material`: the page on one symbol, put together from the pack, the store and the open calls
 hub/dry_run/     a dry run of planned IC changes; `price_check.py` holds the nine tests of one level, a pure function
 docs/design/     design pages (the daily read)
 docs/*.md        feature pages, each named under Commands or Writing to IC
