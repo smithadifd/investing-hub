@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from hub import producers, store
+from hub import producers, store, sweep
 from hub.cli import main
 from hub.producers import triage_queue
 from hub.producers.common import (
@@ -71,12 +71,14 @@ def test_a_row_with_a_cell_that_reads_made_changes_no_candidate(tmp_path):
     """It gives none, as before, and the rows after it are still measured by the real header."""
     (tmp_path / "index").mkdir()
     text = (
-        "## Open, with a resolution date\n\n"
+        "## Overdue\n\nNone.\n\n## Open, with a resolution date\n\n"
         "| Resolves by | Guest | Call | Made | Where it stands |\n|---|---|---|---|---|\n"
         "| 2026-08-01 | Guest | QQA rises | 2026-06-08 | - |\n"
         "| 2026-08-01 | Guest | QQB over 5 | made | 2026-06-08 | x | y |\n"
         "| 2026-08-01 | Guest | QQC over 5 | or under 4 | 2026-06-08 | - |\n"
         "| 2026-08-01 | Guest | QQD falls | 2026-06-08 | - |\n"
+        "\n## Open, with no resolution date\n\n"
+        "| Guest | Call | Made | Where it stands |\n|---|---|---|---|\n"
     )
     (tmp_path / "index" / "calls.md").write_text(text, encoding="utf-8")
     found = producers.mv_analyst_candidates(tmp_path).candidates
@@ -368,12 +370,94 @@ def test_mv_analyst_missing_themes_board_is_degraded_not_a_crash(tmp_path):
     root = tmp_path / "mv-analyst-no-board"
     (root / "state" / "done").mkdir(parents=True)
     (root / "index").mkdir()
-    (root / "index" / "calls.md").write_text("# synthetic calls, no rows\n")
+    (root / "index" / "calls.md").write_text(
+        "## Overdue\n\nNone.\n\n## Open, with a resolution date\n\n"
+        "| Resolves by | Guest | Call | Made | Where it stands |\n|---|---|---|---|---|\n"
+        "\n## Open, with no resolution date\n\n"
+        "| Guest | Call | Made | Where it stands |\n|---|---|---|---|\n"
+    )
     report = producers.mv_analyst_candidates(root)
     assert report.status == producers.STATUS_DEGRADED
     assert report.candidates == []
     assert len(report.notes) == 1
     assert "index/themes.md missing" in report.notes[0]
+
+
+def _change_calls_index(root: Path, old: str, new: str) -> None:
+    path = root / "index" / "calls.md"
+    text = path.read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _call_guests(report: ProducerReport) -> list[str]:
+    return [c.source_id.split(" — ")[0] for c in report.candidates if c.kind == "open_call"]
+
+
+@pytest.mark.parametrize(
+    ("heading", "still_read"),
+    [
+        ("Overdue", ["Fixture Guest B", "Fixture Guest C"]),
+        ("Open, with a resolution date", ["Fixture Guest A", "Fixture Guest C"]),
+        ("Open, with no resolution date", ["Fixture Guest A", "Fixture Guest B"]),
+    ],
+)
+def test_mv_analyst_renamed_calls_heading_is_degraded_and_keeps_the_other_calls(
+    copy_fixtures, heading, still_read
+):
+    root = copy_fixtures["mv_analyst_root"]
+    _change_calls_index(root, f"## {heading}\n", "## Something else\n")
+    report = producers.mv_analyst_candidates(root)
+    assert report.status == producers.STATUS_DEGRADED
+    assert report.notes == (f'index/calls.md has no section "{heading}"',)
+    assert _call_guests(report) == still_read
+
+
+def test_mv_analyst_calls_section_without_its_table_header_is_degraded(copy_fixtures):
+    root = copy_fixtures["mv_analyst_root"]
+    _change_calls_index(root, "| Resolves by | Guest | Call | Made | Where it stands |\n", "")
+    report = producers.mv_analyst_candidates(root)
+    assert report.status == producers.STATUS_DEGRADED
+    assert report.notes == ('index/calls.md has no table header in "Open, with a resolution date"',)
+
+
+def test_mv_analyst_missing_board_and_partial_calls_index_give_two_notes(copy_fixtures):
+    root = copy_fixtures["mv_analyst_root"]
+    (root / "index" / "themes.md").unlink()
+    _change_calls_index(root, "## Overdue\n", "## Past due\n")
+    report = producers.mv_analyst_candidates(root)
+    assert report.status == producers.STATUS_DEGRADED
+    assert len(report.notes) == 2
+    assert report.notes[0] == 'index/calls.md has no section "Overdue"'
+    assert "index/themes.md missing" in report.notes[1]
+
+
+def test_mv_analyst_missing_calls_index_changes_neither_status_nor_notes(copy_fixtures):
+    root = copy_fixtures["mv_analyst_root"]
+    (root / "index" / "calls.md").unlink()
+    report = producers.mv_analyst_candidates(root)
+    assert (report.status, report.notes) == (producers.STATUS_OK, ())
+    assert _call_guests(report) == []
+
+
+def test_mv_analyst_whole_calls_index_is_ok(copy_fixtures):
+    report = producers.mv_analyst_candidates(copy_fixtures["mv_analyst_root"])
+    assert (report.status, report.notes) == (producers.STATUS_OK, ())
+    assert _call_guests(report) == ["Fixture Guest A", "Fixture Guest B", "Fixture Guest C"]
+
+
+def test_a_partial_calls_index_is_a_sweep_check_that_did_not_run(copy_fixtures):
+    root = copy_fixtures["mv_analyst_root"]
+
+    def check():
+        reports = [producers.mv_analyst_candidates(root)]
+        checks = sweep.producer_checks(reports, {producers.MV_ANALYST: root})
+        return next(c for c in checks if c.name == "producer:mv-analyst")
+
+    assert check().status == sweep.OK
+    _change_calls_index(root, "## Overdue\n", "## Past due\n")
+    assert check().status == sweep.NOT_RUN
+    assert check().titled == ('index/calls.md has no section "Overdue"',)
 
 
 # --- week-ahead --------------------------------------------------------------------------------

@@ -418,21 +418,24 @@ def test_call_deadlines_are_calendar_dates_without_losing_candidates(
 def test_a_call_going_overdue_updates_one_finding_and_its_evidence(db, roots):
     conn, _ = db
     calls = roots["mv_analyst_root"] / "index" / "calls.md"
-    text = (
-        "## Open, with a resolution date\n\n"
-        "| Resolves by | Guest | Call | Made | Where it stands |\n"
-        "|---|---|---|---|---|\n"
-        "| 2026-02-10 | Fixture Guest | Synthetic call | 2026-01-02 | unresolved |\n"
-    )
-    calls.write_text(text, encoding="utf-8")
+    row = "| 2026-02-10 | Fixture Guest | Synthetic call | 2026-01-02 | unresolved |\n"
+
+    def index(overdue: str, dated: str) -> str:
+        columns = "Guest | Call | Made | Where it stands |\n"
+        return (
+            f"## Overdue\n\n| Was due | {columns}|---|---|---|---|---|\n{overdue}\n"
+            f"## Open, with a resolution date\n\n| Resolves by | {columns}"
+            f"|---|---|---|---|---|\n{dated}\n"
+            f"## Open, with no resolution date\n\n| {columns}|---|---|---|---|\n"
+        )
+
+    calls.write_text(index(overdue="", dated=row), encoding="utf-8")
     producers.consume(conn, scorer=_flat, now=T0, **roots)
     query = "SELECT id, kind, evidence_identity, evidence FROM findings WHERE subject_key = ?"
     key = ("Fixture Guest — Synthetic call",)
     before = conn.execute(query, key).fetchone()
 
-    calls.write_text(
-        text.replace("## Open, with a resolution date", "## Overdue"), encoding="utf-8"
-    )
+    calls.write_text(index(overdue=row, dated=""), encoding="utf-8")
     result = producers.consume(conn, scorer=_flat, now=T0 + timedelta(hours=1), **roots)
     after = conn.execute(query, key).fetchall()
 
