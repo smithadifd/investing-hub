@@ -129,7 +129,8 @@ def _read_calls(path: Path) -> OpenCalls:
     in_other = False  # in another table, after the end of the table of calls
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = [raw.strip() for raw in text.splitlines()]
-    for line, following in zip(lines, [*lines[1:], ""], strict=True):
+    # An empty file has no line, and then the added one has no partner.
+    for line, following in zip(lines, [*lines[1:], ""], strict=False):
         if _TABLE_HEADERS.match(line):
             in_table = True
             columns = len(line.strip("|").split("|"))

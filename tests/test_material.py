@@ -404,11 +404,12 @@ def test_a_thesis_that_is_no_text_is_not_read(world):
         (lambda w: (w.wa / "ledger" / "calls.md").unlink(), WEEKLY, "ledger/calls.md is missing"),
         (lambda w: w.wa.rename(w.root / "gone"), WEEKLY, "the week-ahead folder is missing"),
         (lambda w: w.weekly("# ZQX\n"), WEEKLY, "ledger/calls.md has no table of calls"),
+        (lambda w: w.weekly(""), WEEKLY, "ledger/calls.md has no table of calls"),
         (lambda w: (w.mv / "index" / "calls.md").unlink(), PODCASTS, "index/calls.md is missing"),
         (lambda w: w.mv.rename(w.root / "gone"), PODCASTS, "the mv-analyst folder is missing"),
         (lambda w: w.podcasts("# ZQX\n"), PODCASTS, 'index/calls.md has no section "Overdue"'),
     ],
-    ids=["ledger", "week-ahead", "no table", "index", "mv-analyst", "no section"],
+    ids=["ledger", "week-ahead", "no table", "empty", "index", "mv-analyst", "no section"],
 )
 def test_a_source_of_calls_that_is_not_there_is_not_read(world, break_it, source, reason):
     break_it(world)
