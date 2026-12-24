@@ -286,6 +286,56 @@ def test_the_first_run_is_the_theme_baseline_and_says_so(db, tmp_path, roots):
     assert plan.coverage == sweep.INCOMPLETE
 
 
+def _calls_index(roots, *, whole: bool) -> None:
+    """Take a section heading out of the podcast calls index, or put it back."""
+    index = roots["mv_analyst_root"] / "index" / "calls.md"
+    old, new = ("\n## Gone\n", "\n## Overdue\n") if whole else ("\n## Overdue\n", "\n## Gone\n")
+    text = index.read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    index.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _sweep_day(db, tmp_path, roots, days: int, hours: int = 0):
+    now = NOW2 + timedelta(days=days, hours=hours)
+    return _sweep(db, tmp_path, roots, now.date(), now, _pack(now))
+
+
+def _theme_findings(db, days: int) -> list:
+    plan = _plan(db, (NOW2 + timedelta(days=days)).date())
+    return [f for f in plan.findings if f.kind == read.THEME_VS_THESIS]
+
+
+def test_a_theme_change_while_the_source_is_not_read_whole_is_found_afterwards(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    _calls_index(roots, whole=False)
+    _move_axis(roots)
+    for days in (1, 2, 3):
+        _sweep_day(db, tmp_path, roots, days)
+        assert _theme_findings(db, days) == []
+    _calls_index(roots, whole=True)
+    _sweep_day(db, tmp_path, roots, 4)
+    (found,) = _theme_findings(db, 4)
+    assert found.evidence["prior"]["sweep_date"] == DAY2.isoformat()
+    _sweep_day(db, tmp_path, roots, 5)
+    assert _theme_findings(db, 5) == []
+
+
+@pytest.mark.parametrize("was_read", [True, False])
+def test_a_later_run_of_the_day_that_is_not_whole_neither_loses_nor_doubles_a_theme_change(
+    db, tmp_path, roots, was_read
+):
+    _two_days(db, tmp_path, roots, move=True)
+    if was_read:
+        _read(db, tmp_path)
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, 0, hours=3)
+    _calls_index(roots, whole=True)
+    _sweep_day(db, tmp_path, roots, 1)
+    # A read has queued the change of day two; without one it is found on the next whole day.
+    (found,) = _theme_findings(db, 1)
+    assert found.subject_key.split("|")[2] == ("2026-03-05" if was_read else "2026-03-06")
+
+
 LONG_BOARD_ROW = "| Fixture Guest {g} | {position} | 2026-01-15 | #90{n} |\n"
 
 

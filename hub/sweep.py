@@ -631,11 +631,13 @@ def read_inputs(
 def theme_axes(reports: list[ProducerReport]) -> dict | None:
     """This run's theme-axis state by slug, from the board's structured fields (never the summary).
 
-    None when mv-analyst was not read. A slug that occurs twice on one board is left out, so it
-    reads as a first sighting next time rather than as a change.
+    None when mv-analyst was not read, or not read whole: the daily read finds no theme change in
+    such a run, so its board must not be the state that a later run is compared with. A slug that
+    occurs twice on one board is left out, so it reads as a first sighting next time rather than as
+    a change.
     """
     read = [r for r in reports if r.producer == MV_ANALYST]
-    if not read:
+    if not read or any(r.status == STATUS_DEGRADED for r in read):
         return None
     axes = [c for r in read for c in r.candidates if c.kind == "theme_axis" and c.axis is not None]
     slugs = Counter(c.axis.slug for c in axes)
@@ -1019,6 +1021,11 @@ def _apply_reads(
 
 
 def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
+    """Store the run; a rerun of the date replaces it.
+
+    One thing stays: when the rerun has no theme state and a read was already made from the
+    earlier run (``activity``), that run's state is kept, so its changes are not found again.
+    """
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     evidence = {
         # Candidate outcomes live only in the append-only sweep_reads table.
@@ -1039,7 +1046,8 @@ def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
         " checks = excluded.checks, observations = excluded.observations,"
         " evidence = excluded.evidence, baseline_name = excluded.baseline_name,"
         " pack_generation = excluded.pack_generation, last_run_at = excluded.last_run_at,"
-        " runs = sweep_runs.runs + 1, theme_axes = excluded.theme_axes,"
+        " runs = sweep_runs.runs + 1, theme_axes = COALESCE(excluded.theme_axes,"
+        " CASE WHEN sweep_runs.activity IS NOT NULL THEN sweep_runs.theme_axes END),"
         " read_inputs = excluded.read_inputs",
         (
             sweep.name,
