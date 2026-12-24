@@ -52,7 +52,9 @@ same symbol in a text. A longer ticker is another symbol: `ABC` is not found in 
 reason and means that nothing is known about what it holds: no pack, no store, a missing folder or
 file, a file without its table of calls, or rows that contain the symbol and cannot be read, for
 example because a `|` inside the call makes it unclear where the call ends. A row of the weekly
-ledger with more cells than its table is such a row whatever its status cell says.
+ledger with more cells than its table is such a row whatever its status cell says. An unresolved row
+that stands outside the table, after its end, counts as one that cannot be read, with or without a
+date; an undated line of another table in the file does not.
 
 The podcast index counts as read only when it has all three open sections ("Overdue", "Open, with a
 resolution date", "Open, with no resolution date"), each with its table header; an empty "Overdue"
