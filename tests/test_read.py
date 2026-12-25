@@ -450,6 +450,38 @@ def test_a_read_with_no_thesis_view_does_not_take_a_change_as_seen(db, tmp_path,
     assert _moves(db) == [("2026-03-07", OLD_POSITION, NEW_POSITION)]
 
 
+def test_a_stored_board_of_a_run_that_was_not_whole_is_neither_compared_nor_seen(
+    db, tmp_path, roots
+):
+    _two_days(db, tmp_path, roots, move=True)
+    # Such a run stores no theme state now, but one that was stored earlier can still hold it.
+    row = db.execute("SELECT checks FROM sweep_runs WHERE sweep_date = '2026-03-05'").fetchone()
+    checks = json.loads(row["checks"])
+    (producer,) = [c for c in checks if c["name"] == "producer:mv-analyst"]
+    producer["status"] = sweep.NOT_RUN
+    db.execute(
+        "UPDATE sweep_runs SET checks = ? WHERE sweep_date = '2026-03-05'", (json.dumps(checks),)
+    )
+    themes = next(c for c in _read(db, tmp_path).plan.checks if c.name == "themes")
+    assert themes.status == sweep.NOT_RUN
+    assert themes.summary.startswith("not run: mv-analyst was not read cleanly")
+    assert _moves(db) == []
+    stored = db.execute(
+        "SELECT theme_axes, json_extract(read_inputs, '$.themes_seen') FROM sweep_runs"
+        " WHERE sweep_date = '2026-03-05'"
+    ).fetchone()
+    assert stored[0] is not None and stored[1] is None
+
+
+def test_the_themes_check_does_not_run_when_the_source_is_absent(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    roots["mv_analyst_root"] = tmp_path / "no-such-folder"
+    _sweep_day(db, tmp_path, roots, 1)
+    themes = next(c for c in _plan(db, date(2026, 3, 6)).checks if c.name == "themes")
+    assert themes.status == sweep.NOT_RUN
+    assert themes.summary.startswith("not run: mv-analyst was not read cleanly")
+
+
 # One step of a sequence: is it on the next date, what the sweep reads, and does a read follow.
 STEPS = list(product((False, True), ("A", "B", "C", "degraded"), (False, True)))
 
