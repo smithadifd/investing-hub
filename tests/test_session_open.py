@@ -560,6 +560,41 @@ def test_a_store_without_the_tables_has_no_levels_line(env):
     assert _levels_lines(env) == []
 
 
+# --- what is owed ---------------------------------------------------------------------------
+
+
+def _owed_item(root, ident, ask_on, asks=0):
+    _sql(
+        root,
+        "INSERT INTO owed_items (kind, key_scheme, item_key, definition, name, pack_ts, opened_at,"
+        " ask_on, asks, cannot_at, cannot_reason) VALUES ('trigger', 'id', ?, ?, 'Hidden name',"
+        " 'then', 'then', ?, ?, 'then', 'Hidden reason')",
+        (str(ident), '{"rule": "Hidden rule"}', ask_on, asks),
+    )
+
+
+def test_the_owed_line_holds_counts_only_and_writes_nothing(env):
+    for ident, (ask_on, asks) in enumerate(
+        [("2026-06-01", 0), ("2026-06-02", 0), ("2026-05-01", 3)]
+    ):
+        _owed_item(env, ident, ask_on, asks)
+    before = _tree(env)
+    block = _block(env, NOW)
+    assert [line for line in block.splitlines() if "owed" in line] == [
+        "owed: 3 open, 1 due, 1 quiet, 0 packs not read (run hub owed ask)"
+    ]
+    assert "Hidden" not in block and _tree(env) == before
+
+
+def test_a_store_without_the_owed_tables_has_no_owed_line(env):
+    (env / "data" / "hub.db").unlink()
+    conn = store.connect(env / "data" / "hub.db")
+    store.migrate(conn, [m for m in store.load_migrations() if m.version < 18])
+    conn.close()
+    block = _block(env, NOW)
+    assert "owed" not in block and "levels: never checked" in block
+
+
 # --- pack staleness and the scheduled token ------------------------------------------------
 
 
