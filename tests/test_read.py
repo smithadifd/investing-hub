@@ -338,6 +338,24 @@ def test_a_later_run_of_the_day_that_is_not_whole_neither_loses_nor_doubles_a_th
     assert found.subject_key.split("|")[2] == ("2026-03-05" if was_read else "2026-03-06")
 
 
+def test_a_further_theme_change_after_a_found_one_and_a_degraded_rerun_is_found(
+    db, tmp_path, roots
+):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, 0, hours=3)
+    _calls_index(roots, whole=True)
+    third = "Long-end yields move on supply, not inflation"
+    _move_axis(roots, NEW_POSITION, third)
+    _sweep_day(db, tmp_path, roots, 1)
+    # The found change was from the same older state on the same axis, but to another position.
+    (found,) = [f for f in _theme_findings(db, 1) if f.subject_key.split("|")[2] == "2026-03-06"]
+    assert found.evidence["prior"]["sweep_date"] == DAY1.isoformat()
+    assert OLD_POSITION in [p["position"] for p in found.evidence["prior"]["positions"]]
+    assert third in [p["position"] for p in found.evidence["new"]["positions"]]
+
+
 LONG_BOARD_ROW = "| Fixture Guest {g} | {position} | 2026-01-15 | #90{n} |\n"
 
 
