@@ -404,11 +404,12 @@ def test_a_thesis_that_is_no_text_is_not_read(world):
         (lambda w: (w.wa / "ledger" / "calls.md").unlink(), WEEKLY, "ledger/calls.md is missing"),
         (lambda w: w.wa.rename(w.root / "gone"), WEEKLY, "the week-ahead folder is missing"),
         (lambda w: w.weekly("# ZQX\n"), WEEKLY, "ledger/calls.md has no table of calls"),
+        (lambda w: w.weekly(""), WEEKLY, "ledger/calls.md has no table of calls"),
         (lambda w: (w.mv / "index" / "calls.md").unlink(), PODCASTS, "index/calls.md is missing"),
         (lambda w: w.mv.rename(w.root / "gone"), PODCASTS, "the mv-analyst folder is missing"),
         (lambda w: w.podcasts("# ZQX\n"), PODCASTS, 'index/calls.md has no section "Overdue"'),
     ],
-    ids=["ledger", "week-ahead", "no table", "index", "mv-analyst", "no section"],
+    ids=["ledger", "week-ahead", "no table", "empty", "index", "mv-analyst", "no section"],
 )
 def test_a_source_of_calls_that_is_not_there_is_not_read(world, break_it, source, reason):
     break_it(world)
@@ -428,11 +429,19 @@ def test_a_source_of_calls_that_fails_while_it_is_read_is_not_read(world, monkey
     assert (code, lines[0]) == (1, f"{WEEKLY}: not read: Permission denied")
 
 
+OTHER_TABLE = "\n| Week | Note | Where | State |\n|---|:--|---|---|\n| first | - | - | - |\n"
 ODD_ROWS = {
     "a bar in the call": weekly("2026-06-05 | ZQX over 5 | or under 4 | 2026-07-01 | open | -"),
     "too few cells": weekly("2026-06-05 | ZQX over 5"),
     "no date": weekly("soon | ZQX over 5 | later | open | -"),
     "after the table": weekly() + "\n| 2026-06-05 | ZQX over 5 | 2026-07-01 | open | - |\n",
+    "after the table, no date": weekly() + "\n| soon | ZQX over 5 | later | open | - |\n\nEnd.\n",
+    "after the table, no date, too few cells": weekly() + "\n| soon | ZQX over 5 |\n\nEnd.\n",
+    "at the end of the file": weekly() + "\n| soon | ZQX over 5 | later | open | - |",
+    "before a row of empty cells": weekly() + "\n| soon | ZQX | later | open | - |\n| | | | | |\n",
+    "before a rule": weekly() + "\n| soon | ZQX over 5 | later | open | - |\n---\n",
+    "after another table": weekly() + OTHER_TABLE + "\n| soon | ZQX | later | open | - |\n",
+    "in another table, with a date": weekly() + OTHER_TABLE + "| 2026-06-05 | ZQX | - | open |\n",
 }
 
 
@@ -473,6 +482,29 @@ def test_a_resolved_call_is_no_open_point(world, row):
     world.weekly(weekly(row) + f"\n| 2026-06-05 | ZQX | - | hit | {row[:4]} |\n")
     code, lines = world.section(5)
     assert (code, lines[0]) == (0, f"{WEEKLY}: none")
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "\n| soon | ZQX over 5 | later | hit | - |\n",
+        OTHER_TABLE.replace("Note", "ZQX"),
+        OTHER_TABLE + "| second | ZQX over 5 | - | open |\n| ZQX |\n",
+        "\n| Week | ZQX\n|---|---\n| first | ZQX\n",
+    ],
+    ids=["resolved, no date", "another header", "rows of another table", "no closing bars"],
+)
+def test_a_line_after_the_table_that_is_no_open_call_leaves_none(world, after):
+    world.weekly(weekly() + after)
+    code, lines = world.section(5)
+    assert (code, lines[0]) == (0, f"{WEEKLY}: none")
+
+
+def test_a_second_table_of_calls_is_read_and_a_stray_row_is_no_candidate(world):
+    second = weekly("2026-06-05 | ZQX over 5 | 2026-07-01 | open | -")
+    world.weekly(weekly() + OTHER_TABLE + "\n| soon | ZQX | - | open | - |\n\n" + second)
+    (found,) = producers.week_ahead_candidates(world.wa).candidates
+    assert (found.source_id, found.call.text) == ("2026-06-05 ZQX over 5", "ZQX over 5")
 
 
 # --- 4. which texts name the symbol ---------------------------------------------------------
@@ -880,10 +912,19 @@ TOO_LONG = "2026-06-05 | ZQX over 5 | or under 4 | miss | 2026-07-01 | open | -"
     [
         weekly(TOO_LONG),
         weekly() + f"\n| {TOO_LONG} |\n",
+        weekly() + "\n| soon | ZQX over 5 | or under 4 | miss | later | open | - |\n",
+        weekly() + OTHER_TABLE + f"| {TOO_LONG} |\n",
         weekly("soon | ZQX over 5 | or under 4 | miss | later | open | -"),
         weekly("soon | ZQX over 5 | or under 4 | later | open | -"),
     ],
-    ids=["in the table", "after the table", "without a date", "without a date, open"],
+    ids=[
+        "in the table",
+        "after the table",
+        "after the table, without a date",
+        "in another table",
+        "without a date",
+        "without a date, open",
+    ],
 )
 def test_a_row_with_too_many_cells_is_odd_whatever_its_status_cell_says(world, text):
     world.weekly(text)

@@ -109,14 +109,28 @@ def _resolved(cells: list[str]) -> bool:
     return len(cells) > 3 and cells[3].lower() in _RESOLVED_STATES
 
 
+def _is_separator(line: str) -> bool:
+    """Whether ``line`` is the rule under a table's header; a row of empty cells is not."""
+    if not line.startswith("|"):
+        return False
+    return all(re.fullmatch(r"\s*:?-+:?\s*", cell) for cell in line.strip("|").split("|"))
+
+
 def _read_calls(path: Path) -> OpenCalls:
-    """Each open call row in ``ledger/calls.md`` becomes one candidate."""
+    """Each open call row in ``ledger/calls.md`` becomes one candidate.
+
+    A line after the end of the table that starts with a bar is a stray row of it, unless it
+    belongs to another table: a header, a separator, then lines that start with a bar, no gap.
+    """
     out: list[Candidate] = []
     odd: list[str] = []
     columns = 0
     in_table = False
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
+    in_other = False  # in another table, after the end of the table of calls
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = [raw.strip() for raw in text.splitlines()]
+    # An empty file has no line, and then the added one has no partner.
+    for line, following in zip(lines, [*lines[1:], ""], strict=False):
         if _TABLE_HEADERS.match(line):
             in_table = True
             columns = len(line.strip("|").split("|"))
@@ -160,12 +174,15 @@ def _read_calls(path: Path) -> OpenCalls:
                 )
             )
             continue
-        # A blank line or non-table line ends the table block.
-        if in_table and not line.startswith("|"):
-            in_table = False
-        elif columns and line.startswith("|"):  # after the block's end, but like a row of it
+        # A blank line or non-table line ends the table block, and any other table.
+        if not line.startswith("|"):
+            in_table = in_other = False
+        elif columns:  # after the block's end
+            in_other = in_other or _is_separator(following)
             cells = [c.strip() for c in line.strip("|").split("|")]
-            if as_iso_date(cells[0]) is not None and (len(cells) > columns or not _resolved(cells)):
+            # A line of another table is only taken for a call when it starts with a date.
+            like_a_call = not in_other or as_iso_date(cells[0]) is not None
+            if like_a_call and (len(cells) > columns or not _resolved(cells)):
                 odd.append(line)
     return OpenCalls(out, tuple(odd), "" if columns else "ledger/calls.md has no table of calls")
 
