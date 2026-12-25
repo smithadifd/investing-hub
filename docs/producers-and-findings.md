@@ -8,6 +8,10 @@ overrides for the three producer data homes (`~/mv-analyst`, `~/week-ahead`,
 `~/brief/investing-triage-queue` by default). It is a browse and writes nothing: it reads the
 triage cursor to show the queue records not yet consumed, and running it twice prints the same
 items. `hub session-open` prints the same producer lines without reading the cursor.
+The mv-analyst producer is `degraded`, with the reason as a note, when its positions board is
+missing or when an existing `index/calls.md` was not read whole (one of its three open sections, or
+a section's table header, is missing); the calls that could be read are still candidates, and a
+missing `index/calls.md` changes nothing.
 
 The stateful producer read is a library function, `hub.producers.consume(conn, scorer=...)`;
 `hub sweep` runs it. It owns one transaction: accepted candidates become
