@@ -48,9 +48,13 @@ A run that did not read mv-analyst whole stores no theme state. `hub read write`
 state it saw to `read_inputs` (`themes_seen`), and a rerun of the sweep for that date keeps it. A
 read compares each slug of the board with what the last read of the newest earlier date saw, so a
 change is found once, by the first read of a whole run after it. A slug that no earlier read saw is
-compared with the newest state an earlier date's sweep stored. Not found: a board position that no
-read saw, and a move back, within one date, to where that date's reads began. Two moves within one
-date are found as two changes from where the date began.
+compared with the newest state an earlier date's sweep stored. A read of a date older than one
+whose board a read already saw does not run the themes check and stores no `themes_seen`: the later
+read was compared across that date, so the change could be found twice. Its `themes` check is
+`not-run` and names the later read; the rest of the read is composed as always. Not found: a board
+position that no read saw, or that only such an older read could have seen, and a move back, within
+one date, to where that date's reads began. Two moves within one date are found as two changes from
+where the date began.
 
 `hub wake` (`--db PATH`, the three producer root overrides, `--dry-run`) is made for a scheduler to
 run often; this repository schedules nothing. It reads the "finished" markers in `state/done/` of

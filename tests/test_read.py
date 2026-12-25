@@ -482,6 +482,72 @@ def test_the_themes_check_does_not_run_when_the_source_is_absent(db, tmp_path, r
     assert themes.summary.startswith("not run: mv-analyst was not read cleanly")
 
 
+def _themes_check(plan) -> sweep.Check:
+    return next(c for c in plan.checks if c.name == "themes")
+
+
+def _themes_seen(db, on: date) -> str | None:
+    return db.execute(
+        "SELECT json_extract(read_inputs, '$.themes_seen') FROM sweep_runs WHERE sweep_date = ?",
+        (on.isoformat(),),
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize("rerun", [None, "whole", "degraded"])
+def test_a_date_read_after_a_later_one_does_not_find_its_change_again(db, tmp_path, roots, rerun):
+    _thesis(db, MAPPED_VIEW)
+    _sweep(db, tmp_path, roots, DAY1, NOW1, _pack(NOW1))
+    _read(db, tmp_path, DAY1)
+    _move_axis(roots)
+    _sweep(db, tmp_path, roots, DAY2, NOW2, _pack(NOW2))
+    in_order = _plan(db)
+    day3 = date(2026, 3, 6)
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, day3)
+    if rerun == "degraded":
+        _calls_index(roots, whole=False)
+    if rerun is not None:
+        _sweep_day(db, tmp_path, roots, 1, hours=1)
+    outcome = _read(db, tmp_path)
+    assert _moves(db) == [("2026-03-06", OLD_POSITION, NEW_POSITION)]
+    # The skipped check says so, and the date is not stored as seen.
+    themes = _themes_check(outcome.plan)
+    assert themes.status == sweep.NOT_RUN
+    assert themes.summary == (
+        "not run: the read of 2026-03-06 already saw a later positions board, so this date was not"
+        " checked for theme changes"
+    )
+    assert f"- themes [not-run]: {themes.summary}\n" in outcome.text
+    assert _themes_seen(db, DAY2) is None and _themes_seen(db, day3) is not None
+    # The rest of the read answers as it would have in order.
+    assert outcome.plan.checks[1:] == in_order.checks[1:]
+    rest = [f for f in in_order.findings if f.kind != read.THEME_VS_THESIS]
+    assert rest and outcome.plan.findings == rest
+
+
+def test_a_reread_of_an_older_date_keeps_what_its_first_read_saw(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    seen = _themes_seen(db, DAY2)
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    _move_axis(roots, NEW_POSITION, THIRD_POSITION)
+    _sweep(db, tmp_path, roots, DAY2, NOW2 + timedelta(days=1, hours=1))
+    outcome = _read(db, tmp_path)
+    assert _themes_check(outcome.plan).status == sweep.NOT_RUN
+    assert _moves(db) == [("2026-03-05", OLD_POSITION, NEW_POSITION)]
+    assert _themes_seen(db, DAY2) == seen
+
+
+def test_a_later_read_that_saw_no_board_does_not_stop_an_older_themes_check(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _themes_check(_read(db, tmp_path).plan).status == sweep.OK
+    assert _moves(db) == [("2026-03-05", OLD_POSITION, NEW_POSITION)]
+
+
 # One step of a sequence: is it on the next date, what the sweep reads, and does a read follow.
 STEPS = list(product((False, True), ("A", "B", "C", "degraded"), (False, True)))
 
@@ -563,6 +629,62 @@ def test_every_short_sequence_of_sweeps_and_reads_finds_each_change_once(tmp_pat
     walk(start, (), 0, {0: "A"}, frozenset())
     start.close()
     assert walked > 10_000
+
+
+@pytest.mark.parametrize("rerun", [False, True])
+def test_reads_in_any_order_of_dates_find_each_change_once(tmp_path, monkeypatch, rerun):
+    """Four dates are swept, the first is read with the board at A, then any three reads follow.
+
+    The rule: a read of a date older than one already read finds nothing and is not remembered. Any
+    other read finds the difference between its board and the last one read on an earlier date.
+    With ``rerun`` the sweep of a date is repeated just before and just after each read of it.
+    """
+    monkeypatch.setattr(read.letter, "write_text_atomic", lambda path, text: None)
+    walked = 0
+
+    def walk(conn, boards: tuple, path: tuple, seen: tuple, expected: frozenset) -> None:
+        nonlocal walked
+        for day in range(4):
+            fork = sqlite3.connect(":memory:", isolation_level=None)
+            fork.row_factory = sqlite3.Row
+            conn.backup(fork)
+            if rerun:
+                _step(fork, tmp_path, day, boards[day], boards[day], False)
+            on, now = DAY1 + timedelta(days=day), NOW1 + timedelta(days=day)
+            read.write_read(fork, on=on, model=MODEL, out_dir=tmp_path, drafter=Stub(""), now=now)
+            if rerun:
+                _step(fork, tmp_path, day, boards[day], boards[day], False)
+            now_seen, now_expected = seen, expected
+            if day >= seen[-1]:
+                now_seen = tuple(sorted({*seen, day}))
+                before = boards[now_seen[-2]] if len(now_seen) > 1 else boards[day]
+                if before != boards[day]:
+                    now_expected = expected | {(on.isoformat(), before, boards[day])}
+            found = _moves(fork)
+            assert len(found) == len(set(found)) and set(found) == now_expected, (
+                boards,
+                (*path, day),
+            )
+            walked += 1
+            if len(path) < 2:
+                walk(fork, boards, (*path, day), now_seen, now_expected)
+            fork.close()
+
+    empty = store.connect(tmp_path / "hub.db")
+    store.migrate(empty)
+    for later in product("ABC", repeat=3):
+        if "C" in later and "B" not in later[: later.index("C")]:
+            continue  # the same boards as with B and C exchanged
+        boards = ("A", *later)
+        start = sqlite3.connect(":memory:", isolation_level=None)
+        start.row_factory = sqlite3.Row
+        empty.backup(start)
+        for day, board in enumerate(boards):
+            _step(start, tmp_path, day, board, board, day == 0)
+        walk(start, boards, (), (0,), frozenset())
+        start.close()
+    empty.close()
+    assert walked == 14 * (4 + 16 + 64)
 
 
 LONG_BOARD_ROW = "| Fixture Guest {g} | {position} | 2026-01-15 | #90{n} |\n"

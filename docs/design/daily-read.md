@@ -46,7 +46,7 @@ group only.
 
 | Group | Kind | When | Subject key | Evidence |
 |---|---|---|---|---|
-| Thesis changes | `theme_vs_thesis` | a theme axis's position rows differ from what the last read of the newest earlier date saw for the slug (`read_inputs.themes_seen`; for a slug that no earlier read saw, from its newest state stored by an earlier date's sweep), and a view's `Beats:` names the slug | `<slug>\|<view id>\|<run date>\|<transition hash>` | `view_id`, `view` (the mapped view snapshot), `slug`, `axis`, `prior` and `new` (each the position rows and the run date), `source_path`, `as_of` |
+| Thesis changes | `theme_vs_thesis` | a theme axis's position rows differ from what the last read of the newest earlier date saw for the slug (`read_inputs.themes_seen`; for a slug that no earlier read saw, from its newest state stored by an earlier date's sweep), no read of a later date has already seen a board, and a view's `Beats:` names the slug | `<slug>\|<view id>\|<run date>\|<transition hash>` | `view_id`, `view` (the mapped view snapshot), `slug`, `axis`, `prior` and `new` (each the position rows and the run date), `source_path`, `as_of` |
 | Thesis changes | `status_change_on_thesis` | an alert with a symbol moves to `approaching` or `triggered_recently` between the baseline run's pack generation and this run's, and a view's `Watching:` names the symbol | `alert:<key scheme>:<key>\|<view id>\|<run date>\|<transition hash>` | `view_id`, `view` (the mapped view snapshot), `alert`, `symbol`, `prior` and `new` (state and generation) |
 | Calendar | `event_window` | an upcoming event for a held symbol, 0 to N days after the read's date (`read.event_window_days`, default 7) | `<symbol>\|<date>\|<title>` | `symbol`, `event`, `event_type`, `date`, `days_out`, `importance`, `pack_generated_at` |
 | Dashboard upkeep | `alert_noise` | one alert (name and symbol) listed M or more times in the pack's firings (`read.alert_noise_count`, default 3) | `<alert>\|<symbol>` | `alert`, `symbol`, `at_least`, `days` (7), `listed_firings`, `cap` (20) |
@@ -79,11 +79,12 @@ a theme yet.
 
 Four checks follow the sweep's coverage, each `ok`, `limited` or `not-run` with a reason:
 `themes` (not run when the run did not read mv-analyst cleanly, when no earlier run stored any
-theme state, or when there is no view), `status-changes` (limited to alerts; not run without a
-recorded generation for this run and its baseline), `calendar` (limited: fourteen days, thirty
-rows, positions IC's trade log shows) and `upkeep` (limited: firings are a lower bound). The
-read's coverage is `complete` only when the run's coverage is complete and no read check is
-`not-run`.
+theme state, when there is no view, or when a read of a later date already saw a board: that read
+was compared across this date, so its change could be found twice), `status-changes` (limited to
+alerts; not run without a recorded generation for this run and its baseline), `calendar` (limited:
+fourteen days, thirty rows, positions IC's trade log shows) and `upkeep` (limited: firings are a
+lower bound). The read's coverage is `complete` only when the run's coverage is complete and no
+read check is `not-run`.
 
 An instance with no scheduled pull records no pack generation, so status changes are not
 checked and every read day is incomplete (a page with no model call when no finding qualifies).

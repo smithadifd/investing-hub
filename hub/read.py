@@ -308,8 +308,12 @@ def _check(name: str, status: str, summary: str, lines: tuple[str, ...] = ()) ->
     return sweep.Check(name, status, summary, lines)
 
 
-def _themes_not_seen(run: Run, views: list[dict]) -> str | None:
-    """Why a read of this run does not see the positions board; None when it does."""
+def _themes_not_seen(conn: sqlite3.Connection, run: Run, views: list[dict]) -> str | None:
+    """Why a read of this run does not see the positions board; None when it does.
+
+    One reason is that a read of a later date already saw a board. A date counts as read when its
+    run holds ``read_inputs.themes_seen``, the one mark that a rerun of its sweep keeps.
+    """
     producer = run.check(f"producer:{sweep.MV_ANALYST}")
     if producer is None or producer.get("status") != sweep.OK:
         why = producer.get("summary") if producer else "no check recorded"
@@ -318,6 +322,16 @@ def _themes_not_seen(run: Run, views: list[dict]) -> str | None:
         return "no thesis view to map a theme to"
     if run.theme_axes is None:
         return f"{run.name} stored no theme state"
+    later = conn.execute(
+        "SELECT MAX(sweep_date) FROM sweep_runs"
+        " WHERE sweep_date > ? AND json_extract(read_inputs, '$.themes_seen') IS NOT NULL",
+        (run.date.isoformat(),),
+    ).fetchone()[0]
+    if later is not None:
+        return (
+            f"the read of {later} already saw a later positions board, so this date was not"
+            " checked for theme changes"
+        )
     return None
 
 
@@ -328,9 +342,11 @@ def derive_themes(
 
     A slug is compared with the state that the last read of the newest earlier date saw for it
     (``read_inputs.themes_seen``), which no sweep replaces. Only a slug that no earlier read saw is
-    compared with the newest state that an earlier date's sweep stored.
+    compared with the newest state that an earlier date's sweep stored. The check does not run for
+    a date older than one whose board a read already saw: that read was compared across this date,
+    so a change could be found twice.
     """
-    why = _themes_not_seen(run, views)
+    why = _themes_not_seen(conn, run, views)
     if why is not None:
         return _check("themes", sweep.NOT_RUN, f"not run: {why}"), []
     on = run.date.isoformat()
@@ -1136,8 +1152,8 @@ def write_read(
     The model id is checked before anything else. A dry run writes nothing and calls no
     drafter. A real run drafts outside any transaction, then in one transaction refuses if the
     run changed since it was read, records the findings, queues the page's findings, stores the
-    theme state it saw (later reads compare with it) and sets the run's activity; the page is
-    written (or a stale one removed) after the commit.
+    theme state it saw, if its themes check could run (later reads compare with it), and sets
+    the run's activity; the page is written (or a stale one removed) after the commit.
     """
     check_model(model)
     settings = settings or Settings()
@@ -1216,7 +1232,7 @@ def write_read(
             "read_findings": [asdict(f) for f in plan.findings],
             "page": page,
         }
-        if _themes_not_seen(plan.run, _views(plan.run)) is None:
+        if _themes_not_seen(conn, plan.run, _views(plan.run)) is None:
             # A slug that is not on this board keeps what an earlier read of the date saw.
             seen = inputs.get("themes_seen") or {}
             inputs["themes_seen"] = {**seen, **plan.run.theme_axes}
