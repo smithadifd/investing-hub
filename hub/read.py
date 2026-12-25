@@ -308,48 +308,40 @@ def _check(name: str, status: str, summary: str, lines: tuple[str, ...] = ()) ->
     return sweep.Check(name, status, summary, lines)
 
 
-def _found_since(conn: sqlite3.Connection, key: str, since: str) -> bool:
-    """Whether a read of a date after ``since`` and before this key's date found this transition.
-
-    A rerun that did not read mv-analyst whole leaves its date without theme state, so a later run
-    is compared with an older state again, also for a change that was found in between.
-    """
-    subject, on, transition = key.rsplit("|", 2)
-    rows = conn.execute(
-        "SELECT subject_key FROM findings WHERE kind = ? AND source_identity = ?",
-        (THEME_VS_THESIS, SOURCE_IDENTITY),
-    )
-    for row in rows:
-        other, _, tail = row["subject_key"].rpartition("|")
-        other, _, found_on = other.rpartition("|")
-        if (other, tail) == (subject, transition) and since < found_on < on:
-            return True
-    return False
+def _themes_not_seen(run: Run, views: list[dict]) -> str | None:
+    """Why a read of this run does not see the positions board; None when it does."""
+    producer = run.check(f"producer:{sweep.MV_ANALYST}")
+    if producer is None or producer.get("status") != sweep.OK:
+        why = producer.get("summary") if producer else "no check recorded"
+        return f"mv-analyst was not read cleanly ({why})"
+    if not views:
+        return "no thesis view to map a theme to"
+    if run.theme_axes is None:
+        return f"{run.name} stored no theme state"
+    return None
 
 
 def derive_themes(
     conn: sqlite3.Connection, run: Run, views: list[dict]
 ) -> tuple[sweep.Check, list[ReadFinding]]:
-    """``theme_vs_thesis``: an axis whose position rows changed, on a slug a view maps."""
-    producer = run.check(f"producer:{sweep.MV_ANALYST}")
-    if producer is None or producer.get("status") != sweep.OK:
-        why = producer.get("summary") if producer else "no check recorded"
-        return _check(
-            "themes", sweep.NOT_RUN, f"not run: mv-analyst was not read cleanly ({why})"
-        ), []
-    if not views:
-        return _check("themes", sweep.NOT_RUN, "not run: no thesis view to map a theme to"), []
+    """``theme_vs_thesis``: an axis whose position rows changed, on a slug a view maps.
+
+    A slug is compared with the state that the last read of the newest earlier date saw for it
+    (``read_inputs.themes_seen``), which no sweep replaces. Only a slug that no earlier read saw is
+    compared with the newest state that an earlier date's sweep stored.
+    """
+    why = _themes_not_seen(run, views)
+    if why is not None:
+        return _check("themes", sweep.NOT_RUN, f"not run: {why}"), []
     on = run.date.isoformat()
     current = run.theme_axes
-    if current is None:
-        return _check("themes", sweep.NOT_RUN, f"not run: {run.name} stored no theme state"), []
-    # Every earlier run that stored theme state, newest first: a slug's prior state is the newest
-    # one stored for it, so a run that did not read the producer does not erase it.
+    # The states to compare with, best first: a slug's prior state is the first one that has it.
     earlier = [
-        (row["sweep_date"], json.loads(row["theme_axes"]))
+        (row["sweep_date"], json.loads(row["state"]))
+        for state in ("json_extract(read_inputs, '$.themes_seen')", "theme_axes")
         for row in conn.execute(
-            "SELECT sweep_date, theme_axes FROM sweep_runs"
-            " WHERE sweep_date < ? AND theme_axes IS NOT NULL ORDER BY sweep_date DESC",
+            f"SELECT sweep_date, {state} AS state FROM sweep_runs"
+            f" WHERE sweep_date < ? AND {state} IS NOT NULL ORDER BY sweep_date DESC",
             (on,),
         )
     ]
@@ -379,9 +371,6 @@ def derive_themes(
             unmapped += 1
             continue
         for view in mapped:
-            key = _change_key(f"{slug}|{view['id']}", then_state, now_state, run.date)
-            if _found_since(conn, key, prior_date):
-                continue
             evidence = {
                 "view_id": view["id"],
                 "view": view,
@@ -400,7 +389,7 @@ def derive_themes(
             found.append(
                 ReadFinding(
                     THEME_VS_THESIS,
-                    key,
+                    _change_key(f"{slug}|{view['id']}", then_state, now_state, run.date),
                     f"theme {slug} moved; view {view['id']} maps it",
                     evidence,
                     theme=theme,
@@ -1146,8 +1135,9 @@ def write_read(
 
     The model id is checked before anything else. A dry run writes nothing and calls no
     drafter. A real run drafts outside any transaction, then in one transaction refuses if the
-    run changed since it was read, records the findings, queues the page's findings and sets the
-    run's activity; the page is written (or a stale one removed) after the commit.
+    run changed since it was read, records the findings, queues the page's findings, stores the
+    theme state it saw (later reads compare with it) and sets the run's activity; the page is
+    written (or a stale one removed) after the commit.
     """
     check_model(model)
     settings = settings or Settings()
@@ -1226,6 +1216,10 @@ def write_read(
             "read_findings": [asdict(f) for f in plan.findings],
             "page": page,
         }
+        if _themes_not_seen(plan.run, _views(plan.run)) is None:
+            # A slug that is not on this board keeps what an earlier read of the date saw.
+            seen = inputs.get("themes_seen") or {}
+            inputs["themes_seen"] = {**seen, **plan.run.theme_axes}
         conn.execute(
             "UPDATE sweep_runs SET read_inputs = ? WHERE name = ?",
             (_canon(inputs), plan.run.name),

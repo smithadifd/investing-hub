@@ -632,9 +632,8 @@ def theme_axes(reports: list[ProducerReport]) -> dict | None:
     """This run's theme-axis state by slug, from the board's structured fields (never the summary).
 
     None when mv-analyst was not read, or not read whole: the daily read finds no theme change in
-    such a run, so its board must not be the state that a later run is compared with. A slug that
-    occurs twice on one board is left out, so it reads as a first sighting next time rather than as
-    a change.
+    such a run, so its board must not be a state that a later run is compared with. A slug that
+    occurs twice on one board is left out.
     """
     read = [r for r in reports if r.producer == MV_ANALYST]
     if not read or any(r.status == STATUS_DEGRADED for r in read):
@@ -1021,6 +1020,11 @@ def _apply_reads(
 
 
 def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
+    """Store the run, in place of an earlier run of its date.
+
+    One thing of the earlier run stays: the theme state that a read of the date saw
+    (``read_inputs.themes_seen``, written by ``hub.read``), because later reads compare with it.
+    """
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     evidence = {
         # Candidate outcomes live only in the append-only sweep_reads table.
@@ -1042,7 +1046,8 @@ def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
         " evidence = excluded.evidence, baseline_name = excluded.baseline_name,"
         " pack_generation = excluded.pack_generation, last_run_at = excluded.last_run_at,"
         " runs = sweep_runs.runs + 1, theme_axes = excluded.theme_axes,"
-        " read_inputs = excluded.read_inputs",
+        " read_inputs = json_set(excluded.read_inputs, '$.themes_seen',"
+        " json_extract(sweep_runs.read_inputs, '$.themes_seen'))",
         (
             sweep.name,
             sweep.date.isoformat(),

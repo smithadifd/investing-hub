@@ -13,12 +13,14 @@ import shutil
 import sqlite3
 import subprocess
 from datetime import UTC, date, datetime, timedelta
+from itertools import product
 from pathlib import Path
 
 import pytest
 
 from hub import ic, model_call, observations, producers, read, store, sweep
 from hub.cli import main
+from hub.producers.common import AxisPosition, Candidate, ProducerReport, ThemeAxis
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PACK_FIXTURE = FIXTURES / "pack" / "pack-1.7-read-synthetic.json"
@@ -45,6 +47,7 @@ Claim: A synthetic view that watches a held symbol and maps no theme.
 
 OLD_POSITION = "Long-end yields move on term premium, not inflation"
 NEW_POSITION = "Long-end yields move on inflation, not term premium"
+THIRD_POSITION = "Long-end yields move on supply, not inflation"
 
 
 # --- fixtures and helpers -----------------------------------------------------------------------
@@ -346,14 +349,188 @@ def test_a_further_theme_change_after_a_found_one_and_a_degraded_rerun_is_found(
     _calls_index(roots, whole=False)
     _sweep_day(db, tmp_path, roots, 0, hours=3)
     _calls_index(roots, whole=True)
-    third = "Long-end yields move on supply, not inflation"
-    _move_axis(roots, NEW_POSITION, third)
+    _move_axis(roots, NEW_POSITION, THIRD_POSITION)
     _sweep_day(db, tmp_path, roots, 1)
-    # The found change was from the same older state on the same axis, but to another position.
+    # The change is the one since the board that the read of day two saw, not since day one.
     (found,) = [f for f in _theme_findings(db, 1) if f.subject_key.split("|")[2] == "2026-03-06"]
-    assert found.evidence["prior"]["sweep_date"] == DAY1.isoformat()
-    assert OLD_POSITION in [p["position"] for p in found.evidence["prior"]["positions"]]
-    assert third in [p["position"] for p in found.evidence["new"]["positions"]]
+    assert found.evidence["prior"]["sweep_date"] == DAY2.isoformat()
+    assert NEW_POSITION in [p["position"] for p in found.evidence["prior"]["positions"]]
+    assert THIRD_POSITION in [p["position"] for p in found.evidence["new"]["positions"]]
+
+
+def _moves(db) -> list[tuple[str, str, str]]:
+    """Every theme finding a read recorded: its date, and the first position before and after."""
+    rows = db.execute(
+        "SELECT evidence FROM findings WHERE kind = ? AND source_identity = ? ORDER BY id",
+        (read.THEME_VS_THESIS, read.SOURCE_IDENTITY),
+    )
+    found = [json.loads(row["evidence"]) for row in rows]
+    return [
+        (e["sweep_date"], *(e[side]["positions"][0]["position"] for side in ("prior", "new")))
+        for e in found
+    ]
+
+
+def _degraded_rerun(db, tmp_path, roots, hours: int) -> None:
+    """Sweep day two once more while the calls index is not whole; it is whole again after."""
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, 0, hours=hours)
+    _calls_index(roots, whole=True)
+
+
+def test_a_move_back_to_an_earlier_position_of_a_day_read_twice_is_found(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    _move_axis(roots, NEW_POSITION, THIRD_POSITION)
+    _sweep_day(db, tmp_path, roots, 0, hours=1)
+    _read(db, tmp_path)
+    _degraded_rerun(db, tmp_path, roots, hours=2)
+    _move_axis(roots, THIRD_POSITION, NEW_POSITION)
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _moves(db) == [
+        ("2026-03-05", OLD_POSITION, NEW_POSITION),
+        ("2026-03-05", OLD_POSITION, THIRD_POSITION),
+        ("2026-03-06", THIRD_POSITION, NEW_POSITION),
+    ]
+
+
+def test_a_move_back_after_a_found_change_and_a_degraded_rerun_is_found(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    _degraded_rerun(db, tmp_path, roots, hours=1)
+    _move_axis(roots, NEW_POSITION, OLD_POSITION)
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _moves(db) == [
+        ("2026-03-05", OLD_POSITION, NEW_POSITION),
+        ("2026-03-06", NEW_POSITION, OLD_POSITION),
+    ]
+
+
+def test_a_change_first_swept_on_a_day_without_a_read_is_found_by_the_next_read(
+    db, tmp_path, roots
+):
+    _two_days(db, tmp_path, roots)
+    _read(db, tmp_path)
+    _move_axis(roots)
+    _sweep_day(db, tmp_path, roots, 1)
+    _sweep_day(db, tmp_path, roots, 2)
+    _read(db, tmp_path, date(2026, 3, 7))
+    assert _moves(db) == [("2026-03-07", OLD_POSITION, NEW_POSITION)]
+
+
+def test_an_axis_that_leaves_the_board_within_a_day_keeps_the_state_a_read_saw(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    board = roots["mv_analyst_root"] / "index" / "themes.md"
+    whole = board.read_text(encoding="utf-8")
+    board.write_text(whole.replace("`long-end-yields`", "`renamed-axis`"), encoding="utf-8")
+    _sweep_day(db, tmp_path, roots, 0, hours=1)
+    _read(db, tmp_path)
+    board.write_text(whole, encoding="utf-8")
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _moves(db) == [("2026-03-05", OLD_POSITION, NEW_POSITION)]
+
+
+def test_a_read_with_no_thesis_view_does_not_take_a_change_as_seen(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    _read(db, tmp_path)
+    _move_axis(roots)
+    _sweep_day(db, tmp_path, roots, 1)
+    db.execute(
+        "UPDATE sweep_runs SET read_inputs = json_set(read_inputs, '$.views', json('[]'))"
+        " WHERE sweep_date = '2026-03-06'"
+    )
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _moves(db) == []
+    _sweep_day(db, tmp_path, roots, 2)
+    _read(db, tmp_path, date(2026, 3, 7))
+    assert _moves(db) == [("2026-03-07", OLD_POSITION, NEW_POSITION)]
+
+
+# One step of a sequence: is it on the next date, what the sweep reads, and does a read follow.
+STEPS = list(product((False, True), ("A", "B", "C", "degraded"), (False, True)))
+
+
+def _step(conn, out_dir, day: int, board: str, position: str, was_read: bool) -> None:
+    """Store one sweep of ``day`` as ``hub sweep`` does, then compose its read if asked."""
+    on, now = DAY1 + timedelta(days=day), NOW1 + timedelta(days=day)
+    axis = ThemeAxis("long-end-yields", "The long end", (AxisPosition("Guest", position, "", ""),))
+    candidate = Candidate(producers.MV_ANALYST, "theme_axis", "", "themes.md", "", axis=axis)
+    status = producers.STATUS_DEGRADED if board == "degraded" else producers.STATUS_OK
+    report = ProducerReport(producers.MV_ANALYST, [candidate], status)
+    check = sweep.NOT_RUN if board == "degraded" else sweep.OK
+    view = {"id": "synthetic-long-end", "title": "Synthetic", "beats": ["long-end-yields"]}
+    run = sweep.Sweep(
+        date=on,
+        dry_run=False,
+        checks=[sweep.Check(f"producer:{producers.MV_ANALYST}", check, "")],
+        gaps=[],
+        found={},
+        observations={},
+        candidates=[],
+        read_inputs={"views": [view], "pack": None},
+        theme_axes=sweep.theme_axes([report]),
+    )
+    sweep._write_run(conn, run, now)
+    if was_read:
+        read.write_read(conn, on=on, model=MODEL, out_dir=out_dir, drafter=Stub(""), now=now)
+
+
+def test_every_short_sequence_of_sweeps_and_reads_finds_each_change_once(tmp_path, monkeypatch):
+    """Every order of up to four steps after a first day that was read with the board at A.
+
+    The rule: a read that sees the board finds the difference between it and the last board that a
+    read saw on an earlier date, if there is one. So over the dates each change between two boards
+    that reads saw is found once.
+
+    The limit this allows: boards within one date are not compared with each other. Each is compared
+    with the earlier date, so B then C on one date are found as A to B and A to C, and a move back
+    to A on the same date is not found.
+    """
+    monkeypatch.setattr(read.letter, "write_text_atomic", lambda path, text: None)
+    walked = 0
+
+    def walk(conn, steps: tuple, day: int, seen: dict[int, str], expected: frozenset) -> None:
+        """``seen`` is the last board that a read saw, by day."""
+        nonlocal walked
+        for step in STEPS:
+            is_next, board, was_read = step
+            path, on = (*steps, step), day + is_next
+            sees = was_read and board != "degraded"
+            if len(path) == 4 and not sees:
+                continue  # with no read of a whole run at its end, it shows what its start shows
+            if board == "C" and all(s[1] != "B" for s in steps):
+                continue  # the same sequence as the one with B and C exchanged
+            fork = sqlite3.connect(":memory:", isolation_level=None)
+            fork.row_factory = sqlite3.Row
+            conn.backup(fork)
+            last = seen[max(seen)]
+            # A degraded run reads a board that no read has seen last.
+            position = {"A": "B", "B": "C", "C": "A"}[last] if board == "degraded" else board
+            _step(fork, tmp_path, on, board, position, was_read)
+            now_seen, now_expected = seen, expected
+            if sees:
+                before = seen[max(d for d in seen if d < on)] if min(seen) < on else board
+                if before != board:
+                    date_of = (DAY1 + timedelta(days=on)).isoformat()
+                    now_expected = expected | {(date_of, before, board)}
+                now_seen = {**seen, on: board}
+            found = _moves(fork)
+            assert len(found) == len(set(found)) and set(found) == now_expected, path
+            walked += 1
+            if len(path) < 4:
+                walk(fork, path, on, now_seen, now_expected)
+            fork.close()
+
+    start = store.connect(tmp_path / "hub.db")
+    store.migrate(start)
+    _step(start, tmp_path, 0, "A", "A", True)
+    walk(start, (), 0, {0: "A"}, frozenset())
+    start.close()
+    assert walked > 10_000
 
 
 LONG_BOARD_ROW = "| Fixture Guest {g} | {position} | 2026-01-15 | #90{n} |\n"

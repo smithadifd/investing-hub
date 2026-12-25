@@ -44,8 +44,13 @@ run, no file. In the same transaction a real run stores what the daily read need
 0012): the theme-axis state of each slug on the positions board, from the board's structured
 fields and never the truncated summary (`theme_axes` on the run, keyed by slug), and `read_inputs`
 on the run (the views, and the fresh pack's held symbols, events, firings and playbook triggers).
-A run that did not read mv-analyst whole stores no theme state, so a change of the board is found
-by the next whole run. A change that a read had already found is not found again by that run.
+A run that did not read mv-analyst whole stores no theme state. `hub read write` adds the theme
+state it saw to `read_inputs` (`themes_seen`), and a rerun of the sweep for that date keeps it. A
+read compares each slug of the board with what the last read of the newest earlier date saw, so a
+change is found once, by the first read of a whole run after it. A slug that no earlier read saw is
+compared with the newest state an earlier date's sweep stored. Not found: a board position that no
+read saw, and a move back, within one date, to where that date's reads began. Two moves within one
+date are found as two changes from where the date began.
 
 `hub wake` (`--db PATH`, the three producer root overrides, `--dry-run`) is made for a scheduler to
 run often; this repository schedules nothing. It reads the "finished" markers in `state/done/` of
