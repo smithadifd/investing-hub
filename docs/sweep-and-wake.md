@@ -46,9 +46,9 @@ fields and never the truncated summary (`theme_axes` on the run, keyed by slug),
 on the run (the views, and the fresh pack's held symbols, events, firings and playbook triggers).
 A run that did not read mv-analyst whole (its producer is `absent` or `degraded`) stores no theme
 state; when it is a rerun, the state its date already had stays. A theme change made meanwhile is
-found by the read of the next whole run. A read compares with the newest state that an earlier
-date's sweep stored, so a change first swept on a date that is never read, or read only after such
-a rerun, is not found.
+found by the read of the next whole run. If a whole sweep caught a move before an incomplete
+rerun, a read of the incomplete run makes no comparison. The next whole read reports the move
+if it is still there and no earlier read reported it. A move already reported is not counted again.
 
 `hub wake` (`--db PATH`, the three producer root overrides, `--dry-run`) is made for a scheduler to
 run often; this repository schedules nothing. It reads the "finished" markers in `state/done/` of

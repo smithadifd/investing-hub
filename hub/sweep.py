@@ -1022,8 +1022,8 @@ def _apply_reads(
 def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
     """Store the run, in place of an earlier run of its date.
 
-    One thing of the earlier run can stay: a run that has no theme state keeps the one stored
-    for its date, because later dates are compared with it.
+    Keep the last whole board across incomplete retries. The read uses the latest producer
+    check and the findings already recorded to decide which moves it has seen.
     """
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     evidence = {

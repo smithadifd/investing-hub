@@ -383,6 +383,82 @@ def test_a_rerun_that_is_not_whole_keeps_the_theme_state_and_records_no_move_twi
     assert _moves(db) == once
 
 
+@pytest.mark.parametrize("missing", ["board", "root", "calls section"])
+@pytest.mark.parametrize("read_when", ["after retry", "never", "before retry"])
+def test_incomplete_retry_preserves_exactly_one_theme_move(db, tmp_path, roots, missing, read_when):
+    _thesis(db, MAPPED_VIEW)
+    _sweep_day(db, tmp_path, roots, -1)
+    _read(db, tmp_path, DAY1)
+    _move_axis(roots)
+    _sweep_day(db, tmp_path, roots, 0)
+    day3 = DAY2 + timedelta(days=1)
+    reported = DAY2 if read_when == "before retry" else day3
+    once = [(reported.isoformat(), OLD_POSITION, NEW_POSITION)]
+    if read_when == "before retry":
+        _read(db, tmp_path)
+        assert _moves(db) == once
+        row = db.execute(
+            "SELECT id, evidence_identity FROM findings WHERE kind = ?", (read.THEME_VS_THESIS,)
+        ).fetchone()
+        store.set_finding_status(
+            db, row["id"], "read", delivered_evidence_identity=row["evidence_identity"]
+        )
+
+    retry = dict(roots)
+    board = roots["mv_analyst_root"] / "index" / "themes.md"
+    if missing == "board":
+        board.rename(tmp_path / "saved-board")
+    elif missing == "root":
+        retry["mv_analyst_root"] = tmp_path / "absent"
+    else:
+        _calls_index(roots, whole=False)
+    run = _sweep_day(db, tmp_path, retry, 0, hours=1)
+    check = run.check("producer:mv-analyst")
+    assert check.status == sweep.NOT_RUN
+    assert check.data["status"] == ("absent" if missing == "root" else "degraded")
+    if read_when != "never":
+        incomplete = _read(db, tmp_path)
+        assert read.THEME_VS_THESIS not in _kinds(incomplete.plan)
+    assert _moves(db) == (once if reported == DAY2 else [])
+
+    if missing == "board":
+        (tmp_path / "saved-board").rename(board)
+    elif missing == "calls section":
+        _calls_index(roots, whole=True)
+    _sweep_day(db, tmp_path, roots, 1)
+    outcome = _read(db, tmp_path, day3)
+    assert _moves(db) == once, "the move must be recorded once, on the first whole read"
+    themes = [f for f in outcome.plan.drafted if f.kind == read.THEME_VS_THESIS]
+    if reported == DAY2:
+        assert themes == []
+    else:
+        (move,) = themes
+        assert move.evidence["prior"]["sweep_date"] == DAY1.isoformat()
+
+
+def test_retries_keep_the_first_board_and_only_advance_on_a_whole_run(db, tmp_path, roots):
+    _thesis(db, MAPPED_VIEW)
+    _sweep_day(db, tmp_path, roots, -1)
+    _read(db, tmp_path, DAY1)
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, -1, hours=1)
+    _calls_index(roots, whole=True)
+    _move_axis(roots)
+    _sweep_day(db, tmp_path, roots, 0)
+    _calls_index(roots, whole=False)
+    for hours in (1, 2):
+        _sweep_day(db, tmp_path, roots, 0, hours=hours)
+        assert read.THEME_VS_THESIS not in _kinds(_read(db, tmp_path).plan)
+    _calls_index(roots, whole=True)
+    _sweep_day(db, tmp_path, roots, 0, hours=3)
+    (move,) = _theme_findings(db, 0)
+    assert move.evidence["prior"]["positions"][0]["position"] == OLD_POSITION
+    assert move.evidence["new"]["positions"][0]["position"] == NEW_POSITION
+    # A successful retry is an ordinary whole sweep, even without a read.
+    _sweep_day(db, tmp_path, roots, 1)
+    assert _theme_findings(db, 1) == []
+
+
 def test_a_whole_rerun_still_replaces_the_theme_state(db, tmp_path, roots):
     _two_days(db, tmp_path, roots)
     _move_axis(roots)
