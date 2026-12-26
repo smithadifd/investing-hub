@@ -308,6 +308,43 @@ def _check(name: str, status: str, summary: str, lines: tuple[str, ...] = ()) ->
     return sweep.Check(name, status, summary, lines)
 
 
+def _prior_themes(conn: sqlite3.Connection, on: str) -> dict | None:
+    """Latest comparison state per slug, or None if no earlier board was stored."""
+    prior = None
+    reported = None
+    for row in conn.execute(
+        "SELECT sweep_date, theme_axes, CASE WHEN runs > 1 THEN checks END AS retry_checks"
+        " FROM sweep_runs WHERE sweep_date < ? AND theme_axes IS NOT NULL ORDER BY sweep_date",
+        (on,),
+    ):
+        if prior is None:
+            prior = {}
+        day = row["sweep_date"]
+        checks = row["retry_checks"]
+        retained = checks is not None and not any(
+            c["name"] == f"producer:{sweep.MV_ANALYST}" and c["status"] == sweep.OK
+            for c in json.loads(checks)
+        )
+        # A retry replaces the page and activity, but not the findings a whole read made.
+        # Only those moves can advance an existing baseline from a retained board.
+        if retained and reported is None:
+            reported = {}
+            for finding in conn.execute(
+                "SELECT evidence FROM findings WHERE kind = ? AND source_identity = ?",
+                (THEME_VS_THESIS, SOURCE_IDENTITY),
+            ):
+                evidence = json.loads(finding["evidence"])
+                new = evidence["new"]
+                key = (new["sweep_date"], evidence["slug"])
+                reported.setdefault(key, []).append(new["positions"])
+        for slug, axis in json.loads(row["theme_axes"]).items():
+            if retained and slug in prior:
+                if axis["state"]["positions"] not in reported.get((day, slug), ()):
+                    continue
+            prior[slug] = day, axis
+    return prior
+
+
 def derive_themes(
     conn: sqlite3.Connection, run: Run, views: list[dict]
 ) -> tuple[sweep.Check, list[ReadFinding]]:
@@ -324,17 +361,8 @@ def derive_themes(
     current = run.theme_axes
     if current is None:
         return _check("themes", sweep.NOT_RUN, f"not run: {run.name} stored no theme state"), []
-    # Every earlier run that stored theme state, newest first: a slug's prior state is the newest
-    # one stored for it, so a run that did not read the producer does not erase it.
-    earlier = [
-        (row["sweep_date"], json.loads(row["theme_axes"]))
-        for row in conn.execute(
-            "SELECT sweep_date, theme_axes FROM sweep_runs"
-            " WHERE sweep_date < ? AND theme_axes IS NOT NULL ORDER BY sweep_date DESC",
-            (on,),
-        )
-    ]
-    if not earlier:
+    earlier = _prior_themes(conn, on)
+    if earlier is None:
         return _check(
             "themes",
             sweep.NOT_RUN,
@@ -344,9 +372,7 @@ def derive_themes(
     changed = unmapped = unchanged = baselines = 0
     for slug in sorted(current):
         axis = current[slug]
-        prior_date, prior = next(
-            ((date, axes[slug]) for date, axes in earlier if slug in axes), (None, None)
-        )
+        prior_date, prior = earlier.get(slug, (None, None))
         if prior is None:
             baselines += 1
             continue

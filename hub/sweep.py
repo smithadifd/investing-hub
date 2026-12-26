@@ -55,7 +55,7 @@ A second sweep waits on the store's writer lock or fails; no writer can overwrit
 
 The comparison baseline of a run is the newest stored run with an earlier date. A rerun for the
 same date replaces its own row and keeps that baseline, and a dry run stores nothing, so neither
-consumes it.
+consumes it. A rerun that did not read mv-analyst whole keeps the theme-axis state its date had.
 """
 
 from __future__ import annotations
@@ -188,7 +188,7 @@ class Sweep:
     candidates: list[dict]
     baseline: dict = field(default_factory=dict)
     read_inputs: dict = field(default_factory=dict)
-    # None until a run reads the producers (and when mv-analyst was not read at all).
+    # None until a run reads the producers (and when mv-analyst was not read whole).
     theme_axes: dict | None = None
 
     @property
@@ -631,11 +631,12 @@ def read_inputs(
 def theme_axes(reports: list[ProducerReport]) -> dict | None:
     """This run's theme-axis state by slug, from the board's structured fields (never the summary).
 
-    None when mv-analyst was not read. A slug that occurs twice on one board is left out, so it
-    reads as a first sighting next time rather than as a change.
+    None when mv-analyst was not read, or not read whole: the daily read finds no theme change in
+    such a run, so its board must not be a state that a later run is compared with. A slug that
+    occurs twice on one board is left out.
     """
     read = [r for r in reports if r.producer == MV_ANALYST]
-    if not read:
+    if not read or any(r.status in (STATUS_ABSENT, STATUS_DEGRADED) for r in read):
         return None
     axes = [c for r in read for c in r.candidates if c.kind == "theme_axis" and c.axis is not None]
     slugs = Counter(c.axis.slug for c in axes)
@@ -1019,6 +1020,11 @@ def _apply_reads(
 
 
 def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
+    """Store the run, in place of an earlier run of its date.
+
+    Keep the last whole board across incomplete retries. The read uses the latest producer
+    check and the findings already recorded to decide which moves it has seen.
+    """
     stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     evidence = {
         # Candidate outcomes live only in the append-only sweep_reads table.
@@ -1039,7 +1045,8 @@ def _write_run(conn: sqlite3.Connection, sweep: Sweep, now: datetime) -> None:
         " checks = excluded.checks, observations = excluded.observations,"
         " evidence = excluded.evidence, baseline_name = excluded.baseline_name,"
         " pack_generation = excluded.pack_generation, last_run_at = excluded.last_run_at,"
-        " runs = sweep_runs.runs + 1, theme_axes = excluded.theme_axes,"
+        " runs = sweep_runs.runs + 1,"
+        " theme_axes = coalesce(excluded.theme_axes, sweep_runs.theme_axes),"
         " read_inputs = excluded.read_inputs",
         (
             sweep.name,

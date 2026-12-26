@@ -19,8 +19,8 @@ inputs commit together or not at all (migration 0012):
 - `sweep_runs.theme_axes`: the theme axes on the mv-analyst positions board in that run, keyed
   by slug. The state is structured: the axis title and its position rows (guest, position,
   since, episode), read from the board's fields, never rebuilt from the producer's truncated
-  summary. A slug that occurs twice on one board is left out. NULL when the run did not read
-  mv-analyst; a rerun for the same date replaces it.
+  summary. A slug that occurs twice on one board is left out. NULL when no run of the date read
+  mv-analyst whole; a whole rerun for the same date replaces it, and any other rerun keeps it.
 - `sweep_runs.read_inputs`: the thesis views the run read (id, title, weight, watching, beats,
   claim) and, only when the run's pack was fresh, the pack rows the read uses: held symbols,
   upcoming events, recent alert firings and playbook triggers.

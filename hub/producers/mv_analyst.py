@@ -32,7 +32,10 @@ theme; its tags stay in the summary.
 
 A missing root yields zero candidates and ``status = absent``; a root with
 nothing to read yields ``empty``; a root whose positions board is missing
-yields ``degraded`` — never an exception.
+yields ``degraded`` — never an exception. A calls index that is there but was
+not read whole (a section or its table header is missing) also yields
+``degraded``, with the reason as a note and the calls that could be read still
+returned; a missing index changes nothing.
 """
 
 from __future__ import annotations
@@ -92,7 +95,10 @@ def mv_analyst_candidates(root: Path | str | None = None) -> ProducerReport:
     candidates.extend(_episode_done_candidates(base))
     calls_index = base / "index" / "calls.md"
     if calls_index.is_file():
-        candidates.extend(_read_calls_index(calls_index).candidates)
+        calls = _read_calls_index(calls_index)
+        candidates.extend(calls.candidates)
+        if calls.not_read:
+            notes.append(calls.not_read)
     attention_index = base / "index" / "attention.md"
     if attention_index.is_file():
         candidates.extend(_read_attention_index(attention_index))

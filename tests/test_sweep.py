@@ -386,6 +386,14 @@ def test_newest_artifact_does_not_depend_on_candidate_eligibility(
             "| 2026-03-05 | New resolved call | 2026-03-05 | hit | done |\n",
             encoding="utf-8",
         )
+    elif artifact == "index/calls.md":
+        newest.write_text(
+            "## Overdue\n\nNone.\n\n## Open, with a resolution date\n\n"
+            "| Resolves by | Guest | Call | Made | Where it stands |\n|---|---|---|---|---|\n"
+            "\n## Open, with no resolution date\n\n"
+            "| Guest | Call | Made | Where it stands |\n|---|---|---|---|\n",
+            encoding="utf-8",
+        )
     elif artifact != "beats.md":
         newest.write_text("# No eligible candidates\n", encoding="utf-8")
     os.utime(newest, (NOW.timestamp(), NOW.timestamp()))

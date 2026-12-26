@@ -45,6 +45,7 @@ Claim: A synthetic view that watches a held symbol and maps no theme.
 
 OLD_POSITION = "Long-end yields move on term premium, not inflation"
 NEW_POSITION = "Long-end yields move on inflation, not term premium"
+THIRD_POSITION = "Long-end yields move on supply, not inflation"
 
 
 # --- fixtures and helpers -----------------------------------------------------------------------
@@ -284,6 +285,218 @@ def test_the_first_run_is_the_theme_baseline_and_says_so(db, tmp_path, roots):
     assert themes.status == sweep.NOT_RUN
     assert "no earlier run stored theme state" in themes.summary
     assert plan.coverage == sweep.INCOMPLETE
+
+
+def _calls_index(roots, *, whole: bool) -> None:
+    """Take a section heading out of the podcast calls index, or put it back."""
+    index = roots["mv_analyst_root"] / "index" / "calls.md"
+    old, new = ("\n## Gone\n", "\n## Overdue\n") if whole else ("\n## Overdue\n", "\n## Gone\n")
+    text = index.read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    index.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def _sweep_day(db, tmp_path, roots, days: int, hours: int = 0):
+    now = NOW2 + timedelta(days=days, hours=hours)
+    return _sweep(db, tmp_path, roots, now.date(), now, _pack(now))
+
+
+def _theme_findings(db, days: int) -> list:
+    plan = _plan(db, (NOW2 + timedelta(days=days)).date())
+    return [f for f in plan.findings if f.kind == read.THEME_VS_THESIS]
+
+
+def _moves(db) -> list[tuple[str, str, str]]:
+    """Every theme finding a read recorded: its date, and the first position before and after."""
+    rows = db.execute(
+        "SELECT evidence FROM findings WHERE kind = ? AND source_identity = ? ORDER BY id",
+        (read.THEME_VS_THESIS, read.SOURCE_IDENTITY),
+    )
+    found = [json.loads(row["evidence"]) for row in rows]
+    return [
+        (e["sweep_date"], *(e[side]["positions"][0]["position"] for side in ("prior", "new")))
+        for e in found
+    ]
+
+
+def _stored_axes(db, on: date) -> str | None:
+    return db.execute(
+        "SELECT theme_axes FROM sweep_runs WHERE sweep_date = ?", (on.isoformat(),)
+    ).fetchone()[0]
+
+
+def test_a_theme_change_while_the_source_is_not_read_whole_is_found_afterwards(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    _calls_index(roots, whole=False)
+    _move_axis(roots)
+    for days in (1, 2, 3):
+        _sweep_day(db, tmp_path, roots, days)
+        assert _stored_axes(db, DAY2 + timedelta(days=days)) is None
+        assert _theme_findings(db, days) == []
+    _calls_index(roots, whole=True)
+    _sweep_day(db, tmp_path, roots, 4)
+    (found,) = _theme_findings(db, 4)
+    assert found.evidence["prior"]["sweep_date"] == DAY2.isoformat()
+    _sweep_day(db, tmp_path, roots, 5)
+    assert _theme_findings(db, 5) == []
+
+
+@pytest.mark.parametrize("how", ["partial index", "no board", "no folder", "read error"])
+def test_a_rerun_that_is_not_whole_keeps_the_theme_state_and_records_no_move_twice(
+    db, tmp_path, roots, monkeypatch, how
+):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    once = [("2026-03-05", OLD_POSITION, NEW_POSITION)]
+    assert _moves(db) == once
+    stored = _stored_axes(db, DAY2)
+    board = roots["mv_analyst_root"] / "index" / "themes.md"
+    whole, changed = board.read_text(encoding="utf-8"), dict(roots)
+    with monkeypatch.context() as patch:
+        if how == "partial index":
+            # The board of such a run is not stored, not even in place of an older one.
+            _calls_index(roots, whole=False)
+            _move_axis(roots, NEW_POSITION, THIRD_POSITION)
+        elif how == "no board":
+            board.unlink()
+        elif how == "no folder":
+            changed["mv_analyst_root"] = tmp_path / "no-such-folder"
+        else:
+
+            def consume(*args, **kwargs):
+                raise OSError("synthetic")
+
+            patch.setattr(producers, "consume", consume)
+        run = _sweep_day(db, tmp_path, changed, 0, hours=1)
+    assert run.check("producer:mv-analyst").status == sweep.NOT_RUN
+    assert run.theme_axes is None
+    assert stored is not None and _stored_axes(db, DAY2) == stored
+    # The kept state is for later dates: a read of this date does not check it.
+    themes = next(c for c in _read(db, tmp_path).plan.checks if c.name == "themes")
+    assert themes.status == sweep.NOT_RUN
+    assert themes.summary.startswith("not run: mv-analyst was not read cleanly")
+    if how == "partial index":
+        _calls_index(roots, whole=True)
+    board.write_text(whole, encoding="utf-8")
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _moves(db) == once
+
+
+@pytest.mark.parametrize("missing", ["board", "root", "calls section"])
+@pytest.mark.parametrize("read_when", ["after retry", "never", "before retry"])
+def test_incomplete_retry_preserves_exactly_one_theme_move(db, tmp_path, roots, missing, read_when):
+    _thesis(db, MAPPED_VIEW)
+    _sweep_day(db, tmp_path, roots, -1)
+    _read(db, tmp_path, DAY1)
+    _move_axis(roots)
+    _sweep_day(db, tmp_path, roots, 0)
+    day3 = DAY2 + timedelta(days=1)
+    reported = DAY2 if read_when == "before retry" else day3
+    once = [(reported.isoformat(), OLD_POSITION, NEW_POSITION)]
+    if read_when == "before retry":
+        _read(db, tmp_path)
+        assert _moves(db) == once
+        row = db.execute(
+            "SELECT id, evidence_identity FROM findings WHERE kind = ?", (read.THEME_VS_THESIS,)
+        ).fetchone()
+        store.set_finding_status(
+            db, row["id"], "read", delivered_evidence_identity=row["evidence_identity"]
+        )
+
+    retry = dict(roots)
+    board = roots["mv_analyst_root"] / "index" / "themes.md"
+    if missing == "board":
+        board.rename(tmp_path / "saved-board")
+    elif missing == "root":
+        retry["mv_analyst_root"] = tmp_path / "absent"
+    else:
+        _calls_index(roots, whole=False)
+    run = _sweep_day(db, tmp_path, retry, 0, hours=1)
+    check = run.check("producer:mv-analyst")
+    assert check.status == sweep.NOT_RUN
+    assert check.data["status"] == ("absent" if missing == "root" else "degraded")
+    if read_when != "never":
+        incomplete = _read(db, tmp_path)
+        assert read.THEME_VS_THESIS not in _kinds(incomplete.plan)
+    assert _moves(db) == (once if reported == DAY2 else [])
+
+    if missing == "board":
+        (tmp_path / "saved-board").rename(board)
+    elif missing == "calls section":
+        _calls_index(roots, whole=True)
+    _sweep_day(db, tmp_path, roots, 1)
+    outcome = _read(db, tmp_path, day3)
+    assert _moves(db) == once, "the move must be recorded once, on the first whole read"
+    themes = [f for f in outcome.plan.drafted if f.kind == read.THEME_VS_THESIS]
+    if reported == DAY2:
+        assert themes == []
+    else:
+        (move,) = themes
+        assert move.evidence["prior"]["sweep_date"] == DAY1.isoformat()
+
+
+def test_retries_keep_the_first_board_and_only_advance_on_a_whole_run(db, tmp_path, roots):
+    _thesis(db, MAPPED_VIEW)
+    _sweep_day(db, tmp_path, roots, -1)
+    _read(db, tmp_path, DAY1)
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, -1, hours=1)
+    _calls_index(roots, whole=True)
+    _move_axis(roots)
+    _sweep_day(db, tmp_path, roots, 0)
+    _calls_index(roots, whole=False)
+    for hours in (1, 2):
+        _sweep_day(db, tmp_path, roots, 0, hours=hours)
+        assert read.THEME_VS_THESIS not in _kinds(_read(db, tmp_path).plan)
+    _calls_index(roots, whole=True)
+    _sweep_day(db, tmp_path, roots, 0, hours=3)
+    (move,) = _theme_findings(db, 0)
+    assert move.evidence["prior"]["positions"][0]["position"] == OLD_POSITION
+    assert move.evidence["new"]["positions"][0]["position"] == NEW_POSITION
+    # A successful retry is an ordinary whole sweep, even without a read.
+    _sweep_day(db, tmp_path, roots, 1)
+    assert _theme_findings(db, 1) == []
+
+
+def test_a_whole_rerun_still_replaces_the_theme_state(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots)
+    _move_axis(roots)
+    _sweep_day(db, tmp_path, roots, 0, hours=1)
+    stored = _stored_axes(db, DAY2)
+    assert NEW_POSITION in stored and OLD_POSITION not in stored
+
+
+def test_a_further_theme_change_after_a_found_one_and_a_degraded_rerun_is_found(
+    db, tmp_path, roots
+):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, 0, hours=1)
+    _calls_index(roots, whole=True)
+    _move_axis(roots, NEW_POSITION, THIRD_POSITION)
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _moves(db) == [
+        ("2026-03-05", OLD_POSITION, NEW_POSITION),
+        ("2026-03-06", NEW_POSITION, THIRD_POSITION),
+    ]
+
+
+def test_a_move_back_after_a_found_change_and_a_degraded_rerun_is_found(db, tmp_path, roots):
+    _two_days(db, tmp_path, roots, move=True)
+    _read(db, tmp_path)
+    _calls_index(roots, whole=False)
+    _sweep_day(db, tmp_path, roots, 0, hours=1)
+    _calls_index(roots, whole=True)
+    _move_axis(roots, NEW_POSITION, OLD_POSITION)
+    _sweep_day(db, tmp_path, roots, 1)
+    _read(db, tmp_path, date(2026, 3, 6))
+    assert _moves(db) == [
+        ("2026-03-05", OLD_POSITION, NEW_POSITION),
+        ("2026-03-06", NEW_POSITION, OLD_POSITION),
+    ]
 
 
 LONG_BOARD_ROW = "| Fixture Guest {g} | {position} | 2026-01-15 | #90{n} |\n"
